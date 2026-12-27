@@ -369,7 +369,7 @@ fn spawn_relay_worker(
 ) {
     let my_pubkey = my_keys.pubkey_hex();
     rt.spawn(async move {
-        let mut backoff_secs = 2u64;
+        let mut backoff = RelayBackoff::new();
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
@@ -377,16 +377,17 @@ fn spawn_relay_worker(
             let conn = tokio::select! {
                 _ = stop_rx.recv() => break,
                 res = tokio::time::timeout(
-                    Duration::from_secs(15),
+                    RELAY_CONNECT_TIMEOUT,
                     connect_ws_with_optional_proxy(&url, proxy_url.as_deref()),
                 ) => res,
             };
 
             match conn {
                 Ok(Ok(ws_stream)) => {
-                    backoff_secs = 2;
                     update_relay_status(&statuses, &url, true, None, &on_status);
                     let (mut write, mut read) = ws_stream.split();
+                    let connected_at = tokio::time::Instant::now();
+                    let mut last_rx = connected_at;
 
                     // 订阅过去 7 天内的 Gift Wrap（NIP-59 随机时间偏移最多 2 天，留 5 天冗余）
                     let build_req = || {
@@ -406,71 +407,103 @@ fn spawn_relay_worker(
                             Some("订阅发送失败".to_string()),
                             &on_status,
                         );
-                        continue;
-                    }
-
-                    let mut ping_iv = tokio::time::interval(Duration::from_secs(45));
-                    loop {
-                        tokio::select! {
-                            _ = stop_rx.recv() => {
-                                let _ = write.close().await;
-                                update_relay_status(&statuses, &url, false, None, &on_status);
-                                return;
-                            }
-                            _ = ping_iv.tick() => {
-                                if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
-                                    break;
+                    } else {
+                        let mut ping_iv = tokio::time::interval(RELAY_PING_INTERVAL);
+                        ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut health_iv = tokio::time::interval(RELAY_HEALTH_INTERVAL);
+                        health_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                _ = stop_rx.recv() => {
+                                    let _ = write.close().await;
+                                    update_relay_status(&statuses, &url, false, None, &on_status);
+                                    return;
                                 }
-                            }
-                            pub_res = publish_rx.recv() => {
-                                if let Ok(wire) = pub_res {
-                                    if write.send(WsMsg::Text(wire.into())).await.is_err() {
+                                _ = health_iv.tick() => {
+                                    // 半开连接可能长时间不报错也不来任何帧，超时后主动重连
+                                    if last_rx.elapsed() > RELAY_STALE_TIMEOUT {
                                         break;
                                     }
                                 }
-                            }
-                            msg_opt = read.next() => {
-                                match msg_opt {
-                                    Some(Ok(WsMsg::Text(text))) => {
-                                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-                                            if arr.len() >= 3 && arr[0] == "EVENT" {
-                                                if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
-                                                    let _ = incoming_tx.send(ev);
-                                                }
-                                            } else if arr.len() >= 2 && arr[0] == "AUTH" {
-                                                // NIP-42 自动认证（支持 yabu.me / relay.nostr.net 等隐私中继）
-                                                if let Some(challenge) = arr[1].as_str() {
-                                                    let tags = vec![
-                                                        vec!["relay".to_string(), url.clone()],
-                                                        vec!["challenge".to_string(), challenge.to_string()],
-                                                    ];
-                                                    if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
-                                                        let auth_wire = json!(["AUTH", auth_ev]).to_string();
-                                                        if write.send(WsMsg::Text(auth_wire.into())).await.is_ok() {
-                                                            let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                _ = ping_iv.tick() => {
+                                    if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                pub_res = publish_rx.recv() => {
+                                    match pub_res {
+                                        Ok(wire) => {
+                                            if write.send(WsMsg::Text(wire.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            // 慢消费者丢弃过期事件，后续新事件仍继续投递
+                                        }
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                                msg_opt = read.next() => {
+                                    match msg_opt {
+                                        Some(Ok(msg)) => {
+                                            last_rx = tokio::time::Instant::now();
+                                            match msg {
+                                                WsMsg::Text(text) => {
+                                                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
+                                                        if arr.len() >= 3 && arr[0] == "EVENT" {
+                                                            if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
+                                                                let _ = incoming_tx.send(ev);
+                                                            }
+                                                        } else if arr.len() >= 2 && arr[0] == "AUTH" {
+                                                            // NIP-42 自动认证（支持 yabu.me / relay.nostr.net 等隐私中继）
+                                                            if let Some(challenge) = arr[1].as_str() {
+                                                                let tags = vec![
+                                                                    vec!["relay".to_string(), url.clone()],
+                                                                    vec!["challenge".to_string(), challenge.to_string()],
+                                                                ];
+                                                                if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
+                                                                    let auth_wire = json!(["AUTH", auth_ev]).to_string();
+                                                                    if write.send(WsMsg::Text(auth_wire.into())).await.is_ok() {
+                                                                        let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else if arr.len() >= 2 && arr[0] == "CLOSED" {
+                                                            let sub = arr[1].as_str().unwrap_or("");
+                                                            let reason = arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
+                                                            // 订阅被中继关闭时重建连接并重新订阅；认证类关闭交给 NIP-42 AUTH 流程处理
+                                                            if sub == "echo_gw" && !reason.to_ascii_lowercase().contains("auth") {
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                WsMsg::Ping(p) => {
+                                                    if write.send(WsMsg::Pong(p)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                WsMsg::Pong(_) => {}
+                                                WsMsg::Close(_) => break,
+                                                _ => {}
                                             }
                                         }
+                                        Some(Err(_)) | None => break,
                                     }
-                                    Some(Ok(WsMsg::Ping(p))) => {
-                                        let _ = write.send(WsMsg::Pong(p)).await;
-                                    }
-                                    Some(Ok(WsMsg::Close(_))) | None => break,
-                                    Some(Err(_)) => break,
-                                    _ => {}
                                 }
                             }
                         }
+                        update_relay_status(
+                            &statuses,
+                            &url,
+                            false,
+                            Some("连接断开，准备重连".to_string()),
+                            &on_status,
+                        );
+                        if connected_at.elapsed() >= RELAY_STABLE_RESET {
+                            backoff.reset();
+                        }
                     }
-                    update_relay_status(
-                        &statuses,
-                        &url,
-                        false,
-                        Some("连接断开，准备重连".to_string()),
-                        &on_status,
-                    );
                 }
                 Ok(Err(e)) => {
                     update_relay_status(&statuses, &url, false, Some(e.to_string()), &on_status);
@@ -488,11 +521,57 @@ fn spawn_relay_worker(
 
             tokio::select! {
                 _ = stop_rx.recv() => break,
-                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = tokio::time::sleep(backoff.next_delay()) => {}
             }
-            backoff_secs = (backoff_secs * 2).min(60);
         }
     });
+}
+
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_PING_INTERVAL: Duration = Duration::from_secs(45);
+const RELAY_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_STALE_TIMEOUT: Duration = Duration::from_secs(105);
+const RELAY_STABLE_RESET: Duration = Duration::from_secs(20);
+
+/// Relay 重连退避策略：指数退避 + 封顶 + 少量抖动，稳定连接后重置。
+#[derive(Debug, Clone)]
+struct RelayBackoff {
+    current_secs: u64,
+}
+
+impl RelayBackoff {
+    const INITIAL_SECS: u64 = 2;
+    const MAX_SECS: u64 = 60;
+
+    fn new() -> Self {
+        Self {
+            current_secs: Self::INITIAL_SECS,
+        }
+    }
+
+    #[cfg(test)]
+    fn current_secs(&self) -> u64 {
+        self.current_secs
+    }
+
+    fn reset(&mut self) {
+        self.current_secs = Self::INITIAL_SECS;
+    }
+
+    fn advance(&mut self) {
+        self.current_secs = self
+            .current_secs
+            .saturating_mul(2)
+            .min(Self::MAX_SECS);
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let base = self.current_secs;
+        let max_jitter = (base / 5).max(1);
+        let jitter = rand::random::<u64>() % (max_jitter + 1);
+        self.advance();
+        Duration::from_secs(base.saturating_add(jitter))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -773,5 +852,31 @@ mod tests {
             parse_proxy_url("socks5://127.0.0.1:7891").unwrap(),
             ProxyTarget::Socks5("127.0.0.1".to_string(), 7891)
         );
+    }
+
+    #[test]
+    fn relay_backoff_doubles_caps_and_resets() {
+        let mut backoff = RelayBackoff::new();
+        assert_eq!(backoff.current_secs(), 2);
+        let expected = [4u64, 8, 16, 32, 60, 60];
+        for next in expected {
+            backoff.advance();
+            assert_eq!(backoff.current_secs(), next);
+        }
+        backoff.reset();
+        assert_eq!(backoff.current_secs(), 2);
+    }
+
+    #[test]
+    fn relay_backoff_delay_stays_within_jitter_bounds() {
+        let mut backoff = RelayBackoff::new();
+        for _ in 0..6 {
+            let base = backoff.current_secs();
+            let delay = backoff.next_delay();
+            let max_jitter = (base / 5).max(1);
+            assert!(delay >= Duration::from_secs(base));
+            assert!(delay <= Duration::from_secs(base + max_jitter));
+        }
+        assert_eq!(backoff.current_secs(), RelayBackoff::MAX_SECS);
     }
 }
