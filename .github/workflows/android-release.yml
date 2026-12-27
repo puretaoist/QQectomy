@@ -76,14 +76,22 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27
+      - name: Locate or install Android NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
+          else
+            NDK_DIR=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$NDK_DIR" ]; then
+              yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+              "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+              NDK_DIR="$SDK/ndk/27.2.12479018"
+            fi
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
 
       - name: Setup Rust (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
