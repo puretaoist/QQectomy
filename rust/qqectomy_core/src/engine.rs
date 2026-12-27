@@ -30,9 +30,8 @@ use crate::p2p::{
     NOSTR_SMALL_MEDIA_PREFIX, P2P_SIGNAL_PREFIX, SMALL_MEDIA_NOSTR_LIMIT_BYTES,
 };
 use crate::social::{
-    normalize_group_members, random_group_id, sign_group_invite, sign_group_update,
-    sign_group_update_with_avatar,
-    sign_profile_update, sign_profile_update_with_avatar, valid_avatar_sha256,
+    normalize_group_members, random_group_id, sign_group_invite, sign_group_update_with_avatar,
+    sign_profile_update_with_avatar, valid_avatar_sha256,
     valid_group_state_members, validate_avatar_png, verify_group_state_sig_with_avatar,
     verify_profile_update, SocialControl, AVATAR_MAX_BYTES, AVATAR_MIME_PNG,
     SOCIAL_CTRL_PREFIX,
@@ -5129,6 +5128,7 @@ enum CommandRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::social::{sign_group_update, sign_profile_update};
 
     fn test_avatar_png(width: u32) -> Vec<u8> {
         crate::social::test_avatar_png(width, width)

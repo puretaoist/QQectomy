@@ -124,7 +124,10 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
             saw_iend = true;
             offset = chunk_end;
             break;
-        } else if chunk_type[0].is_ascii_uppercase() && chunk_type != b"PLTE" {
+        } else if chunk_type[0].is_ascii_uppercase()
+            && chunk_type != b"PLTE"
+            && chunk_type != b"IHDR"
+        {
             return Err("头像 PNG 包含未知关键分块".to_string());
         }
         offset = chunk_end;
