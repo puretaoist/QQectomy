@@ -76,10 +76,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('你好，Nostr 主力通道'), findsOneWidget);
 
-    // 5. 切到「设置」与「我的」槽，验证各页无报错
+    // 5. 切到「设置」与「我的」槽，验证各页无报错且包含 P2P 开关与 IP 隐私提示
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('外观与主题'), findsOneWidget);
+    expect(find.text('启用 P2P 端到端直连'), findsOneWidget);
+
+    // 6. 验证 P2P 开关与代理禁连策略
+    await ctrl.setP2pEnabled(true);
+    expect(ctrl.p2pStatus.enabled, isTrue);
+    expect(ctrl.p2pStatus.blockedByProxy, isFalse);
+
+    await ctrl.setNostrProxy('http://127.0.0.1:7890');
+    expect(ctrl.p2pStatus.blockedByProxy, isTrue);
+
+    expect(TransportKind.fromWire('p2p'), TransportKind.p2p);
 
     await tester.tap(find.text('我的'));
     await tester.pumpAndSettle();

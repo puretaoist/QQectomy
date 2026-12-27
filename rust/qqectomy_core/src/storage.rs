@@ -145,6 +145,63 @@ impl Storage {
             );
             ",
         )?;
+        // 兼容老数据库：安全补充 messages.fallback_reason 列
+        let mut has_fallback = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                if name == "fallback_reason" {
+                    has_fallback = true;
+                    break;
+                }
+            }
+        }
+        if !has_fallback {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN fallback_reason TEXT", [])?;
+        }
+        Ok(())
+    }
+
+    pub fn media_dir(&self) -> &Path {
+        &self.media_dir
+    }
+
+    /// 按 SHA-256 查找本地已落盘校验的媒体文件，用于 P2P 并发请求去重与秒传跳过。
+    pub fn find_media_by_sha256(&self, sha256: &str) -> Result<Option<PathBuf>, StorageError> {
+        let fname: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT file_name FROM media_blobs WHERE sha256 = ?1",
+                params![sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(name) = fname {
+            let p = self.media_dir.join(name);
+            if p.exists() {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 注册一个已校验 SHA-256 并原子改名落盘的媒体文件（供 P2P `.part` 落盘后调用）。
+    pub fn register_verified_media_file(
+        &self,
+        sha256: &str,
+        stored_file_name: &str,
+        size_bytes: u64,
+        now_secs: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO media_blobs(sha256, file_name, size_bytes, last_used_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(sha256) DO UPDATE SET last_used_at = excluded.last_used_at",
+            params![sha256, stored_file_name, size_bytes as i64, now_secs],
+        )?;
+        self.prune_media_to_quota()?;
         Ok(())
     }
 
@@ -400,8 +457,8 @@ impl Storage {
             "INSERT OR IGNORE INTO messages(
                 id, conversation_id, sender_id, sender_name, body,
                 transport, encrypted, outgoing, status, created_at,
-                attachment_name, attachment_path, attachment_size, error
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                attachment_name, attachment_path, attachment_size, error, fallback_reason
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 msg.id,
                 msg.conversation_id,
@@ -417,6 +474,7 @@ impl Storage {
                 msg.attachment_path,
                 msg.attachment_size,
                 msg.error,
+                msg.fallback_reason,
             ],
         )?;
         if changed == 0 {
@@ -453,17 +511,29 @@ impl Storage {
         status: MessageStatus,
         transport: TransportKind,
         error: Option<&str>,
+        fallback_reason: Option<&str>,
     ) -> Result<Option<Message>, StorageError> {
         self.conn.execute(
-            "UPDATE messages SET status = ?2, transport = ?3, error = ?4 WHERE id = ?1",
-            params![id, status_to_str(status), transport_to_str(transport), error],
+            "UPDATE messages
+             SET status = ?2,
+                 transport = ?3,
+                 error = ?4,
+                 fallback_reason = COALESCE(?5, fallback_reason)
+             WHERE id = ?1",
+            params![
+                id,
+                status_to_str(status),
+                transport_to_str(transport),
+                error,
+                fallback_reason,
+            ],
         )?;
         Ok(self
             .conn
             .query_row(
                 "SELECT id, conversation_id, sender_id, sender_name, body,
                         transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error
+                        attachment_name, attachment_path, attachment_size, error, fallback_reason
                  FROM messages WHERE id = ?1",
                 params![id],
                 row_to_message,
@@ -484,7 +554,7 @@ impl Storage {
             let mut stmt = self.conn.prepare(
                 "SELECT id, conversation_id, sender_id, sender_name, body,
                         transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error
+                        attachment_name, attachment_path, attachment_size, error, fallback_reason
                  FROM messages
                  WHERE conversation_id = ?1 AND created_at < ?2
                  ORDER BY created_at DESC, id DESC
@@ -498,7 +568,7 @@ impl Storage {
             let mut stmt = self.conn.prepare(
                 "SELECT id, conversation_id, sender_id, sender_name, body,
                         transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error
+                        attachment_name, attachment_path, attachment_size, error, fallback_reason
                  FROM messages
                  WHERE conversation_id = ?1
                  ORDER BY created_at DESC, id DESC
@@ -524,7 +594,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT id, conversation_id, sender_id, sender_name, body,
                     transport, encrypted, outgoing, status, created_at,
-                    attachment_name, attachment_path, attachment_size, error
+                    attachment_name, attachment_path, attachment_size, error, fallback_reason
              FROM messages
              WHERE body LIKE ?1
              ORDER BY created_at DESC
@@ -663,6 +733,7 @@ fn str_to_route(s: &str) -> RoutePreference {
 
 fn transport_to_str(t: TransportKind) -> &'static str {
     match t {
+        TransportKind::P2p => "p2p",
         TransportKind::Nostr => "nostr",
         TransportKind::Email => "email",
     }
@@ -670,6 +741,7 @@ fn transport_to_str(t: TransportKind) -> &'static str {
 
 fn str_to_transport(s: &str) -> TransportKind {
     match s {
+        "p2p" => TransportKind::P2p,
         "email" => TransportKind::Email,
         _ => TransportKind::Nostr,
     }
@@ -731,6 +803,7 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         attachment_path: r.get(11)?,
         attachment_size: r.get(12)?,
         error: r.get(13)?,
+        fallback_reason: r.get(14)?,
     })
 }
 
@@ -781,6 +854,7 @@ mod tests {
                 attachment_path: None,
                 attachment_size: 0,
                 error: None,
+                fallback_reason: None,
             };
             assert!(s.insert_message(&m).unwrap());
             // 重复写入幂等去重
@@ -807,6 +881,34 @@ mod tests {
         let p2 = s.store_media_blob("b.bin", &vec![2u8; 60], 200).unwrap();
         assert!(!p1.exists());
         assert!(p2.exists());
+
+        // 跨通道（P2P -> Nostr -> Email）同消息 ID 严格去重 + fallback_reason 持久化测试
+        let p2p_msg = Message {
+            id: "msg:unified-001".to_string(),
+            conversation_id: conv.id.clone(),
+            sender_id: "alice".to_string(),
+            sender_name: "Alice".to_string(),
+            body: "统一去重消息".to_string(),
+            transport: TransportKind::P2p,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 1700000100,
+            attachment_name: None,
+            attachment_path: None,
+            attachment_size: 0,
+            error: None,
+            fallback_reason: Some("P2P 降级测试".to_string()),
+        };
+        assert!(s.insert_message(&p2p_msg).unwrap());
+        let dup_email = Message {
+            transport: TransportKind::Email,
+            ..p2p_msg.clone()
+        };
+        assert!(!s.insert_message(&dup_email).unwrap());
+        let latest = s.list_messages(&conv.id, None, 1).unwrap();
+        assert_eq!(latest[0].transport, TransportKind::P2p);
+        assert_eq!(latest[0].fallback_reason.as_deref(), Some("P2P 降级测试"));
 
         let _ = fs::remove_dir_all(&dir);
     }

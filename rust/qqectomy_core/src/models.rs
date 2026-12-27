@@ -4,8 +4,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportKind {
+    P2p,
     Nostr,
     Email,
+}
+
+/// 待发送内容的体积分类（决定降级策略）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKind {
+    /// 纯文本 / 控制消息：有现成 P2P 直连走 P2P，否则直接走 Nostr，绝不等待打洞超时。
+    Text,
+    /// 小头像 / 缩略图 / 小附件（<= 28KB）：P2P -> Nostr 加密内嵌 -> Email。
+    SmallMedia,
+    /// 大图片 / 视频 / 普通文件（> 28KB）：P2P -> Email（Nostr 只传加密 manifest，不传文件本体）。
+    LargeFile,
 }
 
 /// 会话发送路由偏好。
@@ -79,7 +91,7 @@ pub enum MessageStatus {
     Failed,
 }
 
-/// 统一消息模型（Nostr 与邮箱消息归一化存储）。
+/// 统一消息模型（P2P、Nostr 与邮箱消息归一化存储）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -95,6 +107,77 @@ pub struct Message {
     pub attachment_name: Option<String>,
     pub attachment_path: Option<String>,
     pub attachment_size: i64,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+}
+
+/// 文件内容描述元数据（通过 E2EE 通道交换）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentDescriptor {
+    pub sha256: String,
+    pub mime: String,
+    pub size: u64,
+    pub file_name: String,
+}
+
+/// P2P 直连配置（默认关闭，需用户确认 IP 暴露提示；代理不支持 UDP 时自动禁止直连）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pConfig {
+    pub enabled: bool,
+    pub stun_servers: Vec<String>,
+    /// 单次直连打洞超时（3000～5000ms）。
+    pub timeout_ms: u64,
+}
+
+impl Default for P2pConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            stun_servers: vec![
+                "stun.miwifi.com:3478".to_string(),
+                "stun.qq.com:3478".to_string(),
+                "stun.cloudflare.com:3478".to_string(),
+                "stun.l.google.com:19302".to_string(),
+            ],
+            timeout_ms: 4000,
+        }
+    }
+}
+
+/// 单个活跃 P2P 对端会话状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pPeerStatus {
+    pub peer_pubkey: String,
+    pub session_id: String,
+    pub remote_addr: String,
+    pub connected: bool,
+    pub last_seen_at: i64,
+}
+
+/// P2P 全局状态摘要。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct P2pStatus {
+    pub enabled: bool,
+    pub blocked_by_proxy: bool,
+    pub block_reason: Option<String>,
+    pub local_candidates: Vec<String>,
+    pub public_candidate: Option<String>,
+    pub active_peers: Vec<P2pPeerStatus>,
+}
+
+/// P2P 文件传输实时进度事件载荷。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pTransferProgress {
+    pub transfer_id: String,
+    pub conversation_id: String,
+    pub sha256: String,
+    pub file_name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub outgoing: bool,
+    /// `"in_progress"` | `"completed"` | `"failed"` | `"cancelled"`
+    pub status: String,
     pub error: Option<String>,
 }
 
@@ -175,4 +258,6 @@ pub enum CoreEvent {
     ConversationUpdated { conversation: Conversation },
     RelayStatusChanged { relays: Vec<RelayStatus> },
     EmailStatusChanged { connected: bool, note: String },
+    P2pStatusChanged { status: P2pStatus },
+    P2pTransferProgress { progress: P2pTransferProgress },
 }

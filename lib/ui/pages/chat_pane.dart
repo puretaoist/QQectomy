@@ -272,10 +272,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             const SizedBox(height: 12),
             _infoLine(
               '传输通道',
-              m.transport == TransportKind.nostr
-                  ? '⚡ Nostr 中继（主力）'
-                  : '✉️ 标准邮箱（兜底）',
+              switch (m.transport) {
+                TransportKind.p2p => '🔗 P2P 直连（零中继）',
+                TransportKind.nostr => '⚡ Nostr 中继（主力）',
+                TransportKind.email => '✉️ 标准邮箱（兜底）',
+              },
             ),
+            if (m.fallbackReason != null && m.fallbackReason!.isNotEmpty)
+              _infoLine('路由/降级', m.fallbackReason!),
             _infoLine(
               '加密状态',
               m.encrypted ? '🔒 端到端加密（secp256k1 / NIP-44）' : '明文兼容邮件',
@@ -357,6 +361,35 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               ),
             if (conv.kind == ConversationKind.group)
               _infoLine('加密小群成员', '${conv.members.length} 人'),
+            if (conv.peerPubkey != null && conv.peerPubkey!.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  FilledButton.tonalIcon(
+                    icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                    label: Text(
+                      ref
+                              .read(echoControllerProvider)
+                              .p2pStatus
+                              .isPeerConnected(conv.peerPubkey)
+                          ? 'P2P 已直连'
+                          : '尝试 P2P 直连',
+                    ),
+                    onPressed: () async {
+                      final ctrl = ref.read(echoControllerProvider);
+                      try {
+                        await ctrl.connectP2pPeer(conv.peerPubkey!);
+                        messenger.showSnackBar(
+                          const SnackBar(content: Text('已通过 Nostr 加密信令发起 P2P 打洞…')),
+                        );
+                      } on Object catch (e) {
+                        messenger.showSnackBar(SnackBar(content: Text('$e')));
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
           ],
         ),
       ),
@@ -448,9 +481,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final listTopPad = topInset + TgChatHeader.totalHeight + 8;
     final listBottomPad = TgChatInputBar.reserve(context) + 10;
 
+    final p2pConnected = ctrl.p2pStatus.isPeerConnected(conv?.peerPubkey);
+    final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
     final subtitle = conv == null
         ? ''
         : <String>[
+            if (p2pConnected) '🔗P2P',
             if (conv.hasNostr) '⚡Nostr',
             if (conv.hasEmail) '✉️邮箱',
             conv.preferredRoute.label,
@@ -661,6 +697,76 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               onTap: _jumpToLatest,
             ),
           ),
+
+          // 4.5 活跃 P2P 文件传输进度条（支持一键取消）
+          if (activeTransfers.isNotEmpty)
+            Positioned(
+              left: 12,
+              right: 70,
+              bottom: listBottomPad + 4,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  for (final tr in activeTransfers)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: GlassSurface.capsule(
+                        radius: 16,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              tr.outgoing
+                                  ? Icons.upload_rounded
+                                  : Icons.download_rounded,
+                              size: 18,
+                              color: TelegramColors.accent,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Text(
+                                    'P2P ${tr.outgoing ? "发送" : "接收"} ${tr.fileName} (${(tr.fraction * 100).round()}%)',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: TelegramColors.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  LinearProgressIndicator(
+                                    value: tr.fraction,
+                                    minHeight: 3,
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '取消 P2P 传输',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                Icons.close_rounded,
+                                size: 17,
+                                color: TelegramColors.textSecondary,
+                              ),
+                              onPressed: () =>
+                                  ctrl.cancelP2pTransfer(tr.transferId),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
 
           // 5. 悬浮毛玻璃胶囊输入栏
           Positioned(

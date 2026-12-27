@@ -149,7 +149,110 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ],
                 ),
 
-                // 2. Nostr 中继与代理
+                // 2. P2P 直连（NAT 穿透 / 零服务器中继）
+                TelegramSectionHeader(
+                  text:
+                      '🔗 P2P 直连（活跃 ${ctrl.p2pStatus.activePeers.length}）',
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '启用 P2P 端到端直连',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500,
+                                      color: TelegramColors.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '大附件与活跃对话直传，失败 3～5 秒自动降级 Nostr / 邮箱',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: TelegramColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: ctrl.p2pStatus.enabled,
+                              onChanged: (v) async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                await ctrl.setP2pEnabled(v);
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      v
+                                          ? '已开启 P2P 直连（仅向联系人加密交换候选地址）'
+                                          : '已关闭 P2P 直连',
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '隐私与 IP 提示：开启后将通过 STUN 探测并经 Nostr Gift Wrap 向联系人加密交换本机/公网 IP 与端口以尝试 UDP 打洞；若下方配置了不支持 UDP 的代理，将自动禁止 P2P 直连以防真实 IP 泄露。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: TelegramColors.textSecondary,
+                          ),
+                        ),
+                        if (ctrl.p2pStatus.blockedByProxy) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Colors.orange.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              ctrl.p2pStatus.blockReason ??
+                                  '已配置代理且不支持 UDP 转发，已禁止 P2P 直连',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: TelegramColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ] else if (ctrl.p2pStatus.enabled) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Text(
+                            '本机候选：${ctrl.p2pStatus.localCandidates.isEmpty ? "探测中…" : ctrl.p2pStatus.localCandidates.join(", ")}\n'
+                            '公网映射（STUN）：${ctrl.p2pStatus.publicCandidate ?? "未获取（可同局域网直连）"}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.45,
+                              color: TelegramColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 3. Nostr 中继与代理
                 TelegramSectionHeader(
                   text:
                       '⚡ Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',

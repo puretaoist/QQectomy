@@ -68,6 +68,7 @@ pub struct NostrRumor {
 #[derive(Debug, Clone)]
 pub struct DecryptedNostrMessage {
     pub rumor_id: String,
+    pub message_id: Option<String>,
     pub sender_pubkey: String,
     pub recipient_pubkeys: Vec<String>,
     pub group_id: Option<String>,
@@ -141,6 +142,19 @@ pub fn build_nip17_gift_wraps(
     group_id: Option<&str>,
     group_title: Option<&str>,
 ) -> Result<(String, Vec<NostrEvent>), NostrError> {
+    build_nip17_gift_wraps_ext(sender, recipients_hex, content, group_id, group_title, None, true)
+}
+
+/// 扩展版 NIP-17 加密构造：支持注入跨通道统一 `echo-mid` 消息 ID 与控制是否给自己生成同步副本（P2P 信令不发给自己）。
+pub fn build_nip17_gift_wraps_ext(
+    sender: &EchoKeyPair,
+    recipients_hex: &[String],
+    content: &str,
+    group_id: Option<&str>,
+    group_title: Option<&str>,
+    message_id: Option<&str>,
+    include_self: bool,
+) -> Result<(String, Vec<NostrEvent>), NostrError> {
     let now = now_unix_secs();
     let mut tags: Vec<Vec<String>> = recipients_hex
         .iter()
@@ -151,6 +165,9 @@ pub fn build_nip17_gift_wraps(
     }
     if let Some(title) = group_title {
         tags.push(vec!["subject".to_string(), title.to_string()]);
+    }
+    if let Some(mid) = message_id {
+        tags.push(vec!["echo-mid".to_string(), mid.to_string()]);
     }
     let sender_pk = sender.pubkey_hex();
     let rumor_id_bytes = compute_event_id(&sender_pk, now, 14, &tags, content)?;
@@ -165,9 +182,8 @@ pub fn build_nip17_gift_wraps(
     };
     let rumor_json = serde_json::to_string(&rumor)?;
 
-    // 目标集合 = 所有接收方 + 发送方自己（用于跨设备历史同步）
     let mut targets: Vec<String> = recipients_hex.to_vec();
-    if !targets.iter().any(|p| p == &sender_pk) {
+    if include_self && !targets.iter().any(|p| p == &sender_pk) {
         targets.push(sender_pk);
     }
 
@@ -239,12 +255,14 @@ pub fn unwrap_nip17_gift_wrap(
     let mut recipients = Vec::new();
     let mut group_id = None;
     let mut group_title = None;
+    let mut message_id = None;
     for tag in &rumor.tags {
         if tag.len() >= 2 {
             match tag[0].as_str() {
                 "p" => recipients.push(tag[1].clone()),
                 "echo-group" => group_id = Some(tag[1].clone()),
                 "subject" => group_title = Some(tag[1].clone()),
+                "echo-mid" => message_id = Some(tag[1].clone()),
                 _ => {}
             }
         }
@@ -252,6 +270,7 @@ pub fn unwrap_nip17_gift_wrap(
 
     Ok(DecryptedNostrMessage {
         rumor_id: rumor.id,
+        message_id,
         sender_pubkey: rumor.pubkey,
         recipient_pubkeys: recipients,
         group_id,

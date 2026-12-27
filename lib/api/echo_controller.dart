@@ -51,6 +51,9 @@ class EchoController extends ChangeNotifier {
   List<EchoConversation> conversations = const <EchoConversation>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
+  EchoP2pStatus p2pStatus = const EchoP2pStatus();
+  final Map<String, EchoP2pTransferProgress> _transfers =
+      <String, EchoP2pTransferProgress>{};
   EchoEmailConfig emailConfig = const EchoEmailConfig();
   bool emailConnected = false;
   String emailNote = '未启用';
@@ -72,6 +75,14 @@ class EchoController extends ChangeNotifier {
 
   List<EchoMessage> messagesOf(String conversationId) =>
       _messages[conversationId] ?? const <EchoMessage>[];
+
+  List<EchoP2pTransferProgress> activeTransfersOf(String conversationId) =>
+      _transfers.values
+          .where(
+            (t) =>
+                t.conversationId == conversationId && t.status == 'in_progress',
+          )
+          .toList(growable: false);
 
   Future<void> bootstrap(String dataDir) async {
     if (initialized) return;
@@ -107,6 +118,9 @@ class EchoController extends ChangeNotifier {
 
     final proxyRaw = await client.command('get_nostr_proxy');
     nostrProxy = ((proxyRaw as Map<String, dynamic>)['proxy'] ?? '').toString();
+
+    final p2pRaw = await client.command('get_p2p_status');
+    p2pStatus = EchoP2pStatus.fromJson(p2pRaw as Map<String, dynamic>);
 
     final emailRaw = await client.command('get_email_config');
     emailConfig = EchoEmailConfig.fromJson(emailRaw as Map<String, dynamic>);
@@ -149,6 +163,21 @@ class EchoController extends ChangeNotifier {
         case 'email_status_changed':
           emailConnected = (ev['connected'] as bool?) ?? false;
           emailNote = (ev['note'] ?? '').toString();
+          dirty = true;
+        case 'p2p_status_changed':
+          p2pStatus = EchoP2pStatus.fromJson(
+            ev['status'] as Map<String, dynamic>,
+          );
+          dirty = true;
+        case 'p2p_transfer_progress':
+          final prog = EchoP2pTransferProgress.fromJson(
+            ev['progress'] as Map<String, dynamic>,
+          );
+          if (prog.status == 'in_progress') {
+            _transfers[prog.transferId] = prog;
+          } else {
+            _transfers.remove(prog.transferId);
+          }
           dirty = true;
       }
     }
@@ -355,6 +384,28 @@ class EchoController extends ChangeNotifier {
     });
     nostrProxy = proxy.trim();
     await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> setP2pEnabled(bool enabled) async {
+    final raw = await client.command('set_p2p_enabled', <String, dynamic>{
+      'enabled': enabled,
+    });
+    p2pStatus = EchoP2pStatus.fromJson(raw as Map<String, dynamic>);
+    notifyListeners();
+  }
+
+  Future<void> connectP2pPeer(String pubkeyHex) async {
+    await client.command('connect_p2p_peer', <String, dynamic>{
+      'pubkey_hex': pubkeyHex,
+    });
+  }
+
+  Future<void> cancelP2pTransfer(String transferId) async {
+    await client.command('cancel_p2p_transfer', <String, dynamic>{
+      'transfer_id': transferId,
+    });
+    _transfers.remove(transferId);
     notifyListeners();
   }
 

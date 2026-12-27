@@ -64,6 +64,7 @@ custom_header!(XEchoPubkey, "X-Echo-Pubkey");
 custom_header!(XEchoGroupId, "X-Echo-Group-Id");
 custom_header!(XEchoGroupTitle, "X-Echo-Group-Title");
 custom_header!(XEchoAttachmentEnc, "X-Echo-Attachment-Enc");
+custom_header!(XEchoMsgId, "X-Echo-Msg-Id");
 
 /// 待发送的邮件请求。
 pub struct OutgoingEmail {
@@ -75,6 +76,8 @@ pub struct OutgoingEmail {
     pub group_id: Option<String>,
     pub group_title: Option<String>,
     pub attachment: Option<(String, Vec<u8>)>,
+    /// 跨通道统一消息 ID（用于 P2P / Nostr / Email 降级去重）。
+    pub echo_msg_id: Option<String>,
 }
 
 /// 从 IMAP 解析出的入站消息。
@@ -82,6 +85,7 @@ pub struct OutgoingEmail {
 pub struct IncomingEmail {
     pub uid: u32,
     pub message_id: String,
+    pub echo_msg_id: Option<String>,
     pub from_email: String,
     pub from_name: String,
     pub to_emails: Vec<String>,
@@ -305,6 +309,9 @@ pub async fn send_email(
     if let Some(gt) = req.group_title {
         builder = builder.header(XEchoGroupTitle(gt));
     }
+    if let Some(mid) = req.echo_msg_id {
+        builder = builder.header(XEchoMsgId(mid));
+    }
 
     let message = if let Some((att_name, mut att_bytes)) = req.attachment {
         let mut final_name = att_name.clone();
@@ -443,6 +450,7 @@ pub fn parse_incoming_mime(
 
     let is_echo_chat = header_str(&msg, "X-Echo-Chat").is_some()
         || header_str(&msg, "Chat-Version").is_some();
+    let echo_msg_id = header_str(&msg, "X-Echo-Msg-Id").filter(|s| !s.is_empty());
     let sender_pubkey_hex = header_str(&msg, "X-Echo-Pubkey");
     let group_id = header_str(&msg, "X-Echo-Group-Id")
         .or_else(|| header_str(&msg, "Chat-Group-ID"));
@@ -516,6 +524,7 @@ pub fn parse_incoming_mime(
     Some(IncomingEmail {
         uid,
         message_id,
+        echo_msg_id,
         from_email,
         from_name,
         to_emails,

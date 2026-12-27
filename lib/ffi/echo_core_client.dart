@@ -127,6 +127,7 @@ class NativeEchoCoreClient implements EchoCoreClient {
 class InMemoryEchoCoreClient implements EchoCoreClient {
   String _displayName = '我';
   String _nostrProxy = '';
+  bool _p2pEnabled = false;
   Map<String, dynamic> _emailConfig = <String, dynamic>{
     'enabled': false,
     'email': '',
@@ -287,6 +288,21 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
       case 'set_nostr_proxy':
         _nostrProxy = (a['proxy'] ?? '').toString();
         return <String, dynamic>{'proxy': _nostrProxy};
+      case 'get_p2p_status':
+        return _buildP2pStatus();
+      case 'set_p2p_enabled':
+        _p2pEnabled = (a['enabled'] as bool?) ?? false;
+        return _buildP2pStatus();
+      case 'connect_p2p_peer':
+        if (!_p2pEnabled) {
+          throw const EchoCoreException('请先在设置中开启 P2P 直连');
+        }
+        if (_nostrProxy.trim().isNotEmpty) {
+          throw const EchoCoreException('已配置代理且不支持 UDP 转发，已禁止 P2P 直连');
+        }
+        return <String, dynamic>{'started': true};
+      case 'cancel_p2p_transfer':
+        return <String, dynamic>{'ok': true};
       case 'reconnect_relays':
         return <String, dynamic>{'restarted': true};
       case 'reset_default_relays':
@@ -315,6 +331,22 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
       default:
         throw EchoCoreException('未知命令: $cmd');
     }
+  }
+
+  Map<String, dynamic> _buildP2pStatus() {
+    final blocked = _nostrProxy.trim().isNotEmpty;
+    return <String, dynamic>{
+      'enabled': _p2pEnabled,
+      'blocked_by_proxy': blocked,
+      'block_reason': blocked
+          ? '已配置代理且不支持 UDP 转发，已自动禁止 P2P 直连以防 IP 泄露'
+          : null,
+      'local_candidates': _p2pEnabled && !blocked
+          ? <String>['127.0.0.1:45678']
+          : <String>[],
+      'public_candidate': null,
+      'active_peers': <Map<String, dynamic>>[],
+    };
   }
 
   @override

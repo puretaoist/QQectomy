@@ -5,6 +5,7 @@ pub mod email;
 pub mod engine;
 pub mod models;
 pub mod nostr;
+pub mod p2p;
 pub mod storage;
 
 use crate::engine::EchoEngine;

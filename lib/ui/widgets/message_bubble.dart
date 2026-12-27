@@ -60,11 +60,15 @@ class MessageBubble extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         Icon(
-          message.transport == TransportKind.nostr
-              ? Icons.bolt
-              : Icons.mail_outline,
+          switch (message.transport) {
+            TransportKind.p2p => Icons.swap_horiz_rounded,
+            TransportKind.nostr => Icons.bolt,
+            TransportKind.email => Icons.mail_outline,
+          },
           size: 11.5,
-          color: metaColor,
+          color: message.transport == TransportKind.p2p
+              ? TelegramColors.online
+              : metaColor,
         ),
         const SizedBox(width: 2),
         Icon(

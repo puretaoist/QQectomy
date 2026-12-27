@@ -2,13 +2,27 @@
 library;
 
 enum TransportKind {
+  p2p,
   nostr,
   email;
 
-  static TransportKind fromWire(String? s) =>
-      s == 'email' ? TransportKind.email : TransportKind.nostr;
+  static TransportKind fromWire(String? s) => switch (s) {
+    'p2p' => TransportKind.p2p,
+    'email' => TransportKind.email,
+    _ => TransportKind.nostr,
+  };
 
-  String get wire => this == TransportKind.email ? 'email' : 'nostr';
+  String get wire => switch (this) {
+    TransportKind.p2p => 'p2p',
+    TransportKind.nostr => 'nostr',
+    TransportKind.email => 'email',
+  };
+
+  String get label => switch (this) {
+    TransportKind.p2p => 'P2P 直连',
+    TransportKind.nostr => 'Nostr 中继',
+    TransportKind.email => '邮箱兜底',
+  };
 }
 
 enum RoutePreference {
@@ -159,6 +173,7 @@ class EchoMessage {
   final String? attachmentPath;
   final int attachmentSize;
   final String? error;
+  final String? fallbackReason;
 
   const EchoMessage({
     required this.id,
@@ -175,6 +190,7 @@ class EchoMessage {
     this.attachmentPath,
     this.attachmentSize = 0,
     this.error,
+    this.fallbackReason,
   });
 
   factory EchoMessage.fromJson(Map<String, dynamic> j) => EchoMessage(
@@ -192,6 +208,7 @@ class EchoMessage {
     attachmentPath: j['attachment_path'] as String?,
     attachmentSize: (j['attachment_size'] as num?)?.toInt() ?? 0,
     error: j['error'] as String?,
+    fallbackReason: j['fallback_reason'] as String?,
   );
 }
 
@@ -287,4 +304,109 @@ class EchoStorageStats {
     messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
     conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
   );
+}
+
+class EchoP2pPeerStatus {
+  final String peerPubkey;
+  final String sessionId;
+  final String remoteAddr;
+  final bool connected;
+  final int lastSeenAt;
+
+  const EchoP2pPeerStatus({
+    required this.peerPubkey,
+    required this.sessionId,
+    required this.remoteAddr,
+    required this.connected,
+    required this.lastSeenAt,
+  });
+
+  factory EchoP2pPeerStatus.fromJson(Map<String, dynamic> j) =>
+      EchoP2pPeerStatus(
+        peerPubkey: (j['peer_pubkey'] ?? '') as String,
+        sessionId: (j['session_id'] ?? '') as String,
+        remoteAddr: (j['remote_addr'] ?? '') as String,
+        connected: (j['connected'] as bool?) ?? false,
+        lastSeenAt: (j['last_seen_at'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class EchoP2pStatus {
+  final bool enabled;
+  final bool blockedByProxy;
+  final String? blockReason;
+  final List<String> localCandidates;
+  final String? publicCandidate;
+  final List<EchoP2pPeerStatus> activePeers;
+
+  const EchoP2pStatus({
+    this.enabled = false,
+    this.blockedByProxy = false,
+    this.blockReason,
+    this.localCandidates = const <String>[],
+    this.publicCandidate,
+    this.activePeers = const <EchoP2pPeerStatus>[],
+  });
+
+  bool isPeerConnected(String? pubkeyHex) {
+    if (pubkeyHex == null || pubkeyHex.isEmpty) return false;
+    return activePeers.any((p) => p.peerPubkey == pubkeyHex && p.connected);
+  }
+
+  factory EchoP2pStatus.fromJson(Map<String, dynamic> j) => EchoP2pStatus(
+    enabled: (j['enabled'] as bool?) ?? false,
+    blockedByProxy: (j['blocked_by_proxy'] as bool?) ?? false,
+    blockReason: j['block_reason'] as String?,
+    localCandidates:
+        ((j['local_candidates'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((e) => e.toString())
+            .toList(growable: false),
+    publicCandidate: j['public_candidate'] as String?,
+    activePeers:
+        ((j['active_peers'] as List<dynamic>?) ?? const <dynamic>[])
+            .whereType<Map<String, dynamic>>()
+            .map(EchoP2pPeerStatus.fromJson)
+            .toList(growable: false),
+  );
+}
+
+class EchoP2pTransferProgress {
+  final String transferId;
+  final String conversationId;
+  final String sha256;
+  final String fileName;
+  final int totalBytes;
+  final int transferredBytes;
+  final bool outgoing;
+  final String status;
+  final String? error;
+
+  const EchoP2pTransferProgress({
+    required this.transferId,
+    required this.conversationId,
+    required this.sha256,
+    required this.fileName,
+    required this.totalBytes,
+    required this.transferredBytes,
+    required this.outgoing,
+    required this.status,
+    this.error,
+  });
+
+  double get fraction => totalBytes <= 0
+      ? 0
+      : (transferredBytes / totalBytes).clamp(0.0, 1.0);
+
+  factory EchoP2pTransferProgress.fromJson(Map<String, dynamic> j) =>
+      EchoP2pTransferProgress(
+        transferId: (j['transfer_id'] ?? '') as String,
+        conversationId: (j['conversation_id'] ?? '') as String,
+        sha256: (j['sha256'] ?? '') as String,
+        fileName: (j['file_name'] ?? '') as String,
+        totalBytes: (j['total_bytes'] as num?)?.toInt() ?? 0,
+        transferredBytes: (j['transferred_bytes'] as num?)?.toInt() ?? 0,
+        outgoing: (j['outgoing'] as bool?) ?? false,
+        status: (j['status'] ?? 'in_progress') as String,
+        error: j['error'] as String?,
+      );
 }
