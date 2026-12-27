@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
@@ -12,6 +13,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
 import '../ffi/echo_core_client.dart';
+import 'avatar_processor.dart';
 import 'echo_models.dart';
 
 /// 内存中每个会话最多保留的消息条数，严格防止长时间聊天内存膨胀。
@@ -55,6 +57,7 @@ class EchoController extends ChangeNotifier {
   bool appLocked = false;
   void Function(String accountDir)? onAccountDirectoryChanged;
   List<EchoConversation> conversations = const <EchoConversation>[];
+  List<EchoContact> contacts = const <EchoContact>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
   EchoP2pStatus p2pStatus = const EchoP2pStatus();
@@ -79,8 +82,46 @@ class EchoController extends ChangeNotifier {
 
   int get enabledRelayCount => relays.where((r) => r.enabled).length;
 
+  List<EchoConversation> get acceptedConversations => conversations
+      .where((c) => !c.isPendingRequest)
+      .toList(growable: false);
+
+  List<EchoConversation> get pendingRequests => conversations
+      .where((c) => c.isPendingRequest)
+      .toList(growable: false);
+
   List<EchoMessage> messagesOf(String conversationId) =>
       _messages[conversationId] ?? const <EchoMessage>[];
+
+  EchoContact? contactForPeer({String? pubkeyHex, String? email}) {
+    final pk = (pubkeyHex ?? '').trim();
+    final em = (email ?? '').trim().toLowerCase();
+    for (final c in contacts) {
+      if (pk.isNotEmpty && c.pubkeyHex == pk) return c;
+      if (em.isNotEmpty && (c.email ?? '').trim().toLowerCase() == em) {
+        return c;
+      }
+    }
+    return null;
+  }
+
+  EchoContact? contactForSenderId(String senderId) {
+    final raw = senderId.trim();
+    if (raw.contains('@')) return contactForPeer(email: raw);
+    return contactForPeer(pubkeyHex: raw);
+  }
+
+  String? avatarPathForSenderId(String senderId) =>
+      contactForSenderId(senderId)?.avatarPath;
+
+  String? avatarPathForConversation(EchoConversation conv) {
+    final ownPath = conv.avatarPath?.trim() ?? '';
+    if (ownPath.isNotEmpty) return ownPath;
+    return contactForPeer(
+      pubkeyHex: conv.peerPubkey,
+      email: conv.peerEmail,
+    )?.avatarPath;
+  }
 
   List<EchoP2pTransferProgress> activeTransfersOf(String conversationId) =>
       _transfers.values
@@ -140,6 +181,11 @@ class EchoController extends ChangeNotifier {
         .map((e) => EchoConversation.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
 
+    final contactRaw = (await client.command('list_contacts')) as List<dynamic>;
+    contacts = contactRaw
+        .map((e) => EchoContact.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+
     final relayRaw = (await client.command('list_relays')) as List<dynamic>;
     relays = relayRaw
         .map((e) => EchoRelayStatus.fromJson(e as Map<String, dynamic>))
@@ -157,6 +203,52 @@ class EchoController extends ChangeNotifier {
 
     final statsRaw = await client.command('get_storage_stats');
     storageStats = EchoStorageStats.fromJson(statsRaw as Map<String, dynamic>);
+    await _requestMissingAvatars();
+  }
+
+  Future<void> _requestMissingAvatars() async {
+    if (!p2pStatus.activePeers.any((p) => p.connected)) return;
+    for (final contact in contacts) {
+      final pk = contact.pubkeyHex?.trim() ?? '';
+      final sha = contact.avatarSha256?.trim() ?? '';
+      if (pk.isEmpty || sha.isEmpty || contact.avatarPath != null) continue;
+      try {
+        await client.command('request_avatar', <String, dynamic>{
+          'peer_pubkey': pk,
+        });
+      } on Object {
+        continue;
+      }
+    }
+    for (final conv in conversations) {
+      await _requestGroupAvatarIfMissing(conv);
+    }
+  }
+
+  /// 群资料更新可能只带哈希不带字节，收到后立即按需向在线的群主拉取群头像。
+  Future<void> _requestGroupAvatarIfMissing(EchoConversation conv) async {
+    if (conv.kind != ConversationKind.group ||
+        conv.leftOrRemoved ||
+        conv.requestState != 'accepted' ||
+        !conv.id.startsWith('grp:')) {
+      return;
+    }
+    final owner = conv.groupOwner?.trim() ?? '';
+    final sha = conv.avatarSha256?.trim() ?? '';
+    if (owner.isEmpty ||
+        sha.isEmpty ||
+        conv.avatarPath != null ||
+        !p2pStatus.isPeerConnected(owner)) {
+      return;
+    }
+    try {
+      await client.command('request_avatar', <String, dynamic>{
+        'peer_pubkey': owner,
+        'group_id': conv.id.substring(4),
+      });
+    } on Object {
+      return;
+    }
   }
 
   Future<void> _drainEvents() async {
@@ -182,6 +274,10 @@ class EchoController extends ChangeNotifier {
             ev['conversation'] as Map<String, dynamic>,
           );
           _upsertConversationInMemory(conv);
+          await _requestGroupAvatarIfMissing(conv);
+          dirty = true;
+        case 'contact_updated':
+          await _reloadCoreState();
           dirty = true;
         case 'relay_status_changed':
           final raw = (ev['relays'] as List<dynamic>?) ?? const <dynamic>[];
@@ -197,6 +293,7 @@ class EchoController extends ChangeNotifier {
           p2pStatus = EchoP2pStatus.fromJson(
             ev['status'] as Map<String, dynamic>,
           );
+          await _requestMissingAvatars();
           dirty = true;
         case 'p2p_transfer_progress':
           final prog = EchoP2pTransferProgress.fromJson(
@@ -304,7 +401,7 @@ class EchoController extends ChangeNotifier {
       'email': email,
     });
     final conv = EchoConversation.fromJson(raw as Map<String, dynamic>);
-    _upsertConversationInMemory(conv);
+    await _reloadCoreState();
     notifyListeners();
     return conv;
   }
@@ -318,9 +415,99 @@ class EchoController extends ChangeNotifier {
       'members': members,
     });
     final conv = EchoConversation.fromJson(raw as Map<String, dynamic>);
+    await _reloadCoreState();
+    notifyListeners();
+    return conv;
+  }
+
+  Future<EchoConversation> openSavedMessages() async {
+    final raw = await client.command('open_saved_messages');
+    final conv = EchoConversation.fromJson(raw as Map<String, dynamic>);
     _upsertConversationInMemory(conv);
     notifyListeners();
     return conv;
+  }
+
+  Future<void> updateContact({
+    required String id,
+    String? localAlias,
+    bool? favorite,
+    bool? muted,
+    String? trustState,
+  }) async {
+    await client.command('update_contact', <String, dynamic>{
+      'id': id,
+      if (localAlias != null) 'local_alias': localAlias,
+      if (favorite != null) 'favorite': favorite,
+      if (muted != null) 'muted': muted,
+      if (trustState != null) 'trust_state': trustState,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> deleteContact(
+    String id, {
+    bool deleteMessages = false,
+  }) async {
+    await client.command('delete_contact', <String, dynamic>{
+      'id': id,
+      'delete_messages': deleteMessages,
+    });
+    if (deleteMessages) {
+      _messages.remove(id);
+    }
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> respondMessageRequest({
+    required String conversationId,
+    required String action,
+  }) async {
+    await client.command('respond_message_request', <String, dynamic>{
+      'conversation_id': conversationId,
+      'action': action,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> renameGroup(String conversationId, String title) async {
+    await client.command('rename_group', <String, dynamic>{
+      'conversation_id': conversationId,
+      'title': title,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> updateGroupMembers(
+    String conversationId,
+    List<String> members,
+  ) async {
+    await client.command('update_group_members', <String, dynamic>{
+      'conversation_id': conversationId,
+      'members': members,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> leaveGroup(String conversationId) async {
+    await client.command('leave_group', <String, dynamic>{
+      'conversation_id': conversationId,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> disbandGroup(String conversationId) async {
+    await client.command('disband_group', <String, dynamic>{
+      'conversation_id': conversationId,
+    });
+    await _reloadCoreState();
+    notifyListeners();
   }
 
   Future<void> setRoutePreference(
@@ -381,6 +568,65 @@ class EchoController extends ChangeNotifier {
 
   Future<void> setDisplayName(String name) async {
     await client.command('set_display_name', <String, dynamic>{'name': name});
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> pickAndSetAvatar() async {
+    final bytes = await _pickNormalizedAvatar();
+    if (bytes == null) return;
+    await setAvatarFromBytes(bytes);
+  }
+
+  Future<List<int>?> _pickNormalizedAvatar() async {
+    final file = await openFile(
+      acceptedTypeGroups: const <XTypeGroup>[
+        XTypeGroup(
+          label: '头像图片',
+          extensions: <String>['png', 'jpg', 'jpeg', 'webp'],
+        ),
+      ],
+    );
+    if (file == null) return null;
+    return normalizeAvatarFile(file.path);
+  }
+
+  Future<void> setAvatarFromBytes(List<int> bytes) async {
+    await client.command('set_avatar', <String, dynamic>{
+      'data_b64': base64Encode(bytes),
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearAvatar() async {
+    await client.command('clear_avatar');
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> pickAndSetGroupAvatar(String conversationId) async {
+    final bytes = await _pickNormalizedAvatar();
+    if (bytes == null) return;
+    await setGroupAvatarFromBytes(conversationId, bytes);
+  }
+
+  Future<void> setGroupAvatarFromBytes(
+    String conversationId,
+    List<int> bytes,
+  ) async {
+    await client.command('set_group_avatar', <String, dynamic>{
+      'conversation_id': conversationId,
+      'data_b64': base64Encode(bytes),
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearGroupAvatar(String conversationId) async {
+    await client.command('clear_group_avatar', <String, dynamic>{
+      'conversation_id': conversationId,
+    });
     await _reloadCoreState();
     notifyListeners();
   }
@@ -639,12 +885,14 @@ class EchoController extends ChangeNotifier {
     await client.command('set_media_quota_mb', <String, dynamic>{
       'quota_mb': mb,
     });
-    await refreshStorageStats();
+    await _reloadCoreState();
+    notifyListeners();
   }
 
   Future<void> clearMediaCache() async {
     await client.command('clear_media_cache');
-    await refreshStorageStats();
+    await _reloadCoreState();
+    notifyListeners();
   }
 
   /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。

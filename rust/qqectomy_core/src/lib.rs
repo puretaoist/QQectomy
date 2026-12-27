@@ -8,6 +8,7 @@ pub mod engine;
 pub mod models;
 pub mod nostr;
 pub mod p2p;
+pub mod social;
 pub mod storage;
 pub mod vault;
 

@@ -19,6 +19,7 @@ import '../platform/app_breakpoints.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
+import '../widgets/contact_group_dialogs.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/search_field_box.dart';
 import '../widgets/telegram_avatar.dart';
@@ -165,7 +166,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
 
     final unreadTotal = ctrl.conversations.fold<int>(
       0,
-      (sum, c) => sum + (c.unreadCount > 0 ? c.unreadCount : 0),
+      (sum, c) => sum + ((!c.muted && c.unreadCount > 0) ? c.unreadCount : 0),
     );
 
     if (ctrl.bootError != null) {
@@ -211,6 +212,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
       index: _tab,
       unreadTotal: unreadTotal,
       selfName: ctrl.identity?.displayName ?? '我',
+      selfAvatarPath: ctrl.identity?.avatarPath,
       avatarCorners: prefs.avatarCorners,
       onSelect: _selectTab,
     );
@@ -392,9 +394,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }) {
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final q = _searchQuery.toLowerCase();
+    final acceptedConvs = ctrl.acceptedConversations;
+    final pendingReqs = ctrl.pendingRequests;
     final filteredConvs = q.isEmpty
-        ? ctrl.conversations
-        : ctrl.conversations
+        ? acceptedConvs
+        : acceptedConvs
             .where(
               (c) =>
                   c.title.toLowerCase().contains(q) ||
@@ -475,7 +479,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
               onRefresh: () => _onRefresh(ctrl),
               color: TelegramColors.accent,
               backgroundColor: TelegramColors.bgHeader,
-              child: ctrl.conversations.isEmpty && q.isEmpty
+              child: acceptedConvs.isEmpty && pendingReqs.isEmpty && q.isEmpty
                   ? ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: EdgeInsets.only(top: 100, bottom: bottomReserve),
@@ -490,12 +494,24 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: EdgeInsets.only(bottom: bottomReserve),
                       children: <Widget>[
+                        if (pendingReqs.isNotEmpty && q.isEmpty)
+                          _MessageRequestsBanner(
+                            requests: pendingReqs,
+                            onRespond: (cid, action) =>
+                                ctrl.respondMessageRequest(
+                                  conversationId: cid,
+                                  action: action,
+                                ),
+                          ),
                         for (int i = 0; i < filteredConvs.length; i++) ...<Widget>[
                           _DialogRow(
                             conversation: filteredConvs[i],
                             selected:
                                 wide &&
                                 filteredConvs[i].id == _selectedConversationId,
+                            avatarPath: ctrl.avatarPathForConversation(
+                              filteredConvs[i],
+                            ),
                             avatarCorners: prefs.avatarCorners,
                             onTap: () => _openConversation(filteredConvs[i].id),
                           ),
@@ -568,9 +584,11 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                         ),
                                       ),
                                       trailing: Text(
-                                        m.transport == TransportKind.nostr
-                                            ? '⚡Nostr'
-                                            : '✉️邮箱',
+                                        switch (m.transport) {
+                                          TransportKind.p2p => '🔗P2P',
+                                          TransportKind.nostr => '⚡Nostr',
+                                          TransportKind.email => '✉️邮箱',
+                                        },
                                         style: TextStyle(
                                           fontSize: 11.5,
                                           color: TelegramColors.textMuted,
@@ -629,16 +647,33 @@ class _HomeShellState extends ConsumerState<HomeShell> {
           ListTile(
             leading: Icon(Icons.group_add, color: TelegramColors.accent),
             title: Text(
-              '新建去中心化小群（≤30人）',
+              '新建去中心化小群（≤$kGroupMaxMembers人，含自己）',
               style: TextStyle(color: TelegramColors.textPrimary),
             ),
             subtitle: Text(
-              '支持 NIP-17 加密小群，或邮箱小群兜底',
+              '优先从已有联系人选人，主动发送签名群邀请',
               style: TextStyle(color: TelegramColors.textSecondary),
             ),
             onTap: () {
               Navigator.pop(sheetCtx);
               _showCreateGroupDialog(context, ctrl);
+            },
+          ),
+          ListTile(
+            leading: Icon(Icons.bookmark_outline, color: TelegramColors.accent),
+            title: Text(
+              '我的设备 / 文件传输助手',
+              style: TextStyle(color: TelegramColors.textPrimary),
+            ),
+            subtitle: Text(
+              '独立本地备忘与文件入口，不伪装成普通好友',
+              style: TextStyle(color: TelegramColors.textSecondary),
+            ),
+            onTap: () async {
+              Navigator.pop(sheetCtx);
+              final saved = await ctrl.openSavedMessages();
+              if (!mounted) return;
+              _openConversation(saved.id);
             },
           ),
           const SizedBox(height: 8),
@@ -651,61 +686,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final nameCtl = TextEditingController();
-    final npubCtl = TextEditingController();
-    final emailCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('添加联系人 / 私聊'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TextField(
-                controller: nameCtl,
-                decoration: const InputDecoration(labelText: '备注名称'),
-              ),
-              TextField(
-                controller: npubCtl,
-                decoration: const InputDecoration(
-                  labelText: 'Nostr 公钥（npub1... 或 64位 hex，主力）',
-                ),
-              ),
-              TextField(
-                controller: emailCtl,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                  labelText: '邮箱地址（如 xxx@qq.com，兜底/附件，可选）',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final conv = await ctrl.upsertDirectChat(
-        name: nameCtl.text,
-        npubOrHex: npubCtl.text,
-        email: emailCtl.text,
-      );
-      if (!mounted) return;
+    final conv = await showAddContactDialog(context, ctrl);
+    if (conv != null && mounted) {
       _openConversation(conv.id);
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
@@ -713,60 +696,93 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final titleCtl = TextEditingController();
-    final membersCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('新建加密小群'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TextField(
-                controller: titleCtl,
-                decoration: const InputDecoration(labelText: '群名称'),
-              ),
-              TextField(
-                controller: membersCtl,
-                maxLines: 4,
-                decoration: const InputDecoration(
-                  labelText: '成员列表（每行一个 npub 或邮箱，最多30人）',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final members = membersCtl.text
-        .split(RegExp(r'[\n,;]+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final conv = await ctrl.createGroupChat(
-        title: titleCtl.text,
-        members: members,
-      );
-      if (!mounted) return;
+    final conv = await showCreateGroupDialog(context, ctrl);
+    if (conv != null && mounted) {
       _openConversation(conv.id);
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
     }
   }
+}
+
+class _MessageRequestsBanner extends StatelessWidget {
+  const _MessageRequestsBanner({
+    required this.requests,
+    required this.onRespond,
+  });
+
+  final List<EchoConversation> requests;
+  final Future<void> Function(String cid, String action) onRespond;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: TelegramColors.accent.withValues(alpha: 0.11),
+      borderRadius: BorderRadius.circular(14),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          '消息请求与群邀请（${requests.length}）',
+          style: TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w700,
+            color: TelegramColors.accent,
+          ),
+        ),
+        const SizedBox(height: 6),
+        for (final req in requests)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '${req.kind == ConversationKind.group ? "[群邀请] " : ""}${req.title}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: TelegramColors.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        req.lastMessage,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: TelegramColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => onRespond(req.id, 'accept'),
+                  child: const Text('接受'),
+                ),
+                TextButton(
+                  onPressed: () => onRespond(req.id, 'reject'),
+                  child: const Text('拒绝'),
+                ),
+                TextButton(
+                  onPressed: () => onRespond(req.id, 'block'),
+                  child: Text(
+                    '拉黑',
+                    style: TextStyle(color: TelegramColors.danger),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
 }
 
 class _KeepAlivePage extends StatefulWidget {
@@ -794,12 +810,14 @@ class _DialogRow extends StatelessWidget {
   const _DialogRow({
     required this.conversation,
     required this.selected,
+    required this.avatarPath,
     required this.avatarCorners,
     required this.onTap,
   });
 
   final EchoConversation conversation;
   final bool selected;
+  final String? avatarPath;
   final double avatarCorners;
   final VoidCallback onTap;
 
@@ -826,6 +844,7 @@ class _DialogRow extends StatelessWidget {
                   size: TelegramMetrics.avatarSize,
                   corners: avatarCorners,
                   isGroup: c.kind == ConversationKind.group,
+                  imagePath: avatarPath,
                 ),
                 const SizedBox(width: TelegramMetrics.chatAvatarGap),
                 Expanded(
@@ -953,6 +972,7 @@ class _MainTabBar extends StatefulWidget {
     required this.index,
     required this.unreadTotal,
     required this.selfName,
+    required this.selfAvatarPath,
     required this.avatarCorners,
     required this.onSelect,
   });
@@ -966,6 +986,7 @@ class _MainTabBar extends StatefulWidget {
   final int index;
   final int unreadTotal;
   final String selfName;
+  final String? selfAvatarPath;
   final double avatarCorners;
   final ValueChanged<int> onSelect;
 
@@ -1122,6 +1143,7 @@ class _MainTabBarState extends State<_MainTabBar>
                             selected: i == activeIdx,
                             unreadTotal: i == 0 ? widget.unreadTotal : 0,
                             selfName: widget.selfName,
+                            selfAvatarPath: widget.selfAvatarPath,
                             avatarCorners: widget.avatarCorners,
                             onTap: () => widget.onSelect(i),
                           ),
@@ -1154,6 +1176,7 @@ class _GlassTabButton extends StatelessWidget {
     required this.selected,
     required this.unreadTotal,
     required this.selfName,
+    required this.selfAvatarPath,
     required this.avatarCorners,
     required this.onTap,
   });
@@ -1163,6 +1186,7 @@ class _GlassTabButton extends StatelessWidget {
   final bool selected;
   final int unreadTotal;
   final String selfName;
+  final String? selfAvatarPath;
   final double avatarCorners;
   final VoidCallback onTap;
 
@@ -1209,6 +1233,7 @@ class _GlassTabButton extends StatelessWidget {
           name: selfName,
           size: 22,
           corners: avatarCorners,
+          imagePath: selfAvatarPath,
         ),
       );
     }

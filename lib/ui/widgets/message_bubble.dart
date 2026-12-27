@@ -25,6 +25,7 @@ class MessageBubble extends StatelessWidget {
   final double bubbleRadius;
   final double avatarCorners;
   final bool timeWithSeconds;
+  final String? avatarPath;
 
   const MessageBubble({
     super.key,
@@ -35,6 +36,7 @@ class MessageBubble extends StatelessWidget {
     this.bubbleRadius = TelegramMetrics.bubbleRadius,
     this.avatarCorners = 30.0,
     this.timeWithSeconds = false,
+    this.avatarPath,
   });
 
   static final RegExp _urlRegex = RegExp(r'https?://[^\s<>]+');
@@ -210,6 +212,7 @@ class MessageBubble extends StatelessWidget {
                         name: message.senderName,
                         size: 34,
                         corners: avatarCorners,
+                        imagePath: avatarPath,
                       ),
                     )
                   : const SizedBox.shrink(),

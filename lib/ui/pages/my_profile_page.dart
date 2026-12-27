@@ -59,10 +59,45 @@ class MyProfilePage extends ConsumerWidget {
                 // 1. 头像与当前账号状态
                 Column(
                   children: <Widget>[
-                    TelegramAvatar(
-                      name: id?.displayName ?? '我',
-                      size: 86,
-                      corners: prefs.avatarCorners,
+                    Tooltip(
+                      message: id?.avatarSha256 == null ? '设置头像' : '更换头像',
+                      child: GestureDetector(
+                        onTap: id == null
+                            ? null
+                            : () => _showAvatarActions(context, ctrl),
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: <Widget>[
+                            TelegramAvatar(
+                              name: id?.displayName ?? '我',
+                              size: 86,
+                              corners: prefs.avatarCorners,
+                              imagePath: id?.avatarPath,
+                            ),
+                            Positioned(
+                              right: -2,
+                              bottom: -2,
+                              child: Container(
+                                width: 28,
+                                height: 28,
+                                decoration: BoxDecoration(
+                                  color: TelegramColors.accent,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: TelegramColors.bgApp,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: const Icon(
+                                  Icons.photo_camera_outlined,
+                                  size: 15,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                     const SizedBox(height: 12),
                     Text(
@@ -80,6 +115,16 @@ class MyProfilePage extends ConsumerWidget {
                       style: TextStyle(
                         fontSize: 13.5,
                         color: TelegramColors.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    TextButton.icon(
+                      onPressed: id == null
+                          ? null
+                          : () => _showAvatarActions(context, ctrl),
+                      icon: const Icon(Icons.image_outlined, size: 16),
+                      label: Text(
+                        id?.avatarSha256 == null ? '设置头像' : '更换头像',
                       ),
                     ),
                   ],
@@ -209,6 +254,9 @@ class MyProfilePage extends ConsumerWidget {
                               name: acc.displayName,
                               size: 38,
                               corners: prefs.avatarCorners,
+                              imagePath: acc.pubkeyHex == id?.pubkeyHex
+                                  ? id?.avatarPath
+                                  : null,
                             ),
                             title: Row(
                               children: <Widget>[
@@ -368,6 +416,46 @@ class MyProfilePage extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  Future<void> _showAvatarActions(
+    BuildContext context,
+    EchoController ctrl,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final hasAvatar = ctrl.identity?.avatarSha256 != null;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: Text(hasAvatar ? '更换头像' : '选择头像'),
+              subtitle: const Text('自动裁剪为方形、压缩并移除图片元数据'),
+              onTap: () => Navigator.pop(sheetCtx, 'pick'),
+            ),
+            if (hasAvatar)
+              ListTile(
+                leading: const Icon(Icons.delete_outline),
+                title: const Text('移除头像'),
+                onTap: () => Navigator.pop(sheetCtx, 'remove'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (action == null) return;
+    try {
+      if (action == 'pick') {
+        await ctrl.pickAndSetAvatar();
+      } else if (action == 'remove') {
+        await ctrl.clearAvatar();
+      }
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    }
   }
 
   Future<void> _editName(

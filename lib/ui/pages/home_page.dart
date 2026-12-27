@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../widgets/contact_group_dialogs.dart';
 import 'chat_page.dart';
 import 'settings_page.dart';
 
@@ -185,133 +186,26 @@ class HomePage extends ConsumerWidget {
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final nameCtl = TextEditingController();
-    final npubCtl = TextEditingController();
-    final emailCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('添加联系人 / 私聊'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TextField(
-                controller: nameCtl,
-                decoration: const InputDecoration(labelText: '备注名称'),
-              ),
-              TextField(
-                controller: npubCtl,
-                decoration: const InputDecoration(
-                  labelText: 'Nostr 公钥（npub1... 或 64位 hex，主力）',
-                ),
-              ),
-              TextField(
-                controller: emailCtl,
-                keyboardType: TextInputType.emailAddress,
-                decoration: const InputDecoration(
-                  labelText: '邮箱地址（如 xxx@qq.com，兜底/附件，可选）',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('确定'),
-          ),
-        ],
+    final conv = await showAddContactDialog(context, ctrl);
+    if (conv == null || !context.mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatPage(conversationId: conv.id),
       ),
     );
-    if (ok != true || !context.mounted) return;
-    try {
-      final conv = await ctrl.upsertDirectChat(
-        name: nameCtl.text,
-        npubOrHex: npubCtl.text,
-        email: emailCtl.text,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => ChatPage(conversationId: conv.id),
-        ),
-      );
-    } on Object catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$e')),
-      );
-    }
   }
 
   Future<void> _showCreateGroupDialog(
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final titleCtl = TextEditingController();
-    final membersCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('新建加密小群'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              TextField(
-                controller: titleCtl,
-                decoration: const InputDecoration(labelText: '群名称'),
-              ),
-              TextField(
-                controller: membersCtl,
-                maxLines: 4,
-                decoration: const InputDecoration(
-                  labelText: '成员列表（每行一个 npub 或邮箱，最多30人）',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('创建'),
-          ),
-        ],
+    final conv = await showCreateGroupDialog(context, ctrl);
+    if (conv == null || !context.mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatPage(conversationId: conv.id),
       ),
     );
-    if (ok != true || !context.mounted) return;
-    final members = membersCtl.text
-        .split(RegExp(r'[\n,;]+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
-    try {
-      final conv = await ctrl.createGroupChat(
-        title: titleCtl.text,
-        members: members,
-      );
-      if (!context.mounted) return;
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => ChatPage(conversationId: conv.id),
-        ),
-      );
-    } on Object catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$e')),
-      );
-    }
   }
 
   Future<void> _openSearch(BuildContext context, EchoController ctrl) async {

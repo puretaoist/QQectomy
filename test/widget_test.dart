@@ -96,6 +96,15 @@ void main() {
     await tester.tap(find.text('我的'));
     await tester.pumpAndSettle();
     expect(find.text('我的 Nostr 名片（扫码加我）'), findsOneWidget);
+    expect(find.text('设置头像'), findsOneWidget);
+    await ctrl.setAvatarFromBytes(<int>[137, 80, 78, 71]);
+    await tester.pumpAndSettle();
+    expect(ctrl.identity!.avatarSha256, isNotNull);
+    expect(find.text('更换头像'), findsOneWidget);
+    await ctrl.clearAvatar();
+    await tester.pumpAndSettle();
+    expect(ctrl.identity!.avatarSha256, isNull);
+    expect(find.text('设置头像'), findsOneWidget);
     final profileScroll = find
         .descendant(
           of: find.byType(MyProfilePage),
@@ -139,5 +148,46 @@ void main() {
 
     final bak = await ctrl.exportAccountBackup(passphrase: 'Strong#Pass1');
     expect(bak.version, 1);
+
+    // 8. 验证文件传输助手、联系人本地备注更新、群成员含自己一致计数与退群
+    final saved = await ctrl.openSavedMessages();
+    expect(saved.isSavedMessages, isTrue);
+
+    await expectLater(
+      ctrl.upsertDirectChat(name: '自己', npubOrHex: ctrl.identity!.pubkeyHex),
+      throwsA(isA<EchoCoreException>()),
+    );
+
+    final grp = await ctrl.createGroupChat(
+      title: '测试小群',
+      members: <String>['aa' * 32, 'friend@qq.com'],
+    );
+    expect(grp.members.length, 3); // 含群主自己 + 2 成员
+    await ctrl.renameGroup(grp.id, '改名后小群');
+    await ctrl.setGroupAvatarFromBytes(grp.id, <int>[137, 80, 78, 71]);
+    expect(
+      ctrl.conversations.firstWhere((c) => c.id == grp.id).avatarSha256,
+      isNotNull,
+    );
+    await ctrl.clearGroupAvatar(grp.id);
+    expect(
+      ctrl.conversations.firstWhere((c) => c.id == grp.id).avatarSha256,
+      isNull,
+    );
+    await expectLater(
+      ctrl.leaveGroup(grp.id),
+      throwsA(isA<EchoCoreException>()),
+    );
+    await ctrl.disbandGroup(grp.id);
+    expect(
+      ctrl.conversations.firstWhere((c) => c.id == grp.id).leftOrRemoved,
+      isTrue,
+    );
+
+    final alice = ctrl.contacts.firstWhere((c) => c.id == conv.id);
+    await ctrl.updateContact(id: alice.id, localAlias: 'Alice 备注', favorite: true);
+    final aliceAfter = ctrl.contacts.firstWhere((c) => c.id == conv.id);
+    expect(aliceAfter.name, 'Alice 备注');
+    expect(aliceAfter.favorite, isTrue);
   });
 }

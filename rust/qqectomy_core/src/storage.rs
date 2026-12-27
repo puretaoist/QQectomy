@@ -94,7 +94,8 @@ impl Storage {
                 last_message TEXT NOT NULL DEFAULT '',
                 last_time INTEGER NOT NULL DEFAULT 0,
                 unread_count INTEGER NOT NULL DEFAULT 0,
-                preferred_route TEXT NOT NULL DEFAULT 'auto'
+                preferred_route TEXT NOT NULL DEFAULT 'auto',
+                avatar_sha256 TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_conv_last_time ON conversations(last_time DESC);
 
@@ -133,7 +134,8 @@ impl Storage {
                 sha256 TEXT PRIMARY KEY,
                 file_name TEXT NOT NULL,
                 size_bytes INTEGER NOT NULL,
-                last_used_at INTEGER NOT NULL
+                last_used_at INTEGER NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_media_lru ON media_blobs(last_used_at ASC);
 
@@ -145,21 +147,57 @@ impl Storage {
             );
             ",
         )?;
-        // 兼容老数据库：安全补充 messages.fallback_reason 列
-        let mut has_fallback = false;
+        // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
+        self.ensure_column("messages", "fallback_reason", "TEXT")?;
+        self.ensure_column("contacts", "local_alias", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("contacts", "public_name", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("contacts", "email_verified", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("contacts", "trust_state", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.ensure_column("contacts", "favorite", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("contacts", "muted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("contacts", "profile_version", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("contacts", "avatar_sha256", "TEXT")?;
+        self.ensure_column(
+            "conversations",
+            "request_state",
+            "TEXT NOT NULL DEFAULT 'accepted'",
+        )?;
+        self.ensure_column("conversations", "group_owner", "TEXT")?;
+        self.ensure_column(
+            "conversations",
+            "group_version",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
+        self.ensure_column(
+            "conversations",
+            "left_or_removed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column("conversations", "muted", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("conversations", "avatar_sha256", "TEXT")?;
+        self.ensure_column(
+            "media_blobs",
+            "pinned",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, col: &str, def: &str) -> Result<(), StorageError> {
+        let mut exists = false;
         {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
+            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
             for name in rows.flatten() {
-                if name == "fallback_reason" {
-                    has_fallback = true;
+                if name == col {
+                    exists = true;
                     break;
                 }
             }
         }
-        if !has_fallback {
+        if !exists {
             self.conn
-                .execute("ALTER TABLE messages ADD COLUMN fallback_reason TEXT", [])?;
+                .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
         }
         Ok(())
     }
@@ -185,6 +223,28 @@ impl Storage {
             }
         }
         Ok(None)
+    }
+
+    /// 固定当前头像等不可被 LRU 淘汰的内容；false 后重新参与配额淘汰。
+    pub fn set_media_pinned(
+        &self,
+        sha256: &str,
+        pinned: bool,
+        now_secs: i64,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE media_blobs SET pinned = ?2, last_used_at = ?3 WHERE sha256 = ?1",
+            params![sha256, if pinned { 1 } else { 0 }, now_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_media_blob(&self, sha256: &str, now_secs: i64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE media_blobs SET last_used_at = ?2 WHERE sha256 = ?1",
+            params![sha256, now_secs],
+        )?;
+        Ok(())
     }
 
     /// 注册一个已校验 SHA-256 并原子改名落盘的媒体文件（供 P2P `.part` 落盘后调用）。
@@ -273,23 +333,163 @@ impl Storage {
 
     pub fn list_contacts(&self) -> Result<Vec<Contact>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, pubkey_hex, npub, email, updated_at FROM contacts ORDER BY updated_at DESC",
+            "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
+                    email_verified, trust_state, favorite, muted, profile_version,
+                    avatar_sha256, updated_at
+             FROM contacts
+             ORDER BY favorite DESC, updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Contact {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                pubkey_hex: r.get(2)?,
-                npub: r.get(3)?,
-                email: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_contact)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mut contact = r?;
+            contact.avatar_path = contact
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+            out.push(contact);
         }
         Ok(out)
+    }
+
+    pub fn get_contact(&self, id: &str) -> Result<Option<Contact>, StorageError> {
+        let mut contact = self
+            .conn
+            .query_row(
+                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
+                        email_verified, trust_state, favorite, muted, profile_version,
+                        avatar_sha256, updated_at
+                 FROM contacts WHERE id = ?1",
+                params![id],
+                row_to_contact,
+            )
+            .optional()?;
+        if let Some(ref mut c) = contact {
+            c.avatar_path = c
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+        }
+        Ok(contact)
+    }
+
+    pub fn delete_contact(
+        &self,
+        id: &str,
+        delete_messages: bool,
+    ) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
+        if delete_messages {
+            self.conn
+                .execute("DELETE FROM messages WHERE conversation_id = ?1", params![id])?;
+            self.conn.execute(
+                "DELETE FROM messages_fts WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            self.conn
+                .execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+        }
+        Ok(())
+    }
+
+    /// 事务合并重复会话（例如旧 `mail:<email>` 与新绑定 `dm:<pubkey>` 合并，不丢消息/线程/未读）。
+    pub fn merge_conversations_tx(
+        &self,
+        from_id: &str,
+        into_id: &str,
+    ) -> Result<(), StorageError> {
+        if from_id == into_id {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(old_conv) = tx
+            .query_row(
+                "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
+                        last_message, last_time, unread_count, preferred_route,
+                        request_state, group_owner, group_version, left_or_removed, muted,
+                        avatar_sha256
+                 FROM conversations WHERE id = ?1",
+                params![from_id],
+                row_to_conversation,
+            )
+            .optional()?
+        {
+            tx.execute(
+                "UPDATE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE messages_fts SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE email_threads SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE conversations
+                 SET peer_email = COALESCE(peer_email, ?2),
+                     last_message = CASE
+                         WHEN last_message = '' THEN ?4
+                         WHEN ?3 > last_time THEN ?4
+                         ELSE last_message
+                     END,
+                     last_time = CASE
+                         WHEN last_time = 0 OR ?3 > last_time THEN ?3
+                         ELSE last_time
+                     END,
+                     unread_count = unread_count + ?5
+                 WHERE id = ?1",
+                params![
+                    into_id,
+                    old_conv.peer_email,
+                    old_conv.last_time,
+                    old_conv.last_message,
+                    old_conv.unread_count,
+                ],
+            )?;
+            tx.execute("DELETE FROM conversations WHERE id = ?1", params![from_id])?;
+        }
+        tx.execute("DELETE FROM contacts WHERE id = ?1", params![from_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_blocked_sender(
+        &self,
+        pubkey_hex: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        if let Some(pk) = pubkey_hex {
+            let hit: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT trust_state FROM contacts WHERE pubkey_hex = ?1 LIMIT 1",
+                    params![pk],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if hit.as_deref() == Some("blocked") {
+                return Ok(true);
+            }
+        }
+        if let Some(em) = email {
+            let hit: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT trust_state FROM contacts WHERE LOWER(email) = ?1 LIMIT 1",
+                    params![em.trim().to_lowercase()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if hit.as_deref() == Some("blocked") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
@@ -366,61 +566,157 @@ impl Storage {
     }
 
     pub fn upsert_contact(&self, c: &Contact) -> Result<(), StorageError> {
+        let effective_name = if !c.local_alias.trim().is_empty() {
+            c.local_alias.trim().to_string()
+        } else if !c.public_name.trim().is_empty() {
+            c.public_name.trim().to_string()
+        } else {
+            c.name.trim().to_string()
+        };
         self.conn.execute(
-            "INSERT INTO contacts(id, name, pubkey_hex, npub, email, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO contacts(
+                id, name, local_alias, public_name, pubkey_hex, npub, email,
+                email_verified, trust_state, favorite, muted, profile_version,
+                avatar_sha256, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
+                local_alias = CASE WHEN excluded.local_alias != '' THEN excluded.local_alias ELSE contacts.local_alias END,
+                public_name = CASE WHEN excluded.public_name != '' THEN excluded.public_name ELSE contacts.public_name END,
+                name = CASE
+                    WHEN excluded.local_alias != '' THEN excluded.local_alias
+                    WHEN contacts.local_alias != '' THEN contacts.local_alias
+                    WHEN excluded.public_name != '' THEN excluded.public_name
+                    WHEN excluded.name != '' THEN excluded.name
+                    ELSE contacts.name
+                END,
                 pubkey_hex = COALESCE(excluded.pubkey_hex, contacts.pubkey_hex),
                 npub = COALESCE(excluded.npub, contacts.npub),
                 email = COALESCE(excluded.email, contacts.email),
+                email_verified = MAX(contacts.email_verified, excluded.email_verified),
+                trust_state = excluded.trust_state,
+                favorite = excluded.favorite,
+                muted = excluded.muted,
+                profile_version = MAX(contacts.profile_version, excluded.profile_version),
+                avatar_sha256 = excluded.avatar_sha256,
                 updated_at = excluded.updated_at",
-            params![c.id, c.name, c.pubkey_hex, c.npub, c.email, c.updated_at],
+            params![
+                c.id,
+                effective_name,
+                c.local_alias.trim(),
+                c.public_name.trim(),
+                c.pubkey_hex,
+                c.npub,
+                c.email,
+                if c.email_verified { 1 } else { 0 },
+                c.trust_state,
+                if c.favorite { 1 } else { 0 },
+                if c.muted { 1 } else { 0 },
+                c.profile_version,
+                c.avatar_sha256,
+                c.updated_at,
+            ],
         )?;
         Ok(())
     }
 
+    /// 显式更新联系人本地属性（备注名可清空回退公开昵称、收藏、静音、拉黑）。
+    pub fn update_contact_fields(
+        &self,
+        id: &str,
+        local_alias: Option<&str>,
+        favorite: Option<bool>,
+        muted: Option<bool>,
+        trust_state: Option<&str>,
+    ) -> Result<Option<Contact>, StorageError> {
+        let Some(mut c) = self.get_contact(id)? else {
+            return Ok(None);
+        };
+        if let Some(alias) = local_alias {
+            c.local_alias = alias.trim().to_string();
+        }
+        if let Some(fav) = favorite {
+            c.favorite = fav;
+        }
+        if let Some(m) = muted {
+            c.muted = m;
+        }
+        if let Some(ts) = trust_state {
+            c.trust_state = ts.to_string();
+        }
+        c.name = if !c.local_alias.is_empty() {
+            c.local_alias.clone()
+        } else if !c.public_name.is_empty() {
+            c.public_name.clone()
+        } else {
+            c.email
+                .clone()
+                .or_else(|| c.npub.as_ref().map(|n| format!("{}…", &n[..12.min(n.len())])))
+                .unwrap_or_else(|| "联系人".to_string())
+        };
+        self.conn.execute(
+            "UPDATE contacts
+             SET name = ?2, local_alias = ?3, favorite = ?4, muted = ?5, trust_state = ?6
+             WHERE id = ?1",
+            params![
+                c.id,
+                c.name,
+                c.local_alias,
+                if c.favorite { 1 } else { 0 },
+                if c.muted { 1 } else { 0 },
+                c.trust_state,
+            ],
+        )?;
+        // 同步更新对应私聊会话标题与静音标记
+        let _ = self.conn.execute(
+            "UPDATE conversations SET title = ?2, muted = ?3 WHERE id = ?1",
+            params![c.id, c.name, if c.muted { 1 } else { 0 }],
+        );
+        Ok(Some(c))
+    }
+
     pub fn find_contact_by_email(&self, email: &str) -> Result<Option<Contact>, StorageError> {
         let lower = email.trim().to_lowercase();
-        Ok(self
+        let mut contact = self
             .conn
             .query_row(
-                "SELECT id, name, pubkey_hex, npub, email, updated_at
+                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
+                        email_verified, trust_state, favorite, muted, profile_version,
+                        avatar_sha256, updated_at
                  FROM contacts WHERE LOWER(email) = ?1 LIMIT 1",
                 params![lower],
-                |r| {
-                    Ok(Contact {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        pubkey_hex: r.get(2)?,
-                        npub: r.get(3)?,
-                        email: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
+                row_to_contact,
             )
-            .optional()?)
+            .optional()?;
+        if let Some(ref mut c) = contact {
+            c.avatar_path = c
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+        }
+        Ok(contact)
     }
 
     pub fn find_contact_by_pubkey(&self, pubkey_hex: &str) -> Result<Option<Contact>, StorageError> {
-        Ok(self
+        let mut contact = self
             .conn
             .query_row(
-                "SELECT id, name, pubkey_hex, npub, email, updated_at
+                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
+                        email_verified, trust_state, favorite, muted, profile_version,
+                        avatar_sha256, updated_at
                  FROM contacts WHERE pubkey_hex = ?1 LIMIT 1",
                 params![pubkey_hex],
-                |r| {
-                    Ok(Contact {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        pubkey_hex: r.get(2)?,
-                        npub: r.get(3)?,
-                        email: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
+                row_to_contact,
             )
-            .optional()?)
+            .optional()?;
+        if let Some(ref mut c) = contact {
+            c.avatar_path = c
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+        }
+        Ok(contact)
     }
 
     pub fn upsert_conversation(&self, c: &Conversation) -> Result<(), StorageError> {
@@ -433,14 +729,22 @@ impl Storage {
         self.conn.execute(
             "INSERT INTO conversations(
                 id, kind, title, peer_pubkey, peer_email, members_json,
-                last_message, last_time, unread_count, preferred_route
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                last_message, last_time, unread_count, preferred_route,
+                request_state, group_owner, group_version, left_or_removed, muted,
+                avatar_sha256
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
                 peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
                 peer_email = COALESCE(excluded.peer_email, conversations.peer_email),
-                members_json = CASE WHEN excluded.members_json != '[]' THEN excluded.members_json ELSE conversations.members_json END,
-                preferred_route = excluded.preferred_route",
+                members_json = excluded.members_json,
+                preferred_route = excluded.preferred_route,
+                request_state = excluded.request_state,
+                group_owner = COALESCE(excluded.group_owner, conversations.group_owner),
+                group_version = MAX(conversations.group_version, excluded.group_version),
+                left_or_removed = excluded.left_or_removed,
+                muted = excluded.muted,
+                avatar_sha256 = excluded.avatar_sha256",
             params![
                 c.id,
                 kind,
@@ -452,35 +756,60 @@ impl Storage {
                 c.last_time,
                 c.unread_count,
                 route,
+                c.request_state,
+                c.group_owner,
+                c.group_version,
+                if c.left_or_removed { 1 } else { 0 },
+                if c.muted { 1 } else { 0 },
+                c.avatar_sha256,
             ],
         )?;
         Ok(())
     }
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
-        Ok(self
+        let mut conv = self
             .conn
             .query_row(
                 "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
-                        last_message, last_time, unread_count, preferred_route
+                        last_message, last_time, unread_count, preferred_route,
+                        request_state, group_owner, group_version, left_or_removed, muted,
+                        avatar_sha256
                  FROM conversations WHERE id = ?1",
                 params![id],
                 row_to_conversation,
             )
-            .optional()?)
+            .optional()?;
+        if let Some(ref mut c) = conv {
+            c.avatar_path = c
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+        }
+        Ok(conv)
     }
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
-                    last_message, last_time, unread_count, preferred_route
+                    last_message, last_time, unread_count, preferred_route,
+                    request_state, group_owner, group_version, left_or_removed, muted,
+                    avatar_sha256
              FROM conversations
+             WHERE request_state != 'rejected'
              ORDER BY last_time DESC, id ASC",
         )?;
         let rows = stmt.query_map([], row_to_conversation)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mut conv = r?;
+            conv.avatar_path = conv
+                .avatar_sha256
+                .as_deref()
+                .and_then(|sha| self.find_media_by_sha256(sha).ok().flatten())
+                .map(|p| p.to_string_lossy().to_string());
+            out.push(conv);
         }
         Ok(out)
     }
@@ -708,7 +1037,8 @@ impl Storage {
             return Ok(());
         }
         let mut stmt = self.conn.prepare(
-            "SELECT sha256, file_name, size_bytes FROM media_blobs ORDER BY last_used_at ASC",
+            "SELECT sha256, file_name, size_bytes FROM media_blobs
+             WHERE pinned = 0 ORDER BY last_used_at ASC",
         )?;
         let rows: Vec<(String, String, u64)> = stmt
             .query_map([], |r| {
@@ -735,14 +1065,15 @@ impl Storage {
     pub fn clear_media_cache(&self) -> Result<(), StorageError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_name FROM media_blobs")?;
+            .prepare("SELECT file_name FROM media_blobs WHERE pinned = 0")?;
         let names: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for fname in names {
             let _ = fs::remove_file(self.media_dir.join(&fname));
         }
-        self.conn.execute("DELETE FROM media_blobs", [])?;
+        self.conn
+            .execute("DELETE FROM media_blobs WHERE pinned = 0", [])?;
         Ok(())
     }
 
@@ -817,6 +1148,26 @@ fn str_to_status(s: &str) -> MessageStatus {
     }
 }
 
+fn row_to_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        local_alias: r.get(2)?,
+        public_name: r.get(3)?,
+        pubkey_hex: r.get(4)?,
+        npub: r.get(5)?,
+        email: r.get(6)?,
+        email_verified: r.get::<_, i64>(7)? != 0,
+        trust_state: r.get(8)?,
+        favorite: r.get::<_, i64>(9)? != 0,
+        muted: r.get::<_, i64>(10)? != 0,
+        profile_version: r.get(11)?,
+        avatar_sha256: r.get(12)?,
+        avatar_path: None,
+        updated_at: r.get(13)?,
+    })
+}
+
 fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     let kind_s: String = r.get(1)?;
     let members_raw: String = r.get(5)?;
@@ -836,6 +1187,13 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> 
         last_time: r.get(7)?,
         unread_count: r.get(8)?,
         preferred_route: str_to_route(&route_s),
+        request_state: r.get(10)?,
+        group_owner: r.get(11)?,
+        group_version: r.get(12)?,
+        left_or_removed: r.get::<_, i64>(13)? != 0,
+        muted: r.get::<_, i64>(14)? != 0,
+        avatar_sha256: r.get(15)?,
+        avatar_path: None,
     })
 }
 
@@ -889,6 +1247,13 @@ mod tests {
             last_time: 0,
             unread_count: 0,
             preferred_route: RoutePreference::Auto,
+            request_state: "accepted".to_string(),
+            group_owner: None,
+            group_version: 1,
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
         };
         s.upsert_conversation(&conv).unwrap();
 

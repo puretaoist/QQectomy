@@ -131,6 +131,8 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
   String _nostrProxy = '';
   bool _p2pEnabled = false;
   String? _appLockPin;
+  String? _avatarSha256;
+  String? _avatarDataB64;
   final List<Map<String, dynamic>> _accounts = <Map<String, dynamic>>[
     <String, dynamic>{
       'pubkey_hex': '11' * 32,
@@ -167,6 +169,7 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
     },
   ];
   final List<Map<String, dynamic>> _conversations = <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> _contacts = <Map<String, dynamic>>[];
   final Map<String, List<Map<String, dynamic>>> _messages =
       <String, List<Map<String, dynamic>>>{};
   int _seq = 0;
@@ -325,18 +328,218 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
           }
         }
         return <String, dynamic>{'display_name': _displayName};
+      case 'set_avatar':
+        final raw = (a['data_b64'] ?? '').toString();
+        if (raw.isEmpty) {
+          throw const EchoCoreException('头像数据为空');
+        }
+        _avatarDataB64 = raw;
+        _avatarSha256 = 'aa' * 32;
+        return _currentIdentity();
+      case 'clear_avatar':
+        _avatarSha256 = null;
+        _avatarDataB64 = null;
+        return _currentIdentity();
+      case 'request_avatar':
+        return <String, dynamic>{
+          'requested': false,
+          'peer_pubkey': (a['peer_pubkey'] ?? '').toString(),
+          if (a['group_id'] != null) 'group_id': a['group_id'].toString(),
+        };
       case 'list_conversations':
-        return List<Map<String, dynamic>>.from(_conversations);
+        return _conversations
+            .where((c) => c['request_state'] != 'rejected')
+            .toList();
+      case 'list_contacts':
+        return List<Map<String, dynamic>>.from(_contacts);
+      case 'update_contact':
+        final cid = (a['id'] ?? '').toString();
+        final c = _contacts.firstWhere(
+          (e) => e['id'] == cid,
+          orElse: () => throw const EchoCoreException('联系人不存在'),
+        );
+        if (a['local_alias'] != null) {
+          c['local_alias'] = a['local_alias'].toString().trim();
+          if ((c['local_alias'] as String).isNotEmpty) {
+            c['name'] = c['local_alias'];
+          } else {
+            final publicName = (c['public_name'] ?? '').toString();
+            final email = (c['email'] ?? '').toString();
+            final npub = (c['npub'] ?? '').toString();
+            c['name'] = publicName.isNotEmpty
+                ? publicName
+                : (email.isNotEmpty
+                      ? email
+                      : (npub.isNotEmpty ? npub : '联系人'));
+          }
+        }
+        if (a['favorite'] is bool) c['favorite'] = a['favorite'];
+        if (a['muted'] is bool) c['muted'] = a['muted'];
+        if (a['trust_state'] is String) c['trust_state'] = a['trust_state'];
+        return c;
+      case 'delete_contact':
+        final cid = (a['id'] ?? '').toString();
+        _contacts.removeWhere((e) => e['id'] == cid);
+        if (a['delete_messages'] == true) {
+          _conversations.removeWhere((e) => e['id'] == cid);
+          _messages.remove(cid);
+        }
+        return <String, dynamic>{'deleted': cid};
+      case 'open_saved_messages':
+        final sid = 'self:$_activePk';
+        final existing = _conversations.where((c) => c['id'] == sid).toList();
+        if (existing.isNotEmpty) return existing.first;
+        final conv = <String, dynamic>{
+          'id': sid,
+          'kind': 'direct',
+          'title': '我的设备 / 文件传输助手',
+          'peer_pubkey': null,
+          'peer_email': null,
+          'members': <String>[_activePk],
+          'last_message': '本地私密备忘与文件传输助手',
+          'last_time': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'unread_count': 0,
+          'preferred_route': 'auto',
+          'request_state': 'accepted',
+          'group_owner': null,
+          'group_version': 1,
+          'left_or_removed': false,
+          'muted': false,
+          'avatar_sha256': null,
+          'avatar_path': null,
+        };
+        _conversations.insert(0, conv);
+        return conv;
+      case 'respond_message_request':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final action = (a['action'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (action == 'accept') {
+          conv['request_state'] = 'accepted';
+        } else {
+          conv['request_state'] = 'rejected';
+          if (action == 'block') {
+            _contacts.add(<String, dynamic>{
+              'id': cid,
+              'name': conv['title'],
+              'local_alias': '',
+              'public_name': conv['title'],
+              'pubkey_hex': conv['peer_pubkey'],
+              'npub': conv['peer_pubkey'],
+              'email': conv['peer_email'],
+              'email_verified': false,
+              'trust_state': 'blocked',
+              'favorite': false,
+              'muted': true,
+              'profile_version': 0,
+              'avatar_sha256': null,
+              'updated_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            });
+          }
+        }
+        return conv;
+      case 'set_group_avatar':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (conv['kind'] != 'group' || conv['group_owner'] != _activePk) {
+          throw const EchoCoreException('仅群主可修改群头像');
+        }
+        final raw = (a['data_b64'] ?? '').toString();
+        if (raw.isEmpty) {
+          throw const EchoCoreException('头像数据为空');
+        }
+        conv['avatar_sha256'] = 'bb' * 32;
+        conv['avatar_path'] = null;
+        conv['group_version'] = ((conv['group_version'] as int?) ?? 1) + 1;
+        return conv;
+      case 'clear_group_avatar':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (conv['kind'] != 'group' || conv['group_owner'] != _activePk) {
+          throw const EchoCoreException('仅群主可修改群头像');
+        }
+        conv['avatar_sha256'] = null;
+        conv['avatar_path'] = null;
+        conv['group_version'] = ((conv['group_version'] as int?) ?? 1) + 1;
+        return conv;
+      case 'rename_group':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        conv['title'] = (a['title'] ?? '').toString().trim();
+        conv['group_version'] = ((conv['group_version'] as int?) ?? 1) + 1;
+        return conv;
+      case 'update_group_members':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (conv['group_owner'] != _activePk) {
+          throw const EchoCoreException('仅群主可增删群成员');
+        }
+        final next = <String>{
+          _activePk,
+          ...((a['members'] as List<dynamic>?) ?? const <dynamic>[])
+              .map((e) => e.toString().trim())
+              .where((m) => m.isNotEmpty && m != _activePk),
+        };
+        if (next.length < 2) {
+          throw const EchoCoreException('请至少添加 1 位其他有效群成员');
+        }
+        if (next.length > 10) {
+          throw const EchoCoreException('加密小群上限为 10 人（含自己）');
+        }
+        conv['members'] = next.toList();
+        conv['group_version'] = ((conv['group_version'] as int?) ?? 1) + 1;
+        return conv;
+      case 'leave_group':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (conv['group_owner'] == _activePk) {
+          throw const EchoCoreException('群主不能直接退出，请使用解散群聊');
+        }
+        conv['members'] = ((conv['members'] as List<dynamic>?) ?? const <dynamic>[])
+            .where((m) => m != _activePk)
+            .toList();
+        conv['left_or_removed'] = true;
+        return conv;
+      case 'disband_group':
+        final cid = (a['conversation_id'] ?? '').toString();
+        final conv = _conversations.firstWhere((c) => c['id'] == cid);
+        if (conv['group_owner'] != _activePk) {
+          throw const EchoCoreException('仅群主可解散群聊');
+        }
+        conv['members'] = <String>[];
+        conv['left_or_removed'] = true;
+        return conv;
       case 'upsert_direct_chat':
         final pk = (a['npub_or_hex'] as String?)?.trim();
-        final email = (a['email'] as String?)?.trim();
+        final email = (a['email'] as String?)?.trim().toLowerCase();
+        if (pk == _activePk || pk == _activeNpub) {
+          throw const EchoCoreException('不能将自己添加为普通联系人');
+        }
         final id = (pk != null && pk.isNotEmpty) ? 'dm:$pk' : 'mail:$email';
+        final alias = ((a['name'] as String?) ?? '').trim();
+        final title = alias.isEmpty ? (email ?? pk ?? '联系人') : alias;
+        final contact = <String, dynamic>{
+          'id': id,
+          'name': title,
+          'local_alias': alias,
+          'public_name': '',
+          'pubkey_hex': (pk != null && pk.isNotEmpty) ? pk : null,
+          'npub': (pk != null && pk.isNotEmpty) ? pk : null,
+          'email': (email != null && email.isNotEmpty) ? email : null,
+          'email_verified': false,
+          'trust_state': (pk != null && pk.isNotEmpty) ? 'invited' : 'local',
+          'favorite': false,
+          'muted': false,
+          'profile_version': 0,
+          'avatar_sha256': null,
+          'updated_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        };
+        _contacts.removeWhere((c) => c['id'] == id);
+        _contacts.insert(0, contact);
         final conv = <String, dynamic>{
           'id': id,
           'kind': 'direct',
-          'title': ((a['name'] as String?) ?? '').isEmpty
-              ? (email ?? pk ?? '联系人')
-              : a['name'],
+          'title': title,
           'peer_pubkey': (pk != null && pk.isNotEmpty) ? pk : null,
           'peer_email': (email != null && email.isNotEmpty) ? email : null,
           'members': <String>[],
@@ -344,23 +547,43 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
           'last_time': DateTime.now().millisecondsSinceEpoch ~/ 1000,
           'unread_count': 0,
           'preferred_route': 'auto',
+          'request_state': 'accepted',
+          'group_owner': null,
+          'group_version': 1,
+          'left_or_removed': false,
+          'muted': false,
+          'avatar_sha256': null,
+          'avatar_path': null,
         };
         _conversations.removeWhere((c) => c['id'] == id);
         _conversations.insert(0, conv);
         return conv;
       case 'create_group_chat':
         final id = 'grp:${++_seq}';
+        final rawMembers = ((a['members'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((e) => e.toString().trim())
+            .where((s) => s.isNotEmpty && s != _activePk)
+            .toSet()
+            .toList();
+        final allMembers = <String>[_activePk, ...rawMembers];
         final conv = <String, dynamic>{
           'id': id,
           'kind': 'group',
           'title': a['title'] ?? '小群',
           'peer_pubkey': null,
           'peer_email': null,
-          'members': a['members'] ?? <String>[],
+          'members': allMembers,
           'last_message': '',
           'last_time': DateTime.now().millisecondsSinceEpoch ~/ 1000,
           'unread_count': 0,
           'preferred_route': 'auto',
+          'request_state': 'accepted',
+          'group_owner': _activePk,
+          'group_version': 1,
+          'left_or_removed': false,
+          'muted': false,
+          'avatar_sha256': null,
+          'avatar_path': null,
         };
         _conversations.insert(0, conv);
         return conv;
@@ -492,6 +715,9 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
     'vault_mode': 'sandbox_encrypted_vault',
     'vault_notice': '测试模式本地加密保险箱',
     'app_lock_enabled': _appLockPin != null,
+    'avatar_sha256': _avatarSha256,
+    'avatar_path': null,
+    'avatar_data_b64': _avatarDataB64,
   };
 
   Map<String, dynamic> _buildP2pStatus() {

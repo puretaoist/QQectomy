@@ -1,6 +1,8 @@
 /// Telegram 风格圆形/可调圆角头像（8 色渐变首字，零外网依赖）。
 library;
 
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../theme/telegram_theme.dart';
@@ -28,12 +30,14 @@ class TelegramAvatar extends StatelessWidget {
     this.size = TelegramMetrics.avatarSize,
     this.corners = 30.0,
     this.isGroup = false,
+    this.imagePath,
   });
 
   final String name;
   final double size;
   final double corners;
   final bool isGroup;
+  final String? imagePath;
 
   @override
   Widget build(BuildContext context) {
@@ -63,8 +67,29 @@ class TelegramAvatar extends StatelessWidget {
               ),
             ),
     );
+    Widget content = box;
+    final path = (imagePath ?? '').trim();
+    if (path.isNotEmpty) {
+      final cacheExtent = (size * MediaQuery.of(context).devicePixelRatio)
+          .ceil()
+          .clamp(1, 512)
+          .toInt();
+      content = Image.file(
+        File(path),
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+        cacheWidth: cacheExtent,
+        cacheHeight: cacheExtent,
+        frameBuilder: (_, child, frame, wasSynchronouslyLoaded) =>
+            frame == null && !wasSynchronouslyLoaded ? box : child,
+        errorBuilder: (_, __, ___) => box,
+      );
+    }
     return radius >= size / 2
-        ? ClipOval(child: box)
-        : ClipRRect(borderRadius: BorderRadius.circular(radius), child: box);
+        ? ClipOval(child: content)
+        : ClipRRect(borderRadius: BorderRadius.circular(radius), child: content);
   }
 }

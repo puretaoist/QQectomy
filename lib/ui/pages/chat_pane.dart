@@ -295,6 +295,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
   void _showConversationInfoSheet(EchoConversation conv) {
     final messenger = ScaffoldMessenger.of(context);
+    final myPk = ref.read(echoControllerProvider).identity?.pubkeyHex ?? '';
+    final isOwner = conv.groupOwner != null && conv.groupOwner == myPk;
     showGlassSheet<void>(
       context: context,
       builder: (_) => Padding(
@@ -309,6 +311,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   name: conv.title,
                   size: 48,
                   isGroup: conv.kind == ConversationKind.group,
+                  imagePath: ref
+                      .read(echoControllerProvider)
+                      .avatarPathForConversation(conv),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -359,8 +364,116 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                   );
                 },
               ),
-            if (conv.kind == ConversationKind.group)
-              _infoLine('加密小群成员', '${conv.members.length} 人'),
+            if (conv.kind == ConversationKind.group) ...<Widget>[
+              _infoLine(
+                '加密小群成员',
+                '${conv.members.length}/$kGroupMaxMembers 人（含自己） · v${conv.groupVersion}',
+              ),
+              if (conv.leftOrRemoved)
+                _infoLine('群状态', '已退出或被移出（旧记录仅供只读查看）', danger: true),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: <Widget>[
+                  if (isOwner && !conv.leftOrRemoved) ...<Widget>[
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.image_outlined, size: 17),
+                      label: Text(
+                        conv.avatarSha256 == null ? '设置群头像' : '更换群头像',
+                      ),
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        try {
+                          await ref
+                              .read(echoControllerProvider)
+                              .pickAndSetGroupAvatar(conv.id);
+                        } on Object catch (e) {
+                          messenger.showSnackBar(
+                            SnackBar(content: Text('$e')),
+                          );
+                        }
+                      },
+                    ),
+                    if (conv.avatarSha256 != null)
+                      OutlinedButton.icon(
+                        icon: const Icon(Icons.hide_image_outlined, size: 17),
+                        label: const Text('移除群头像'),
+                        onPressed: () async {
+                          Navigator.of(context).pop();
+                          try {
+                            await ref
+                                .read(echoControllerProvider)
+                                .clearGroupAvatar(conv.id);
+                          } on Object catch (e) {
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('$e')),
+                            );
+                          }
+                        },
+                      ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.group_outlined, size: 17),
+                      label: const Text('管理成员'),
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        await _manageGroupMembersDialog(conv);
+                      },
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.edit_outlined, size: 17),
+                      label: const Text('修改群名'),
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        await _renameGroupDialog(conv);
+                      },
+                    ),
+                    OutlinedButton.icon(
+                      icon: Icon(
+                        Icons.delete_forever_outlined,
+                        size: 17,
+                        color: TelegramColors.danger,
+                      ),
+                      label: Text(
+                        '解散群聊',
+                        style: TextStyle(color: TelegramColors.danger),
+                      ),
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        try {
+                          await ref
+                              .read(echoControllerProvider)
+                              .disbandGroup(conv.id);
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('已发送签名解散通知')),
+                          );
+                        } on Object catch (e) {
+                          messenger.showSnackBar(SnackBar(content: Text('$e')));
+                        }
+                      },
+                    ),
+                  ],
+                  if (!conv.leftOrRemoved && !isOwner)
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.exit_to_app_rounded, size: 17),
+                      label: const Text('退出群聊'),
+                      onPressed: () async {
+                        Navigator.of(context).pop();
+                        try {
+                          await ref
+                              .read(echoControllerProvider)
+                              .leaveGroup(conv.id);
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('已退出该群，旧消息仅本机保留')),
+                          );
+                        } on Object catch (e) {
+                          messenger.showSnackBar(SnackBar(content: Text('$e')));
+                        }
+                      },
+                    ),
+                ],
+              ),
+            ],
             if (conv.peerPubkey != null && conv.peerPubkey!.isNotEmpty) ...<Widget>[
               const SizedBox(height: 10),
               Row(
@@ -394,6 +507,180 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         ),
       ),
     );
+  }
+
+  Future<void> _renameGroupDialog(EchoConversation conv) async {
+    final ctl = TextEditingController(text: conv.title);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        title: const Text('修改群名称（仅群主）'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '新群名称'),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dlgCtx, true),
+            child: const Text('保存并签名广播'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(echoControllerProvider).renameGroup(conv.id, ctl.text);
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
+  Future<void> _manageGroupMembersDialog(EchoConversation conv) async {
+    final ctrl = ref.read(echoControllerProvider);
+    final myPk = ctrl.identity?.pubkeyHex ?? '';
+    final contacts = ctrl.contacts
+        .where((c) => !c.isBlocked)
+        .toList(growable: false);
+    final members = <String>{
+      ...conv.members.where((m) => m.isNotEmpty && m != myPk),
+    };
+    bool isSelected(EchoContact c) =>
+        members.contains(c.pubkeyHex) ||
+        (c.email != null && members.contains(c.email));
+
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (dlgCtx) => StatefulBuilder(
+        builder: (ctx, setState) {
+          final unmatched = members
+              .where(
+                (m) => !contacts.any((c) => c.pubkeyHex == m || c.email == m),
+              )
+              .toList();
+          final total = members.length + 1;
+          final overLimit = total > kGroupMaxMembers;
+          return AlertDialog(
+            title: Text('管理群成员（$total/$kGroupMaxMembers 人，含自己）'),
+            content: SizedBox(
+              width: 360,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    if (contacts.isEmpty)
+                      const Text('还没有可添加的联系人，请先添加好友。')
+                    else
+                      for (final c in contacts)
+                        CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          value: isSelected(c),
+                          title: Text(
+                            c.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            [
+                              c.trustLabel,
+                              if (c.hasNostr) '⚡Nostr',
+                              if (c.hasEmail) '✉️${c.email}',
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          onChanged: (v) {
+                            setState(() {
+                              final pk = c.pubkeyHex;
+                              final email = c.email;
+                              if (v == true) {
+                                if (pk != null && pk.isNotEmpty) {
+                                  members.add(pk);
+                                } else if (email != null && email.isNotEmpty) {
+                                  members.add(email);
+                                }
+                              } else {
+                                if (pk != null) members.remove(pk);
+                                if (email != null) members.remove(email);
+                              }
+                            });
+                          },
+                        ),
+                    if (unmatched.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 8),
+                      Text(
+                        '其他成员',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: TelegramColors.textSecondary,
+                        ),
+                      ),
+                      for (final m in unmatched)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            m.length > 18 ? '${m.substring(0, 16)}…' : m,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                          trailing: IconButton(
+                            tooltip: '移出群聊',
+                            icon: Icon(
+                              Icons.remove_circle_outline,
+                              size: 18,
+                              color: TelegramColors.danger,
+                            ),
+                            onPressed: () =>
+                                setState(() => members.remove(m)),
+                          ),
+                        ),
+                    ],
+                    if (overLimit)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          '超出 $kGroupMaxMembers 人上限（含自己），请减少成员。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: TelegramColors.danger,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(dlgCtx, null),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: total >= 2 && !overLimit
+                    ? () => Navigator.pop(dlgCtx, members.toList())
+                    : null,
+                child: const Text('保存并广播'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (result == null || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ctrl.updateGroupMembers(conv.id, result);
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    }
   }
 
   Widget _infoLine(String k, String v, {bool danger = false}) => Padding(
@@ -590,6 +877,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                                   bubbleRadius: prefs.bubbleRadius,
                                   avatarCorners: prefs.avatarCorners,
                                   timeWithSeconds: prefs.timeWithSeconds,
+                                  avatarPath: ctrl.avatarPathForSenderId(
+                                    cur.senderId,
+                                  ),
                                 ),
                               ),
                             ),
@@ -656,6 +946,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               title: conv?.title ?? '对话',
               subtitle: subtitle,
               isGroup: conv?.kind == ConversationKind.group,
+              avatarPath: conv == null
+                  ? null
+                  : ctrl.avatarPathForConversation(conv),
               avatarCorners: prefs.avatarCorners,
               currentRoute: conv?.preferredRoute ?? RoutePreference.auto,
               onBack: widget.onBack,
@@ -768,23 +1061,49 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               ),
             ),
 
-          // 5. 悬浮毛玻璃胶囊输入栏
+          // 5. 悬浮毛玻璃胶囊输入栏（已退群/被移出时锁定为只读提示条）
           Positioned(
             left: 0,
             right: 0,
             bottom: 0,
-            child: TgChatInputBar(
-              controller: _input,
-              hasText: _hasText,
-              sending: _sending,
-              recording: ctrl.isRecordingVoice,
-              pendingFileName: _pendingFile?.name,
-              onSend: _send,
-              onPickAttachment: _pickFile,
-              onToggleVoice: _toggleVoiceRecord,
-              onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
-              onClearPendingFile: () => setState(() => _pendingFile = null),
-            ),
+            child: conv?.leftOrRemoved == true
+                ? Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      0,
+                      12,
+                      10 + MediaQuery.viewPaddingOf(context).bottom,
+                    ),
+                    child: GlassSurface.capsule(
+                      radius: 22,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      child: Center(
+                        child: Text(
+                          '你已退出或被移出该群，无法继续发送消息（历史记录无法远程抹除）',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: TelegramColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : TgChatInputBar(
+                    controller: _input,
+                    hasText: _hasText,
+                    sending: _sending,
+                    recording: ctrl.isRecordingVoice,
+                    pendingFileName: _pendingFile?.name,
+                    onSend: _send,
+                    onPickAttachment: _pickFile,
+                    onToggleVoice: _toggleVoiceRecord,
+                    onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
+                    onClearPendingFile: () =>
+                        setState(() => _pendingFile = null),
+                  ),
           ),
         ],
       ),

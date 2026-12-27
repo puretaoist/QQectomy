@@ -62,6 +62,10 @@ pub struct Identity {
     pub vault_notice: String,
     #[serde(default)]
     pub app_lock_enabled: bool,
+    #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
 }
 
 /// 本地多账号列表条目。
@@ -92,15 +96,50 @@ pub struct BackupPreview {
     pub file_path: String,
 }
 
-/// 联系人：可同时绑定 Nostr 公钥与邮箱，支持双通道无缝切换。
+/// 去中心化加密小群人数硬上限（含群主本人，对齐 NIP-17 未引入 MLS 前的建议规模）。
+pub const GROUP_MAX_MEMBERS: usize = 10;
+
+/// 联系人：分离本地备注与对方公开昵称，明确信任与邮箱验证状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contact {
     pub id: String,
+    /// 最终展示名（优先 `local_alias`，其次 `public_name`，再回退邮箱/npub 短写）。
     pub name: String,
+    #[serde(default)]
+    pub local_alias: String,
+    #[serde(default)]
+    pub public_name: String,
     pub pubkey_hex: Option<String>,
     pub npub: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub email_verified: bool,
+    /// `"local"` | `"invited"` | `"mutual"` | `"request"` | `"blocked"`
+    #[serde(default = "default_trust_local")]
+    pub trust_state: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub profile_version: i64,
+    #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
     pub updated_at: i64,
+}
+
+fn default_trust_local() -> String {
+    "local".to_string()
+}
+
+fn default_request_accepted() -> String {
+    "accepted".to_string()
+}
+
+fn default_group_version() -> i64 {
+    1
 }
 
 /// 会话概要（用于首页列表，内存占用极小）。
@@ -111,12 +150,27 @@ pub struct Conversation {
     pub title: String,
     pub peer_pubkey: Option<String>,
     pub peer_email: Option<String>,
-    /// 群成员列表（pubkey_hex 或 email 字符串列表）。
+    /// 群成员列表（统一包含群主/自己；发送时自动过滤本端公钥）。
     pub members: Vec<String>,
     pub last_message: String,
     pub last_time: i64,
     pub unread_count: i64,
     pub preferred_route: RoutePreference,
+    /// `"accepted"` | `"pending_in"`（陌生人消息请求/群邀请）| `"pending_out"` | `"rejected"`
+    #[serde(default = "default_request_accepted")]
+    pub request_state: String,
+    #[serde(default)]
+    pub group_owner: Option<String>,
+    #[serde(default = "default_group_version")]
+    pub group_version: i64,
+    #[serde(default)]
+    pub left_or_removed: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
 }
 
 /// 消息发送状态。
@@ -293,6 +347,7 @@ pub enum CoreEvent {
     NewMessage { message: Message },
     MessageUpdated { message: Message },
     ConversationUpdated { conversation: Conversation },
+    ContactUpdated { contact: Contact },
     RelayStatusChanged { relays: Vec<RelayStatus> },
     EmailStatusChanged { connected: bool, note: String },
     P2pStatusChanged { status: P2pStatus },

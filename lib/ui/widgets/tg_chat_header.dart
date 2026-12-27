@@ -20,6 +20,7 @@ class TgChatHeader extends StatelessWidget {
     required this.isGroup,
     required this.avatarCorners,
     required this.currentRoute,
+    this.avatarPath,
     this.onBack,
     this.onSelectRoute,
     this.onStartSearch,
@@ -40,6 +41,7 @@ class TgChatHeader extends StatelessWidget {
   final String subtitle;
   final bool isGroup;
   final double avatarCorners;
+  final String? avatarPath;
   final RoutePreference currentRoute;
   final VoidCallback? onBack;
   final ValueChanged<RoutePreference>? onSelectRoute;
@@ -156,6 +158,7 @@ class TgChatHeader extends StatelessWidget {
                                                 size: 34,
                                                 corners: avatarCorners,
                                                 isGroup: isGroup,
+                                                imagePath: avatarPath,
                                               ),
                                               const SizedBox(width: 9),
                                               Expanded(

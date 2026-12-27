@@ -78,6 +78,8 @@ class EchoIdentity {
   final String vaultMode;
   final String vaultNotice;
   final bool appLockEnabled;
+  final String? avatarSha256;
+  final String? avatarPath;
 
   const EchoIdentity({
     required this.pubkeyHex,
@@ -88,6 +90,8 @@ class EchoIdentity {
     this.vaultMode = '',
     this.vaultNotice = '',
     this.appLockEnabled = false,
+    this.avatarSha256,
+    this.avatarPath,
   });
 
   factory EchoIdentity.fromJson(Map<String, dynamic> j) => EchoIdentity(
@@ -99,6 +103,8 @@ class EchoIdentity {
     vaultMode: (j['vault_mode'] ?? '') as String,
     vaultNotice: (j['vault_notice'] ?? '') as String,
     appLockEnabled: (j['app_lock_enabled'] as bool?) ?? false,
+    avatarSha256: j['avatar_sha256'] as String?,
+    avatarPath: j['avatar_path'] as String?,
   );
 }
 
@@ -173,6 +179,68 @@ class EchoBackupPreview {
       );
 }
 
+/// 加密小群上限（含自己，与 Rust `GROUP_MAX_MEMBERS` 保持完全一致）。
+const int kGroupMaxMembers = 10;
+
+class EchoContact {
+  final String id;
+  final String name;
+  final String localAlias;
+  final String publicName;
+  final String? pubkeyHex;
+  final String? npub;
+  final String? email;
+  final bool emailVerified;
+  final String trustState;
+  final bool favorite;
+  final bool muted;
+  final String? avatarSha256;
+  final String? avatarPath;
+
+  const EchoContact({
+    required this.id,
+    required this.name,
+    this.localAlias = '',
+    this.publicName = '',
+    this.pubkeyHex,
+    this.npub,
+    this.email,
+    this.emailVerified = false,
+    this.trustState = 'local',
+    this.favorite = false,
+    this.muted = false,
+    this.avatarSha256,
+    this.avatarPath,
+  });
+
+  bool get hasNostr => pubkeyHex != null && pubkeyHex!.isNotEmpty;
+  bool get hasEmail => email != null && email!.isNotEmpty;
+  bool get isBlocked => trustState == 'blocked';
+
+  String get trustLabel => switch (trustState) {
+    'mutual' => '双向联系人',
+    'invited' => '已发邀请',
+    'blocked' => '已拉黑',
+    _ => hasEmail && !emailVerified ? '未验证邮箱' : '本地备注',
+  };
+
+  factory EchoContact.fromJson(Map<String, dynamic> j) => EchoContact(
+    id: (j['id'] ?? '') as String,
+    name: (j['name'] ?? '') as String,
+    localAlias: (j['local_alias'] ?? '') as String,
+    publicName: (j['public_name'] ?? '') as String,
+    pubkeyHex: j['pubkey_hex'] as String?,
+    npub: j['npub'] as String?,
+    email: j['email'] as String?,
+    emailVerified: (j['email_verified'] as bool?) ?? false,
+    trustState: (j['trust_state'] ?? 'local') as String,
+    favorite: (j['favorite'] as bool?) ?? false,
+    muted: (j['muted'] as bool?) ?? false,
+    avatarSha256: j['avatar_sha256'] as String?,
+    avatarPath: j['avatar_path'] as String?,
+  );
+}
+
 class EchoConversation {
   final String id;
   final ConversationKind kind;
@@ -184,6 +252,13 @@ class EchoConversation {
   final int lastTime;
   final int unreadCount;
   final RoutePreference preferredRoute;
+  final String requestState;
+  final String? groupOwner;
+  final int groupVersion;
+  final bool leftOrRemoved;
+  final bool muted;
+  final String? avatarSha256;
+  final String? avatarPath;
 
   const EchoConversation({
     required this.id,
@@ -196,7 +271,17 @@ class EchoConversation {
     this.lastTime = 0,
     this.unreadCount = 0,
     this.preferredRoute = RoutePreference.auto,
+    this.requestState = 'accepted',
+    this.groupOwner,
+    this.groupVersion = 1,
+    this.leftOrRemoved = false,
+    this.muted = false,
+    this.avatarSha256,
+    this.avatarPath,
   });
+
+  bool get isPendingRequest => requestState == 'pending_in';
+  bool get isSavedMessages => id.startsWith('self:');
 
   bool get hasNostr =>
       (peerPubkey != null && peerPubkey!.isNotEmpty) ||
@@ -219,6 +304,13 @@ class EchoConversation {
     lastTime: (j['last_time'] as num?)?.toInt() ?? 0,
     unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
     preferredRoute: RoutePreference.fromWire(j['preferred_route'] as String?),
+    requestState: (j['request_state'] ?? 'accepted') as String,
+    groupOwner: j['group_owner'] as String?,
+    groupVersion: (j['group_version'] as num?)?.toInt() ?? 1,
+    leftOrRemoved: (j['left_or_removed'] as bool?) ?? false,
+    muted: (j['muted'] as bool?) ?? false,
+    avatarSha256: j['avatar_sha256'] as String?,
+    avatarPath: j['avatar_path'] as String?,
   );
 
   EchoConversation copyWith({
@@ -227,6 +319,11 @@ class EchoConversation {
     int? lastTime,
     int? unreadCount,
     RoutePreference? preferredRoute,
+    String? requestState,
+    bool? leftOrRemoved,
+    bool? muted,
+    String? avatarSha256,
+    String? avatarPath,
   }) => EchoConversation(
     id: id,
     kind: kind,
@@ -238,6 +335,13 @@ class EchoConversation {
     lastTime: lastTime ?? this.lastTime,
     unreadCount: unreadCount ?? this.unreadCount,
     preferredRoute: preferredRoute ?? this.preferredRoute,
+    requestState: requestState ?? this.requestState,
+    groupOwner: groupOwner,
+    groupVersion: groupVersion,
+    leftOrRemoved: leftOrRemoved ?? this.leftOrRemoved,
+    muted: muted ?? this.muted,
+    avatarSha256: avatarSha256 ?? this.avatarSha256,
+    avatarPath: avatarPath ?? this.avatarPath,
   );
 }
 

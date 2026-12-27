@@ -5,7 +5,7 @@
 //! - 恢复采用“先内存中全量解密验签 → 临时目录构建 → 冲突检查 → 原子切换”，错误口令或损坏文件零半写入状态。
 
 use crate::accounts::{account_dir, save_registry, AccountsRegistry};
-use crate::crypto::EchoKeyPair;
+use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
     AccountSummary, BackupPreview, Contact, Conversation, EmailConfig, Message, RelayStatus,
 };
@@ -81,6 +81,14 @@ struct BackupPayload {
     email_config: EmailConfig,
     nostr_proxy: String,
     p2p_enabled: bool,
+    #[serde(default)]
+    avatar_sha256: Option<String>,
+    #[serde(default)]
+    avatar_mime: Option<String>,
+    #[serde(default)]
+    avatar_size: Option<u64>,
+    #[serde(default)]
+    profile_version: i64,
     ui_prefs_json: Option<String>,
     media_files: Vec<BackupMediaEntry>,
 }
@@ -153,6 +161,23 @@ pub fn export_account_backup(
         .flatten()
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let avatar_sha256 = storage
+        .get_meta("avatar_sha256")
+        .ok()
+        .flatten()
+        .filter(|s| crate::social::valid_avatar_sha256(s));
+    let avatar_mime = storage.get_meta("avatar_mime").ok().flatten();
+    let avatar_size = storage
+        .get_meta("avatar_size")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok());
+    let profile_version = storage
+        .get_meta("profile_version")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     let ui_prefs_json = fs::read_to_string(acc_dir.join("ui_prefs.json")).ok();
 
     let mut media_files = Vec::new();
@@ -211,6 +236,10 @@ pub fn export_account_backup(
         email_config: email_cfg,
         nostr_proxy,
         p2p_enabled,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        profile_version,
         ui_prefs_json,
         media_files,
     };
@@ -373,6 +402,25 @@ pub fn import_account_backup(
                 }
             }
         }
+        for conv in &payload.conversations {
+            let Some(sha) = conv.avatar_sha256.as_deref() else {
+                continue;
+            };
+            if conv.request_state != "accepted" || conv.left_or_removed {
+                continue;
+            }
+            let Some(path) = st.find_media_by_sha256(sha).ok().flatten() else {
+                continue;
+            };
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if sha256_hex(&bytes).as_str() == sha
+                && crate::social::validate_avatar_png(&bytes).is_ok()
+            {
+                let _ = st.set_media_pinned(sha, true, now);
+            }
+        }
         for mut m in payload.messages {
             // 将旧路径重定向到新恢复目录（跨平台/换机导入依然可打开本地媒体）
             if let Some(ref old_p) = m.attachment_path {
@@ -383,6 +431,31 @@ pub fn import_account_backup(
                 }
             }
             let _ = st.insert_message(&m);
+        }
+        let _ = st.set_meta("profile_version", &payload.profile_version.to_string());
+        if let Some(ref sha) = payload.avatar_sha256 {
+            if crate::social::valid_avatar_sha256(sha) {
+                if let Ok(Some(path)) = st.find_media_by_sha256(sha) {
+                    if let Ok(bytes) = fs::read(&path) {
+                        let metadata_ok = payload
+                            .avatar_mime
+                            .as_deref()
+                            .is_none_or(|mime| mime == crate::social::AVATAR_MIME_PNG)
+                            && payload
+                                .avatar_size
+                                .is_none_or(|size| size == bytes.len() as u64);
+                        if metadata_ok
+                            && sha256_hex(&bytes).as_str() == sha.as_str()
+                            && crate::social::validate_avatar_png(&bytes).is_ok()
+                        {
+                            let _ = st.set_meta("avatar_sha256", sha);
+                            let _ = st.set_meta("avatar_mime", crate::social::AVATAR_MIME_PNG);
+                            let _ = st.set_meta("avatar_size", &bytes.len().to_string());
+                            let _ = st.set_media_pinned(sha, true, now);
+                        }
+                    }
+                }
+            }
         }
         drop(st);
 
@@ -474,9 +547,24 @@ mod tests {
             last_time: 0,
             unread_count: 0,
             preferred_route: RoutePreference::Auto,
+            request_state: "accepted".to_string(),
+            group_owner: None,
+            group_version: 1,
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
         })
         .unwrap();
         let media_path = st.store_media_blob("photo.jpg", b"jpeg-sample-bytes", 1700000000).unwrap();
+        let avatar_png = crate::social::test_avatar_png(64, 64);
+        let avatar_sha = sha256_hex(&avatar_png);
+        st.store_media_blob("avatar.png", &avatar_png, 1700000006).unwrap();
+        st.set_media_pinned(&avatar_sha, true, 1700000006).unwrap();
+        st.set_meta("avatar_sha256", &avatar_sha).unwrap();
+        st.set_meta("avatar_mime", crate::social::AVATAR_MIME_PNG).unwrap();
+        st.set_meta("avatar_size", &avatar_png.len().to_string()).unwrap();
+        st.set_meta("profile_version", "3").unwrap();
         st.insert_message(&Message {
             id: "msg:bak-1".to_string(),
             conversation_id: "dm:alice".to_string(),
@@ -576,6 +664,17 @@ mod tests {
         let restored_msgs = restored_st.list_messages("dm:alice", None, 10).unwrap();
         assert_eq!(restored_msgs.len(), 1);
         assert_eq!(restored_msgs[0].body, "备份恢复验证消息");
+        assert_eq!(
+            restored_st.get_meta("avatar_sha256").unwrap().as_deref(),
+            Some(avatar_sha.as_str())
+        );
+        assert_eq!(restored_st.get_meta("profile_version").unwrap().as_deref(), Some("3"));
+        let restored_avatar = restored_st
+            .find_media_by_sha256(&avatar_sha)
+            .unwrap()
+            .expect("restored avatar");
+        restored_st.clear_media_cache().unwrap();
+        assert!(restored_avatar.exists());
 
         // 5. 重复导入未允许覆盖时返回冲突错误，禁止静默覆盖
         let conflict = import_account_backup(

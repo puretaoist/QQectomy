@@ -239,6 +239,13 @@ mod tests {
                 last_time: 0,
                 unread_count: 0,
                 preferred_route: RoutePreference::Auto,
+                request_state: "accepted".to_string(),
+                group_owner: None,
+                group_version: 1,
+                left_or_removed: false,
+                muted: false,
+                avatar_sha256: None,
+                avatar_path: None,
             })
             .unwrap();
             st.insert_message(&Message {

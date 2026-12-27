@@ -1,0 +1,833 @@
+//! 联系人与群控协议（无服务器签名控制消息）：
+//! - 好友邀请/接受、带版本号与 BIP-340 签名的公开资料更新
+//! - 不可预测随机群 ID、带版本号与群主签名的群邀请/群更新/解散控制消息
+//! - 统一成员语义（`members` 始终包含群主/自己）与群规模上限校验（`GROUP_MAX_MEMBERS = 10`）
+
+use crate::crypto::{parse_pubkey, verify_schnorr, EchoKeyPair};
+use crate::email::{parse_mailbox, sanitize_email_address};
+use crate::models::GROUP_MAX_MEMBERS;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+pub const SOCIAL_CTRL_PREFIX: &str = "\x1eQQECTOMY_SOCIAL_V1:";
+pub const AVATAR_MIME_PNG: &str = "image/png";
+pub const AVATAR_MAX_BYTES: usize = 28 * 1024;
+pub const AVATAR_MAX_DIMENSION: u32 = 512;
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn valid_png_color_depth(bit_depth: u8, color_type: u8) -> bool {
+    match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    }
+}
+
+/// 校验客户端重编码后的方形 PNG 头像，拒绝伪装扩展名、超限尺寸和截断文件。
+pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 33 || bytes.len() > AVATAR_MAX_BYTES {
+        return Err(format!(
+            "头像大小必须在 33B 到 {}KB 之间",
+            AVATAR_MAX_BYTES / 1024
+        ));
+    }
+    if &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err("头像必须是 PNG 位图".to_string());
+    }
+
+    let mut offset = 8usize;
+    let mut dimensions = None;
+    let mut saw_idat = false;
+    let mut saw_iend = false;
+    while offset < bytes.len() {
+        if bytes.len() - offset < 12 {
+            return Err("头像 PNG 分块不完整".to_string());
+        }
+        let data_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let data_start = offset
+            .checked_add(8)
+            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+        let crc_start = data_start
+            .checked_add(data_len)
+            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+        let chunk_end = crc_start
+            .checked_add(4)
+            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+        if chunk_end > bytes.len() {
+            return Err("头像 PNG 分块越界".to_string());
+        }
+
+        let chunk_type = &bytes[offset + 4..data_start];
+        if !chunk_type.iter().all(|byte| byte.is_ascii_alphabetic()) {
+            return Err("头像 PNG 分块类型无效".to_string());
+        }
+        let stored_crc = u32::from_be_bytes([
+            bytes[crc_start],
+            bytes[crc_start + 1],
+            bytes[crc_start + 2],
+            bytes[crc_start + 3],
+        ]);
+        if png_crc32(&bytes[offset + 4..crc_start]) != stored_crc {
+            return Err("头像 PNG 分块校验失败".to_string());
+        }
+
+        if dimensions.is_none() {
+            if chunk_type != b"IHDR" || data_len != 13 {
+                return Err("头像 PNG 缺少有效 IHDR".to_string());
+            }
+            let data = &bytes[data_start..crc_start];
+            let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            if width == 0 || height == 0 || width != height || width > AVATAR_MAX_DIMENSION {
+                return Err(format!(
+                    "头像必须是方形且边长不超过 {AVATAR_MAX_DIMENSION}px"
+                ));
+            }
+            if !valid_png_color_depth(data[8], data[9])
+                || data[10] != 0
+                || data[11] != 0
+                || data[12] > 1
+            {
+                return Err("头像 PNG 的 IHDR 参数无效".to_string());
+            }
+            dimensions = Some((width, height));
+        } else if chunk_type == b"IHDR" {
+            return Err("头像 PNG 包含重复 IHDR".to_string());
+        }
+
+        if chunk_type == b"IDAT" {
+            saw_idat = true;
+        } else if chunk_type == b"IEND" {
+            if data_len != 0 || !saw_idat || chunk_end != bytes.len() {
+                return Err("头像 PNG 结束分块或数据不完整".to_string());
+            }
+            saw_iend = true;
+            offset = chunk_end;
+            break;
+        } else if chunk_type[0].is_ascii_uppercase() && chunk_type != b"PLTE" {
+            return Err("头像 PNG 包含未知关键分块".to_string());
+        }
+        offset = chunk_end;
+    }
+
+    let Some((width, height)) = dimensions else {
+        return Err("头像 PNG 缺少有效 IHDR".to_string());
+    };
+    if !saw_idat || !saw_iend || offset != bytes.len() {
+        return Err("头像 PNG 文件不完整".to_string());
+    }
+    Ok((width, height))
+}
+
+pub fn valid_avatar_sha256(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+pub(crate) fn test_avatar_png(width: u32, height: u32) -> Vec<u8> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    let mut bytes = B64
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .unwrap();
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    let crc = png_crc32(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+    bytes
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SocialControl {
+    FriendInvite {
+        display_name: String,
+        email_claim: Option<String>,
+        #[serde(default)]
+        avatar_sha256: Option<String>,
+        #[serde(default)]
+        avatar_mime: Option<String>,
+        #[serde(default)]
+        avatar_size: Option<u64>,
+        #[serde(default)]
+        avatar_data_b64: Option<String>,
+        ts: i64,
+    },
+    FriendAccept {
+        display_name: String,
+        email_claim: Option<String>,
+        #[serde(default)]
+        avatar_sha256: Option<String>,
+        #[serde(default)]
+        avatar_mime: Option<String>,
+        #[serde(default)]
+        avatar_size: Option<u64>,
+        #[serde(default)]
+        avatar_data_b64: Option<String>,
+        ts: i64,
+    },
+    ProfileUpdate {
+        version: i64,
+        display_name: String,
+        #[serde(default)]
+        avatar_sha256: Option<String>,
+        #[serde(default)]
+        avatar_mime: Option<String>,
+        #[serde(default)]
+        avatar_size: Option<u64>,
+        #[serde(default)]
+        avatar_data_b64: Option<String>,
+        ts: i64,
+        sig_hex: String,
+    },
+    AvatarRequest {
+        sha256: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        ts: i64,
+    },
+    AvatarResponse {
+        sha256: String,
+        avatar_mime: String,
+        avatar_size: u64,
+        avatar_data_b64: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        ts: i64,
+    },
+    GroupInvite {
+        group_id: String,
+        title: String,
+        owner_pubkey: String,
+        members: Vec<String>,
+        version: i64,
+        #[serde(default)]
+        avatar_sha256: Option<String>,
+        #[serde(default)]
+        avatar_mime: Option<String>,
+        #[serde(default)]
+        avatar_size: Option<u64>,
+        #[serde(default)]
+        avatar_data_b64: Option<String>,
+        ts: i64,
+        sig_hex: String,
+    },
+    GroupUpdate {
+        group_id: String,
+        title: String,
+        owner_pubkey: String,
+        members: Vec<String>,
+        version: i64,
+        disbanded: bool,
+        #[serde(default)]
+        avatar_sha256: Option<String>,
+        #[serde(default)]
+        avatar_mime: Option<String>,
+        #[serde(default)]
+        avatar_size: Option<u64>,
+        #[serde(default)]
+        avatar_data_b64: Option<String>,
+        ts: i64,
+        sig_hex: String,
+    },
+    GroupLeave {
+        group_id: String,
+        member_pubkey: String,
+        ts: i64,
+    },
+}
+
+/// 生成不可预测的 128 位随机群 ID（绝不由群名/时间/成员哈希推导）。
+pub fn random_group_id() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+pub fn profile_update_digest(
+    pubkey_hex: &str,
+    version: i64,
+    display_name: &str,
+    avatar_sha256: Option<&str>,
+    ts: i64,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"qqectomy-profile-v1");
+    h.update(pubkey_hex.as_bytes());
+    h.update(version.to_be_bytes());
+    h.update(display_name.as_bytes());
+    h.update(avatar_sha256.unwrap_or("").as_bytes());
+    h.update(ts.to_be_bytes());
+    h.finalize().into()
+}
+
+pub fn sign_profile_update(
+    kp: &EchoKeyPair,
+    version: i64,
+    display_name: String,
+    avatar_sha256: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    sign_profile_update_with_avatar(
+        kp,
+        version,
+        display_name,
+        avatar_sha256,
+        None,
+        None,
+        None,
+        ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_profile_update_with_avatar(
+    kp: &EchoKeyPair,
+    version: i64,
+    display_name: String,
+    avatar_sha256: Option<String>,
+    avatar_mime: Option<String>,
+    avatar_size: Option<u64>,
+    avatar_data_b64: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let digest = profile_update_digest(
+        &kp.pubkey_hex(),
+        version,
+        &display_name,
+        avatar_sha256.as_deref(),
+        ts,
+    );
+    let sig_hex = kp.sign_schnorr(&digest).map_err(|e| e.to_string())?;
+    Ok(SocialControl::ProfileUpdate {
+        version,
+        display_name,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        ts,
+        sig_hex,
+    })
+}
+
+pub fn verify_profile_update(
+    sender_pubkey: &str,
+    version: i64,
+    display_name: &str,
+    avatar_sha256: Option<&str>,
+    ts: i64,
+    sig_hex: &str,
+) -> bool {
+    let digest = profile_update_digest(sender_pubkey, version, display_name, avatar_sha256, ts);
+    verify_schnorr(sender_pubkey, &digest, sig_hex)
+}
+
+pub fn group_state_digest(
+    group_id: &str,
+    title: &str,
+    owner_pubkey: &str,
+    members: &[String],
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<&str>,
+    ts: i64,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"qqectomy-group-v1");
+    h.update(group_id.as_bytes());
+    h.update(title.as_bytes());
+    h.update(owner_pubkey.as_bytes());
+    for m in members {
+        h.update(m.as_bytes());
+        h.update(b"\n");
+    }
+    // 仅携带群头像时扩展摘要，保持与旧版无头像群状态签名的兼容
+    if let Some(sha) = avatar_sha256 {
+        h.update(b"avatar:");
+        h.update(sha.as_bytes());
+        h.update(b"\n");
+    }
+    h.update(version.to_be_bytes());
+    h.update([if disbanded { 1 } else { 0 }]);
+    h.update(ts.to_be_bytes());
+    h.finalize().into()
+}
+
+pub fn sign_group_invite(
+    owner: &EchoKeyPair,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    sign_group_invite_with_avatar(
+        owner, group_id, title, members, version, None, None, None, None, ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_group_invite_with_avatar(
+    owner: &EchoKeyPair,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    avatar_sha256: Option<String>,
+    avatar_mime: Option<String>,
+    avatar_size: Option<u64>,
+    avatar_data_b64: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let owner_pk = owner.pubkey_hex();
+    let digest = group_state_digest(
+        &group_id,
+        &title,
+        &owner_pk,
+        &members,
+        version,
+        false,
+        avatar_sha256.as_deref(),
+        ts,
+    );
+    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
+    Ok(SocialControl::GroupInvite {
+        group_id,
+        title,
+        owner_pubkey: owner_pk,
+        members,
+        version,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        ts,
+        sig_hex,
+    })
+}
+
+pub fn sign_group_update(
+    owner: &EchoKeyPair,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    disbanded: bool,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    sign_group_update_with_avatar(
+        owner, group_id, title, members, version, disbanded, None, None, None, None, ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_group_update_with_avatar(
+    owner: &EchoKeyPair,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<String>,
+    avatar_mime: Option<String>,
+    avatar_size: Option<u64>,
+    avatar_data_b64: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let owner_pk = owner.pubkey_hex();
+    let digest = group_state_digest(
+        &group_id,
+        &title,
+        &owner_pk,
+        &members,
+        version,
+        disbanded,
+        avatar_sha256.as_deref(),
+        ts,
+    );
+    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
+    Ok(SocialControl::GroupUpdate {
+        group_id,
+        title,
+        owner_pubkey: owner_pk,
+        members,
+        version,
+        disbanded,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        ts,
+        sig_hex,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_group_state_sig(
+    sender_pubkey: &str,
+    group_id: &str,
+    title: &str,
+    owner_pubkey: &str,
+    members: &[String],
+    version: i64,
+    disbanded: bool,
+    ts: i64,
+    sig_hex: &str,
+) -> bool {
+    verify_group_state_sig_with_avatar(
+        sender_pubkey,
+        group_id,
+        title,
+        owner_pubkey,
+        members,
+        version,
+        disbanded,
+        None,
+        ts,
+        sig_hex,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_group_state_sig_with_avatar(
+    sender_pubkey: &str,
+    group_id: &str,
+    title: &str,
+    owner_pubkey: &str,
+    members: &[String],
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<&str>,
+    ts: i64,
+    sig_hex: &str,
+) -> bool {
+    if sender_pubkey != owner_pubkey {
+        return false;
+    }
+    let digest = group_state_digest(
+        group_id,
+        title,
+        owner_pubkey,
+        members,
+        version,
+        disbanded,
+        avatar_sha256,
+        ts,
+    );
+    verify_schnorr(owner_pubkey, &digest, sig_hex)
+}
+
+/// 校验签名群状态本身是否满足统一不变式，防止恶意群主或伪造消息写入异常成员表。
+pub fn valid_group_state_members(
+    owner_pubkey: &str,
+    members: &[String],
+    disbanded: bool,
+) -> bool {
+    if disbanded {
+        return members.is_empty();
+    }
+    if members.is_empty() || members.len() > GROUP_MAX_MEMBERS {
+        return false;
+    }
+    if !members.iter().any(|m| m == owner_pubkey) {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(members.len());
+    members
+        .iter()
+        .all(|m| !m.trim().is_empty() && seen.insert(m.as_str()))
+}
+
+/// 统一规范化群成员列表：
+/// - 始终将群主/自己放在首位，所有端对 `members.len()`（含自己）保持完全一致；
+/// - 自动忽略重复项与自己（含自己邮箱），单成员出错精确定位到具体输入；
+/// - 强制校验 `<= GROUP_MAX_MEMBERS`（10 人含自己）。
+pub fn normalize_group_members(
+    owner_pubkey: &str,
+    my_email: Option<&str>,
+    raw_members: &[String],
+) -> Result<Vec<String>, String> {
+    let my_em_lower = my_email
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut out = vec![owner_pubkey.to_string()];
+
+    for raw in raw_members {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let normalized = if t.contains('@') || t.contains('＠') {
+            let cleaned = sanitize_email_address(t, None).to_lowercase();
+            parse_mailbox(&cleaned, None, &format!("群成员「{t}」")).map_err(|e| e.to_string())?;
+            if my_em_lower.as_deref() == Some(cleaned.as_str()) {
+                continue;
+            }
+            cleaned
+        } else {
+            let pk = parse_pubkey(t).map_err(|e| format!("群成员「{t}」公钥无效: {e}"))?;
+            hex::encode(pk)
+        };
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+
+    if out.len() < 2 {
+        return Err("请至少添加 1 位其他有效群成员".to_string());
+    }
+    if out.len() > GROUP_MAX_MEMBERS {
+        return Err(format!(
+            "加密小群上限为 {GROUP_MAX_MEMBERS} 人（含自己），当前已选 {} 人",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_control_signature_verifies_owner_and_rejects_forgery() {
+        let owner = EchoKeyPair::generate();
+        let intruder = EchoKeyPair::generate();
+        let members = vec![owner.pubkey_hex(), intruder.pubkey_hex()];
+        let gid = random_group_id();
+        assert_eq!(gid.len(), 32);
+        assert_ne!(gid, random_group_id());
+
+        let ctrl = sign_group_update(
+            &owner,
+            gid.clone(),
+            "研发小群".to_string(),
+            members.clone(),
+            2,
+            false,
+            1700000010,
+        )
+        .unwrap();
+        if let SocialControl::GroupUpdate {
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            disbanded,
+            ts,
+            sig_hex,
+            ..
+        } = ctrl
+        {
+            assert!(verify_group_state_sig(
+                &owner.pubkey_hex(),
+                &group_id,
+                &title,
+                &owner_pubkey,
+                &members,
+                version,
+                disbanded,
+                ts,
+                &sig_hex
+            ));
+            // 冒充群主发送被拒
+            assert!(!verify_group_state_sig(
+                &intruder.pubkey_hex(),
+                &group_id,
+                &title,
+                &owner_pubkey,
+                &members,
+                version,
+                disbanded,
+                ts,
+                &sig_hex
+            ));
+            // 篡改群名被拒
+            assert!(!verify_group_state_sig(
+                &owner.pubkey_hex(),
+                &group_id,
+                "被篡改的群名",
+                &owner_pubkey,
+                &members,
+                version,
+                disbanded,
+                ts,
+                &sig_hex
+            ));
+        } else {
+            panic!("expected GroupUpdate");
+        }
+    }
+
+    #[test]
+    fn normalize_group_members_enforces_owner_dedup_and_10_limit() {
+        let owner = EchoKeyPair::generate();
+        let peer = EchoKeyPair::generate();
+        let res = normalize_group_members(
+            &owner.pubkey_hex(),
+            Some("me@qq.com"),
+            &[
+                owner.npub(),
+                "me@qq.com".to_string(),
+                peer.npub(),
+                peer.pubkey_hex(),
+                "friend@qq.com".to_string(),
+            ],
+        )
+        .unwrap();
+        // 包含群主 + 1 个去重后的 peer + 1 个邮箱成员 = 3 人
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0], owner.pubkey_hex());
+
+        // 超过 10 人上限被拒
+        let too_many: Vec<String> = (0..10).map(|i| format!("u{i}@qq.com")).collect();
+        let err = normalize_group_members(&owner.pubkey_hex(), None, &too_many).unwrap_err();
+        assert!(err.contains("上限"));
+    }
+
+    #[test]
+    fn valid_group_state_rejects_missing_owner_duplicates_and_overflow() {
+        let owner = EchoKeyPair::generate();
+        let owner_pk = owner.pubkey_hex();
+        let peer = EchoKeyPair::generate().pubkey_hex();
+
+        assert!(valid_group_state_members(
+            &owner_pk,
+            &[owner_pk.clone(), peer.clone()],
+            false
+        ));
+        assert!(!valid_group_state_members(&owner_pk, &[peer.clone()], false));
+        assert!(!valid_group_state_members(
+            &owner_pk,
+            &[owner_pk.clone(), owner_pk.clone()],
+            false
+        ));
+        let too_many: Vec<String> = (0..GROUP_MAX_MEMBERS)
+            .map(|i| format!("peer-{i}"))
+            .chain(std::iter::once(owner_pk.clone()))
+            .collect();
+        assert!(!valid_group_state_members(&owner_pk, &too_many, false));
+        assert!(valid_group_state_members(&owner_pk, &[], true));
+        assert!(!valid_group_state_members(
+            &owner_pk,
+            &[owner_pk.clone()],
+            true
+        ));
+    }
+
+    #[test]
+    fn avatar_png_validation_rejects_oversize_non_square_and_truncated() {
+        assert_eq!(validate_avatar_png(&test_avatar_png(64, 64)), Ok((64, 64)));
+        assert!(validate_avatar_png(&test_avatar_png(64, 32)).is_err());
+        assert!(validate_avatar_png(&test_avatar_png(1024, 1024)).is_err());
+        let mut bad_crc = test_avatar_png(64, 64);
+        bad_crc[29] ^= 1;
+        assert!(validate_avatar_png(&bad_crc).is_err());
+        let mut missing_pixels = test_avatar_png(64, 64);
+        let idat_offset = 33;
+        missing_pixels.drain(idat_offset..idat_offset + 23);
+        assert!(validate_avatar_png(&missing_pixels).is_err());
+        let mut trailing = test_avatar_png(64, 64);
+        trailing.push(0);
+        assert!(validate_avatar_png(&trailing).is_err());
+        let mut bad_magic = test_avatar_png(64, 64);
+        bad_magic[0] = 0;
+        assert!(validate_avatar_png(&bad_magic).is_err());
+        let mut truncated = test_avatar_png(64, 64);
+        truncated.truncate(30);
+        assert!(validate_avatar_png(&truncated).is_err());
+        assert!(validate_avatar_png(&vec![0u8; AVATAR_MAX_BYTES + 1]).is_err());
+        assert!(valid_avatar_sha256(&"a".repeat(64)));
+        assert!(!valid_avatar_sha256(&"A".repeat(64)));
+    }
+
+    #[test]
+    fn social_control_deserializes_payloads_without_avatar_fields() {
+        let invite: SocialControl = serde_json::from_str(
+            r#"{"t":"friend_invite","display_name":"Alice","email_claim":null,"ts":1}"#,
+        )
+        .unwrap();
+        assert!(matches!(invite, SocialControl::FriendInvite { .. }));
+        let accept: SocialControl = serde_json::from_str(
+            r#"{"t":"friend_accept","display_name":"Bob","email_claim":null,"ts":2}"#,
+        )
+        .unwrap();
+        assert!(matches!(accept, SocialControl::FriendAccept { .. }));
+        let profile: SocialControl = serde_json::from_str(
+            r#"{"t":"profile_update","version":1,"display_name":"Alice","ts":3,"sig_hex":"00"}"#,
+        )
+        .unwrap();
+        assert!(matches!(profile, SocialControl::ProfileUpdate { avatar_sha256: None, .. }));
+    }
+
+    #[test]
+    fn signed_profile_update_carries_avatar_payload_without_changing_digest() {
+        let kp = EchoKeyPair::generate();
+        let sha = "b".repeat(64);
+        let ctrl = sign_profile_update_with_avatar(
+            &kp,
+            7,
+            "头像测试".to_string(),
+            Some(sha.clone()),
+            Some(AVATAR_MIME_PNG.to_string()),
+            Some(512),
+            Some("ZGF0YQ==".to_string()),
+            1700000500,
+        )
+        .unwrap();
+        match ctrl {
+            SocialControl::ProfileUpdate {
+                version,
+                display_name,
+                avatar_sha256,
+                avatar_mime,
+                avatar_size,
+                avatar_data_b64,
+                ts,
+                sig_hex,
+            } => {
+                assert_eq!(version, 7);
+                assert_eq!(display_name, "头像测试");
+                assert_eq!(avatar_sha256.as_deref(), Some(sha.as_str()));
+                assert_eq!(avatar_mime.as_deref(), Some(AVATAR_MIME_PNG));
+                assert_eq!(avatar_size, Some(512));
+                assert_eq!(avatar_data_b64.as_deref(), Some("ZGF0YQ=="));
+                assert!(verify_profile_update(
+                    &kp.pubkey_hex(),
+                    version,
+                    &display_name,
+                    avatar_sha256.as_deref(),
+                    ts,
+                    &sig_hex,
+                ));
+            }
+            _ => panic!("expected ProfileUpdate"),
+        }
+    }
+}
