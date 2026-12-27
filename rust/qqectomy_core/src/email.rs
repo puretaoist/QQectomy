@@ -12,10 +12,10 @@ use crate::crypto::{
 };
 use crate::models::EmailConfig;
 use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
-use lettre::message::{Attachment, MultiPart, SinglePart};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor};
 use mail_parser::{HeaderValue as MpHeaderValue, MessageParser, MimeHeaders};
 use rustls::{ClientConfig, RootCertStore};
 use std::sync::Arc;
@@ -95,13 +95,104 @@ pub struct IncomingEmail {
     pub attachment: Option<(String, Vec<u8>)>,
 }
 
+/// 根据 SMTP/IMAP 主机推断常见邮箱默认域名（目前针对 QQ 邮箱纯数字账号自动补全）。
+pub fn default_domain_for_host(host: &str) -> Option<&'static str> {
+    let h = host.trim().to_ascii_lowercase();
+    if h == "qq.com" || h.ends_with(".qq.com") {
+        Some("qq.com")
+    } else {
+        None
+    }
+}
+
+/// 清洗用户输入的邮箱地址：去除零宽字符/全角符号/首尾与内部空白、`mailto:` 或 `姓名 <addr>` 包装；
+/// 若是 QQ 邮箱主机且只填了纯数字 QQ 号，自动补全 `@qq.com`。
+pub fn sanitize_email_address(raw: &str, default_domain: Option<&str>) -> String {
+    let s: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00A0}'))
+        .map(|c| match c {
+            '＠' => '@',
+            '。' | '．' => '.',
+            '＜' => '<',
+            '＞' => '>',
+            _ => c,
+        })
+        .collect();
+    let trimmed = s.trim();
+    // 若包含尖括号包装（如 "张三 <123@qq.com>"），提取尖括号内的真实地址
+    let inner = match (trimmed.find('<'), trimmed.rfind('>')) {
+        (Some(l), Some(r)) if l < r => trimmed[l + 1..r].trim(),
+        _ => trimmed,
+    };
+    let without_scheme = inner
+        .strip_prefix("mailto:")
+        .or_else(|| inner.strip_prefix("MAILTO:"))
+        .unwrap_or(inner);
+    let mut cleaned: String = without_scheme
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !cleaned.contains('@')
+        && !cleaned.is_empty()
+        && cleaned.chars().all(|c| c.is_ascii_digit())
+    {
+        if let Some(domain) = default_domain {
+            cleaned.push('@');
+            cleaned.push_str(domain);
+        }
+    }
+    cleaned
+}
+
+/// 清洗授权码（QQ 邮箱网页端常以 4 位一组带空格展示，复制粘贴后需去除所有空白与零宽字符）。
+pub fn sanitize_auth_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00A0}')
+        })
+        .collect()
+}
+
+/// 解析并校验邮箱地址，返回标准化邮箱字符串与 `lettre::message::Mailbox`。
+pub fn parse_mailbox(
+    raw: &str,
+    default_domain: Option<&str>,
+    role_label: &str,
+) -> Result<(String, Mailbox), EmailError> {
+    let cleaned = sanitize_email_address(raw, default_domain);
+    if cleaned.is_empty() {
+        return Err(EmailError::Smtp(format!(
+            "{role_label}为空，请填写完整邮箱地址（如 123456@qq.com）"
+        )));
+    }
+    let mut parts = cleaned.split('@');
+    let user = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    let extra = parts.next();
+    if extra.is_some() || user.is_empty() || domain.is_empty() || !domain.contains('.') {
+        return Err(EmailError::Smtp(format!(
+            "{role_label}格式错误（当前值: \"{cleaned}\"，请填写完整邮箱如 123456@qq.com）"
+        )));
+    }
+    let addr = Address::new(user, domain).map_err(|e| {
+        EmailError::Smtp(format!(
+            "{role_label}格式错误（当前值: \"{cleaned}\"，请检查是否含非法字符）: {e}"
+        ))
+    })?;
+    Ok((cleaned, Mailbox::new(None, addr)))
+}
+
 /// 通过标准 TLS SMTP 发送邮件（适配 QQ 邮箱 `smtp.qq.com:465` 及通用 `587` STARTTLS）。
 pub async fn send_email(
     cfg: &EmailConfig,
     my_keys: &EchoKeyPair,
     req: OutgoingEmail,
 ) -> Result<String, EmailError> {
-    if !cfg.enabled || cfg.email.trim().is_empty() || cfg.auth_code.trim().is_empty() {
+    let smtp_host = cfg.smtp_host.trim();
+    let auth_code = sanitize_auth_code(&cfg.auth_code);
+    if !cfg.enabled || cfg.email.trim().is_empty() || auth_code.is_empty() {
         return Err(EmailError::NotConfigured);
     }
     if req.recipients.is_empty() {
@@ -123,10 +214,8 @@ pub async fn send_email(
         req.body.clone()
     };
 
-    let from_mb = cfg
-        .email
-        .parse()
-        .map_err(|e| EmailError::Smtp(format!("发件人格式错误: {e}")))?;
+    let default_dom = default_domain_for_host(smtp_host);
+    let (from_addr, from_mb) = parse_mailbox(&cfg.email, default_dom, "发件人邮箱")?;
     let mut builder = LettreMessage::builder()
         .from(from_mb)
         .subject(req.subject)
@@ -134,9 +223,7 @@ pub async fn send_email(
         .header(XEchoPubkey(my_keys.pubkey_hex()));
 
     for rcpt in &req.recipients {
-        let mb = rcpt
-            .parse()
-            .map_err(|e| EmailError::Smtp(format!("收件人 {rcpt} 格式错误: {e}")))?;
+        let (_, mb) = parse_mailbox(rcpt, None, &format!("收件人 {rcpt}"))?;
         builder = builder.to(mb);
     }
     if let Some(gid) = req.group_id {
@@ -186,16 +273,16 @@ pub async fn send_email(
         .unwrap_or_default()
         .to_string();
 
-    let tls_params = TlsParameters::new(cfg.smtp_host.clone())
+    let tls_params = TlsParameters::new(smtp_host.to_string())
         .map_err(|e| EmailError::Net(e.to_string()))?;
     let tls = if cfg.smtp_port == 465 {
         Tls::Wrapper(tls_params)
     } else {
         Tls::Required(tls_params)
     };
-    let creds = Credentials::new(cfg.email.clone(), cfg.auth_code.clone());
+    let creds = Credentials::new(from_addr, auth_code);
     let mailer: AsyncSmtpTransport<Tokio1Executor> =
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.smtp_host)
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(smtp_host)
             .port(cfg.smtp_port)
             .tls(tls)
             .credentials(creds)
@@ -215,12 +302,16 @@ pub async fn fetch_new_emails(
     cfg: &EmailConfig,
     my_keys: &EchoKeyPair,
 ) -> Result<(u32, Vec<IncomingEmail>), EmailError> {
-    if !cfg.enabled || cfg.email.trim().is_empty() || cfg.auth_code.trim().is_empty() {
+    let imap_host = cfg.imap_host.trim();
+    let auth_code = sanitize_auth_code(&cfg.auth_code);
+    if !cfg.enabled || cfg.email.trim().is_empty() || auth_code.is_empty() {
         return Err(EmailError::NotConfigured);
     }
+    let (login_email, _) =
+        parse_mailbox(&cfg.email, default_domain_for_host(imap_host), "邮箱账号")?;
 
-    let mut imap = ImapConn::connect(&cfg.imap_host, cfg.imap_port).await?;
-    imap.login(&cfg.email, &cfg.auth_code).await?;
+    let mut imap = ImapConn::connect(imap_host, cfg.imap_port).await?;
+    imap.login(&login_email, &auth_code).await?;
     // 尝试创建专属文件夹（若已存在服务端返回 NO，安全忽略）
     if !cfg.chat_folder.trim().is_empty() {
         let _ = imap.create_folder(&cfg.chat_folder).await;
@@ -605,5 +696,26 @@ Content-Type: text/plain; charset=utf-8\r\n\
             Some(1234)
         );
         assert_eq!(parse_imap_literal_size("A0001 OK FETCH completed\r\n"), None);
+    }
+
+    #[test]
+    fn mailbox_sanitizer_handles_qq_and_dirty_inputs() {
+        let (addr1, _) = parse_mailbox("123456789", Some("qq.com"), "发件人").unwrap();
+        assert_eq!(addr1, "123456789@qq.com");
+
+        let (addr2, _) =
+            parse_mailbox(" 123456 ＠qq。com\u{200B} ", Some("qq.com"), "发件人").unwrap();
+        assert_eq!(addr2, "123456@qq.com");
+
+        let (addr3, _) = parse_mailbox("张三 <alice@qq.com>", None, "发件人").unwrap();
+        assert_eq!(addr3, "alice@qq.com");
+
+        let (addr4, _) = parse_mailbox("mailto:bob@163.com", None, "收件人").unwrap();
+        assert_eq!(addr4, "bob@163.com");
+
+        assert_eq!(sanitize_auth_code("abcd efgh\tijkl\nmnop"), "abcdefghijklmnop");
+
+        let err = parse_mailbox("not-an-email", None, "发件人").unwrap_err();
+        assert!(err.to_string().contains("not-an-email"));
     }
 }

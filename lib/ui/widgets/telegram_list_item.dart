@@ -1,0 +1,310 @@
+/// Telegram 设置页、会话列表与联系人列表通用 Cell（移植自 PenguinChat）。
+library;
+
+import 'package:flutter/material.dart';
+
+import '../theme/telegram_theme.dart';
+
+class TelegramSectionHeader extends StatelessWidget {
+  const TelegramSectionHeader({super.key, required this.text});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: 38,
+    padding: const EdgeInsets.only(left: 20, top: 8),
+    alignment: Alignment.bottomLeft,
+    child: Text(
+      text,
+      style: TextStyle(
+        fontSize: 14,
+        fontWeight: FontWeight.bold,
+        color: TelegramColors.accent,
+      ),
+    ),
+  );
+}
+
+class TgIconGradients {
+  const TgIconGradients._();
+
+  static const List<Color> blue = <Color>[Color(0xFF1CA5ED), Color(0xFF1488E1)];
+  static const List<Color> blueDeep = <Color>[
+    Color(0xFF4F85F6),
+    Color(0xFF3568E8),
+  ];
+  static const List<Color> orange = <Color>[
+    Color(0xFFF09F1B),
+    Color(0xFFE18A11),
+  ];
+  static const List<Color> green = <Color>[Color(0xFF55CA47), Color(0xFF27B434)];
+  static const List<Color> red = <Color>[Color(0xFFF45255), Color(0xFFDF3955)];
+  static const List<Color> cyan = <Color>[Color(0xFF32C0CE), Color(0xFF1D9CC6)];
+  static const List<Color> purple = <Color>[Color(0xFFC46EF4), Color(0xFF9F55DF)];
+  static const List<Color> gray = <Color>[Color(0xFF8699AA), Color(0xFF6E8397)];
+}
+
+class TgSettingRow extends StatelessWidget {
+  const TgSettingRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.value,
+    this.trailing,
+    this.iconGradient,
+    this.danger = false,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final String? value;
+  final Widget? trailing;
+  final List<Color>? iconGradient;
+  final bool danger;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final titleColor = danger
+        ? TelegramColors.danger
+        : TelegramColors.textPrimary;
+    final iconColor = danger ? TelegramColors.danger : TelegramColors.accent;
+    return InkWell(
+      onTap: onTap,
+      child: Container(
+        constraints: BoxConstraints(minHeight: subtitle == null ? 50 : 60),
+        padding: const EdgeInsets.only(left: 18, right: 18, top: 6, bottom: 6),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(9),
+                color: iconGradient == null
+                    ? iconColor.withValues(alpha: 0.15)
+                    : null,
+                gradient: iconGradient == null
+                    ? null
+                    : LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: iconGradient!,
+                      ),
+              ),
+              child: Icon(
+                icon,
+                size: 19,
+                color: iconGradient == null ? iconColor : Colors.white,
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 16, color: titleColor),
+                  ),
+                  if (subtitle != null) ...<Widget>[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: TelegramColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (trailing != null) ...<Widget>[
+              const SizedBox(width: 8),
+              trailing!,
+            ] else if (value != null) ...<Widget>[
+              const SizedBox(width: 8),
+              Text(
+                value!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 15, color: TelegramColors.accent),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class TgUserRow extends StatelessWidget {
+  const TgUserRow({
+    super.key,
+    required this.leading,
+    required this.title,
+    this.subtitle,
+    this.trailing,
+    this.onTap,
+    this.compact = false,
+  });
+
+  final bool compact;
+  final Widget leading;
+  final String title;
+  final String? subtitle;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap,
+    child: Container(
+      height: compact ? 58 : 62,
+      padding: const EdgeInsets.only(left: 11, right: 14),
+      child: Row(
+        children: <Widget>[
+          leading,
+          const SizedBox(width: 13),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 15.5 : 16,
+                    fontWeight: FontWeight.w600,
+                    color: TelegramColors.textPrimary,
+                  ),
+                ),
+                if (subtitle != null) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: compact ? 13 : 14,
+                      color: TelegramColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...<Widget>[
+            const SizedBox(width: 8),
+            trailing!,
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+class TgTextDetailRow extends StatelessWidget {
+  const TgTextDetailRow({
+    super.key,
+    required this.title,
+    required this.value,
+    this.onTap,
+  });
+
+  final String title;
+  final String value;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    onTap: onTap,
+    child: Container(
+      constraints: const BoxConstraints(minHeight: 58),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 16, color: TelegramColors.textPrimary),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 13,
+              color: TelegramColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class TelegramTileGroup extends StatelessWidget {
+  const TelegramTileGroup({
+    super.key,
+    required this.children,
+    this.divided = true,
+    this.dividerIndent = 64,
+    this.inset = 12,
+    this.radius = 14,
+  });
+
+  final List<Widget> children;
+  final bool divided;
+  final double dividerIndent;
+  final double inset;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = <Widget>[];
+    for (var i = 0; i < children.length; i++) {
+      rows.add(children[i]);
+      if (divided && i != children.length - 1) {
+        rows.add(
+          Container(
+            height: 1,
+            margin: EdgeInsets.only(left: dividerIndent),
+            color: TelegramColors.divider,
+          ),
+        );
+      }
+    }
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: inset),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: ColoredBox(
+          color: TelegramColors.isDark
+              ? TelegramColors.bgHeader
+              : TelegramColors.bgSidebar,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: rows,
+          ),
+        ),
+      ),
+    );
+  }
+}

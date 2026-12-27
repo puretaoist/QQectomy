@@ -371,11 +371,14 @@ class EchoController extends ChangeNotifier {
   }
 
   Future<void> saveEmailConfig(EchoEmailConfig cfg) async {
-    await client.command('save_email_config', <String, dynamic>{
+    final raw = await client.command('save_email_config', <String, dynamic>{
       'config': cfg.toJson(),
     });
-    emailConfig = cfg;
-    emailNote = cfg.enabled ? '${cfg.email} 已保存，准备同步' : '未启用';
+    final saved = raw is Map<String, dynamic>
+        ? EchoEmailConfig.fromJson(raw)
+        : cfg;
+    emailConfig = saved;
+    emailNote = saved.enabled ? '${saved.email} 已保存，准备同步' : '未启用';
     notifyListeners();
   }
 

@@ -7,7 +7,10 @@
 //! 4. 全部 Nostr Relay 离线且已配置邮箱 + 目标有邮箱 → 自动切换邮箱兜底。
 
 use crate::crypto::{encode_npub, parse_pubkey, sha256_hex, EchoKeyPair};
-use crate::email::{fetch_new_emails, send_email, IncomingEmail, OutgoingEmail};
+use crate::email::{
+    default_domain_for_host, fetch_new_emails, parse_mailbox, sanitize_auth_code,
+    sanitize_email_address, send_email, IncomingEmail, OutgoingEmail,
+};
 use crate::models::{
     Contact, Conversation, ConversationKind, CoreEvent, EmailConfig, Identity, Message,
     MessageStatus, RelayStatus, RoutePreference, StorageStats, TransportKind,
@@ -587,8 +590,11 @@ impl EchoEngine {
                 };
                 let clean_email = email
                     .as_deref()
-                    .map(|s| s.trim().to_lowercase())
+                    .map(|s| sanitize_email_address(s, None).to_lowercase())
                     .filter(|s| !s.is_empty());
+                if let Some(ref em) = clean_email {
+                    parse_mailbox(em, None, "联系人邮箱").map_err(|e| e.to_string())?;
+                }
 
                 if parsed_pk.is_none() && clean_email.is_none() {
                     return Err("请至少填写对方的 Nostr npub 或邮箱地址".to_string());
@@ -653,8 +659,11 @@ impl EchoEngine {
                     if t.is_empty() {
                         continue;
                     }
-                    if t.contains('@') {
-                        normalized.push(t.to_lowercase());
+                    if t.contains('@') || t.contains('＠') {
+                        let cleaned = sanitize_email_address(t, None).to_lowercase();
+                        parse_mailbox(&cleaned, None, &format!("群成员 {t}"))
+                            .map_err(|e| e.to_string())?;
+                        normalized.push(cleaned);
                     } else {
                         let pk = parse_pubkey(t).map_err(|e| format!("成员 {t} 无效: {e}"))?;
                         normalized.push(hex::encode(pk));
@@ -835,7 +844,18 @@ impl EchoEngine {
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(cfg).unwrap())
             }
-            CommandRequest::SaveEmailConfig { config } => {
+            CommandRequest::SaveEmailConfig { mut config } => {
+                config.imap_host = config.imap_host.trim().to_string();
+                config.smtp_host = config.smtp_host.trim().to_string();
+                config.chat_folder = config.chat_folder.trim().to_string();
+                config.auth_code = sanitize_auth_code(&config.auth_code);
+                let dom = default_domain_for_host(&config.smtp_host)
+                    .or_else(|| default_domain_for_host(&config.imap_host));
+                config.email = sanitize_email_address(&config.email, dom);
+                if config.enabled {
+                    parse_mailbox(&config.email, dom, "发件人邮箱")
+                        .map_err(|e| e.to_string())?;
+                }
                 self.storage
                     .lock()
                     .unwrap()

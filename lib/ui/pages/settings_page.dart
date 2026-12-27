@@ -1,13 +1,26 @@
+/// Telegram 分组风格设置页（Tab 2）：外观入口 + Nostr 中继/代理 + QQ 邮箱兜底 + 本地存储配额。
+library;
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../prefs/ui_prefs.dart';
+import '../theme/telegram_theme.dart';
+import '../widgets/telegram_list_item.dart';
+import '../widgets/tg_action_bar.dart';
+import 'appearance_settings_page.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key});
+  const SettingsPage({
+    super.key,
+    this.bottomReserve = 80,
+    this.showBack = false,
+  });
+
+  final double bottomReserve;
+  final bool showBack;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -37,6 +50,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _smtpPortCtl = TextEditingController(text: '465');
     _folderCtl = TextEditingController(text: 'QQectomy');
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       ref.read(echoControllerProvider).refreshStorageStats();
     });
   }
@@ -69,384 +83,469 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _folderCtl.text = cfg.chatFolder;
   }
 
+  Color get _cardBg => TelegramColors.isDark
+      ? TelegramColors.bgHeader
+      : TelegramColors.bgSidebar;
+
   @override
   Widget build(BuildContext context) {
+    applyThemePalette(ref);
+    final prefs = ref.watch(uiPrefsProvider);
     final ctrl = ref.watch(echoControllerProvider);
-    final id = ctrl.identity;
     _hydrateFromCtrl(ctrl);
+    final topInset = MediaQuery.viewPaddingOf(context).top;
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('设置与双通道配置')),
-      body: ListView(
-        padding: const EdgeInsets.all(14),
+    return ColoredBox(
+      color: TelegramColors.bgApp,
+      child: Column(
         children: <Widget>[
-          // 1. Nostr 身份卡片
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  const Text(
-                    '我的身份（Nostr 公私钥）',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 10),
-                  if (id != null) ...<Widget>[
-                    Center(
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        color: Colors.white,
-                        child: QrImageView(
-                          data: id.npub,
-                          size: 148,
+          TgActionBar(
+            topInset: topInset,
+            onBack: widget.showBack ? () => Navigator.of(context).pop() : null,
+            title: '设置',
+            subtitle:
+                '⚡ Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
+                '  ·  ✉️ ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
+          ),
+          Expanded(
+            child: ListView(
+              padding: EdgeInsets.only(top: 6, bottom: widget.bottomReserve),
+              children: <Widget>[
+                // 1. 外观与界面
+                const TelegramSectionHeader(text: '外观与主题'),
+                TelegramTileGroup(
+                  children: <Widget>[
+                    TgSettingRow(
+                      icon: Icons.palette_outlined,
+                      iconGradient: TgIconGradients.purple,
+                      title: '聊天外观与壁纸',
+                      subtitle:
+                          '${prefs.dark ? "深色" : "浅色"} · ${UiPrefs.accentLabel(prefs.accentId)} · ${UiPrefs.wallpaperLabel(prefs.wallpaperId)}',
+                      trailing: Icon(
+                        Icons.chevron_right,
+                        color: TelegramColors.textMuted,
+                        size: 20,
+                      ),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const AppearanceSettingsPage(),
                         ),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    SelectableText(
-                      id.npub,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: <Widget>[
-                        OutlinedButton.icon(
-                          icon: const Icon(Icons.copy, size: 16),
-                          label: const Text('复制 npub'),
-                          onPressed: () {
-                            Clipboard.setData(ClipboardData(text: id.npub));
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('已复制公钥 npub')),
-                            );
-                          },
-                        ),
-                        OutlinedButton.icon(
-                          icon: const Icon(Icons.key, size: 16),
-                          label: const Text('备份/导入私钥'),
-                          onPressed: () => _showKeyDialog(context, ctrl, id),
-                        ),
-                      ],
+                    TgSettingRow(
+                      icon: prefs.dark
+                          ? Icons.dark_mode_outlined
+                          : Icons.light_mode_outlined,
+                      iconGradient: TgIconGradients.blueDeep,
+                      title: '夜间模式',
+                      trailing: Switch(
+                        value: prefs.dark,
+                        onChanged: (v) =>
+                            ref.read(uiPrefsProvider.notifier).setDark(v),
+                      ),
+                      onTap: () =>
+                          ref.read(uiPrefsProvider.notifier).toggleDark(),
                     ),
                   ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
+                ),
 
-          // 2. Nostr Relays
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: <Widget>[
-                      Text(
-                        '⚡ Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          IconButton(
-                            tooltip: '立即重连全部中继',
-                            icon: const Icon(Icons.refresh, size: 19),
-                            onPressed: () => ctrl.reconnectRelays(),
-                          ),
-                          TextButton.icon(
-                            icon: const Icon(Icons.add, size: 18),
-                            label: const Text('添加'),
-                            onPressed: () => _showAddRelayDialog(context, ctrl),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  TextField(
-                    controller: _proxyCtl,
-                    decoration: const InputDecoration(
-                      labelText: 'Nostr 代理（国内直连超时时填，如 http://127.0.0.1:7890）',
-                      hintText: '留空直连，支持 http:// 与 socks5://',
-                      isDense: true,
+                // 2. Nostr 中继与代理
+                TelegramSectionHeader(
+                  text:
+                      '⚡ Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    children: <Widget>[
-                      ActionChip(
-                        label: const Text('重置为国内直连中继'),
-                        onPressed: () async {
-                          final messenger = ScaffoldMessenger.of(context);
-                          await ctrl.resetDefaultRelays();
-                          messenger.showSnackBar(
-                            const SnackBar(content: Text('已切换为 5 个实测直连中继并重连')),
-                          );
-                        },
-                      ),
-                      ActionChip(
-                        label: const Text('填入 127.0.0.1:7890'),
-                        onPressed: () =>
-                            _proxyCtl.text = 'http://127.0.0.1:7890',
-                      ),
-                      ActionChip(
-                        label: const Text('清空直连'),
-                        onPressed: () => _proxyCtl.clear(),
-                      ),
-                      FilledButton.tonal(
-                        onPressed: () async {
-                          final messenger = ScaffoldMessenger.of(context);
-                          await ctrl.setNostrProxy(_proxyCtl.text);
-                          messenger.showSnackBar(
-                            const SnackBar(content: Text('代理已保存，正在重连中继…')),
-                          );
-                        },
-                        child: const Text('保存并重连'),
-                      ),
-                    ],
-                  ),
-                  const Divider(height: 18),
-                  for (final r in ctrl.relays)
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(
-                        Icons.circle,
-                        size: 11,
-                        color: r.connected ? Colors.green : Colors.grey,
-                      ),
-                      title: Text(r.url, style: const TextStyle(fontSize: 13)),
-                      subtitle: r.lastError == null
-                          ? null
-                          : Text(
-                              r.lastError!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                '主力通道（NIP-17 端到端加密）',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  color: TelegramColors.textSecondary,
+                                ),
+                              ),
                             ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Switch(
-                            value: r.enabled,
-                            onChanged: (v) => ctrl.toggleRelay(r.url, v),
+                            IconButton(
+                              tooltip: '立即重连全部中继',
+                              icon: Icon(
+                                Icons.refresh,
+                                size: 20,
+                                color: TelegramColors.accent,
+                              ),
+                              onPressed: () => ctrl.reconnectRelays(),
+                            ),
+                            TextButton.icon(
+                              icon: const Icon(Icons.add, size: 18),
+                              label: const Text('添加'),
+                              onPressed: () =>
+                                  _showAddRelayDialog(context, ctrl),
+                            ),
+                          ],
+                        ),
+                        TextField(
+                          controller: _proxyCtl,
+                          decoration: const InputDecoration(
+                            labelText:
+                                'Nostr 代理（国内直连超时时填，如 http://127.0.0.1:7890）',
+                            hintText: '留空直连，支持 http:// 与 socks5://',
+                            isDense: true,
                           ),
-                          IconButton(
-                            icon: const Icon(Icons.delete_outline, size: 18),
-                            onPressed: () => ctrl.removeRelay(r.url),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: <Widget>[
+                            ActionChip(
+                              label: const Text('重置为国内直连中继'),
+                              onPressed: () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                await ctrl.resetDefaultRelays();
+                                messenger.showSnackBar(
+                                  const SnackBar(
+                                    content: Text('已切换为 5 个实测直连中继并重连'),
+                                  ),
+                                );
+                              },
+                            ),
+                            ActionChip(
+                              label: const Text('填入 127.0.0.1:7890'),
+                              onPressed: () =>
+                                  _proxyCtl.text = 'http://127.0.0.1:7890',
+                            ),
+                            ActionChip(
+                              label: const Text('清空直连'),
+                              onPressed: () => _proxyCtl.clear(),
+                            ),
+                            FilledButton.tonal(
+                              onPressed: () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                await ctrl.setNostrProxy(_proxyCtl.text);
+                                messenger.showSnackBar(
+                                  const SnackBar(
+                                    content: Text('代理已保存，正在重连中继…'),
+                                  ),
+                                );
+                              },
+                              child: const Text('保存并重连'),
+                            ),
+                          ],
+                        ),
+                        Divider(height: 20, color: TelegramColors.divider),
+                        for (final r in ctrl.relays)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.circle,
+                                  size: 10,
+                                  color: r.connected
+                                      ? TelegramColors.online
+                                      : TelegramColors.textMuted,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        r.url,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          color: TelegramColors.textPrimary,
+                                        ),
+                                      ),
+                                      if (r.lastError != null)
+                                        Text(
+                                          r.lastError!,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: TelegramColors.textSecondary,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  value: r.enabled,
+                                  onChanged: (v) => ctrl.toggleRelay(r.url, v),
+                                ),
+                                IconButton(
+                                  tooltip: '删除中继',
+                                  icon: Icon(
+                                    Icons.delete_outline,
+                                    size: 18,
+                                    color: TelegramColors.textSecondary,
+                                  ),
+                                  onPressed: () => ctrl.removeRelay(r.url),
+                                ),
+                              ],
+                            ),
                           ),
-                        ],
-                      ),
+                      ],
                     ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
+                  ),
+                ),
 
-          // 3. 邮箱兜底（QQ 邮箱一键预设）
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: <Widget>[
-                      const Text(
-                        '✉️ 邮箱兜底（兼容 QQ 邮箱）',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      Switch(
-                        value: _emailEnabled,
-                        onChanged: (v) => setState(() => _emailEnabled = v),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    '状态：${ctrl.emailNote}',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    children: <Widget>[
-                      ActionChip(
-                        label: const Text('一键填入 QQ 邮箱参数'),
-                        onPressed: () {
-                          setState(() {
-                            _emailEnabled = true;
-                            _imapHostCtl.text = 'imap.qq.com';
-                            _imapPortCtl.text = '993';
-                            _smtpHostCtl.text = 'smtp.qq.com';
-                            _smtpPortCtl.text = '465';
-                            _folderCtl.text = 'QQectomy';
-                          });
-                        },
-                      ),
-                    ],
-                  ),
-                  TextField(
-                    controller: _emailCtl,
-                    keyboardType: TextInputType.emailAddress,
-                    decoration: const InputDecoration(
-                      labelText: '邮箱地址（如 123456@qq.com）',
+                // 3. 邮箱兜底（QQ 邮箱一键预设）
+                const TelegramSectionHeader(text: '✉️ 邮箱兜底（兼容 QQ 邮箱）'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
                     ),
-                  ),
-                  TextField(
-                    controller: _authCtl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'IMAP/SMTP 授权码（QQ邮箱设置→账户生成16位码）',
-                    ),
-                  ),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        flex: 3,
-                        child: TextField(
-                          controller: _imapHostCtl,
-                          decoration: const InputDecoration(labelText: 'IMAP 主机'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '启用邮箱通道（大附件 / 离线兜底）',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500,
+                                      color: TelegramColors.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '状态：${ctrl.emailNote}',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: TelegramColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: _emailEnabled,
+                              onChanged: (v) =>
+                                  setState(() => _emailEnabled = v),
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _imapPortCtl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: '端口'),
+                        const SizedBox(height: 8),
+                        ActionChip(
+                          label: const Text('一键填入 QQ 邮箱参数'),
+                          onPressed: () {
+                            setState(() {
+                              _emailEnabled = true;
+                              _imapHostCtl.text = 'imap.qq.com';
+                              _imapPortCtl.text = '993';
+                              _smtpHostCtl.text = 'smtp.qq.com';
+                              _smtpPortCtl.text = '465';
+                              _folderCtl.text = 'QQectomy';
+                            });
+                          },
                         ),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    children: <Widget>[
-                      Expanded(
-                        flex: 3,
-                        child: TextField(
-                          controller: _smtpHostCtl,
-                          decoration: const InputDecoration(labelText: 'SMTP 主机'),
+                        TextField(
+                          controller: _emailCtl,
+                          keyboardType: TextInputType.emailAddress,
+                          decoration: const InputDecoration(
+                            labelText: '邮箱地址（如 123456@qq.com，只填 QQ 号会自动补全）',
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextField(
-                          controller: _smtpPortCtl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: '端口'),
+                        TextField(
+                          controller: _authCtl,
+                          obscureText: true,
+                          decoration: const InputDecoration(
+                            labelText: 'IMAP/SMTP 授权码（QQ邮箱设置→账户生成16位码）',
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: <Widget>[
-                      FilledButton(
-                        onPressed: () async {
-                          final cfg = EchoEmailConfig(
-                            enabled: _emailEnabled,
-                            email: _emailCtl.text.trim(),
-                            authCode: _authCtl.text.trim(),
-                            imapHost: _imapHostCtl.text.trim(),
-                            imapPort: int.tryParse(_imapPortCtl.text) ?? 993,
-                            smtpHost: _smtpHostCtl.text.trim(),
-                            smtpPort: int.tryParse(_smtpPortCtl.text) ?? 465,
-                            chatFolder: _folderCtl.text.trim().isEmpty
-                                ? 'QQectomy'
-                                : _folderCtl.text.trim(),
-                            lastUid: ctrl.emailConfig.lastUid,
-                          );
-                          await ctrl.saveEmailConfig(cfg);
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('邮箱配置已保存')),
-                          );
-                        },
-                        child: const Text('保存配置'),
-                      ),
-                      const SizedBox(width: 8),
-                      OutlinedButton(
-                        onPressed: _emailEnabled
-                            ? () async {
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              flex: 3,
+                              child: TextField(
+                                controller: _imapHostCtl,
+                                decoration: const InputDecoration(
+                                  labelText: 'IMAP 主机',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: _imapPortCtl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: '端口',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              flex: 3,
+                              child: TextField(
+                                controller: _smtpHostCtl,
+                                decoration: const InputDecoration(
+                                  labelText: 'SMTP 主机',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: _smtpPortCtl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: '端口',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: <Widget>[
+                            FilledButton(
+                              onPressed: () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                final cfg = EchoEmailConfig(
+                                  enabled: _emailEnabled,
+                                  email: _emailCtl.text.trim(),
+                                  authCode: _authCtl.text.trim(),
+                                  imapHost: _imapHostCtl.text.trim(),
+                                  imapPort:
+                                      int.tryParse(_imapPortCtl.text) ?? 993,
+                                  smtpHost: _smtpHostCtl.text.trim(),
+                                  smtpPort:
+                                      int.tryParse(_smtpPortCtl.text) ?? 465,
+                                  chatFolder: _folderCtl.text.trim().isEmpty
+                                      ? 'QQectomy'
+                                      : _folderCtl.text.trim(),
+                                  lastUid: ctrl.emailConfig.lastUid,
+                                );
                                 try {
-                                  await ctrl.syncEmailNow();
+                                  await ctrl.saveEmailConfig(cfg);
+                                  _emailCtl.text = ctrl.emailConfig.email;
+                                  _authCtl.text = ctrl.emailConfig.authCode;
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '邮箱配置已保存：${ctrl.emailConfig.email}',
+                                      ),
+                                    ),
+                                  );
                                 } on Object catch (e) {
-                                  if (!context.mounted) return;
-                                  ScaffoldMessenger.of(context).showSnackBar(
+                                  messenger.showSnackBar(
                                     SnackBar(content: Text('$e')),
                                   );
                                 }
-                              }
-                            : null,
-                        child: const Text('立即拉取邮件'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          // 4. 存储与内存配额
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  const Text(
-                    '本地存储配额（SQLite + 媒体 LRU 上限）',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    '数据库：${_fmtBytes(ctrl.storageStats.dbBytes)}  ·  '
-                    '消息数：${ctrl.storageStats.messageCount} 条\n'
-                    '媒体缓存：${_fmtBytes(ctrl.storageStats.mediaBytes)} / '
-                    '${_fmtBytes(ctrl.storageStats.mediaQuotaBytes)}',
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    children: <Widget>[
-                      for (final mb in <int>[32, 64, 128, 256])
-                        ChoiceChip(
-                          label: Text('${mb}MB'),
-                          selected:
-                              ctrl.storageStats.mediaQuotaBytes ==
-                              mb * 1024 * 1024,
-                          onSelected: (_) => ctrl.setMediaQuotaMb(mb),
+                              },
+                              child: const Text('保存配置'),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: _emailEnabled
+                                  ? () async {
+                                      final messenger = ScaffoldMessenger.of(
+                                        context,
+                                      );
+                                      try {
+                                        await ctrl.syncEmailNow();
+                                      } on Object catch (e) {
+                                        messenger.showSnackBar(
+                                          SnackBar(content: Text('$e')),
+                                        );
+                                      }
+                                    }
+                                  : null,
+                              child: const Text('立即拉取邮件'),
+                            ),
+                          ],
                         ),
-                    ],
+                      ],
+                    ),
                   ),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                    label: const Text('清空媒体缓存（保留文字记录）'),
-                    onPressed: () async {
-                      await ctrl.clearMediaCache();
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('媒体缓存已清空')),
-                      );
-                    },
+                ),
+
+                // 4. 存储与内存配额
+                const TelegramSectionHeader(text: '本地存储与媒体配额'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          '数据库：${_fmtBytes(ctrl.storageStats.dbBytes)}  ·  '
+                          '消息数：${ctrl.storageStats.messageCount} 条\n'
+                          '媒体缓存：${_fmtBytes(ctrl.storageStats.mediaBytes)} / '
+                          '${_fmtBytes(ctrl.storageStats.mediaQuotaBytes)}',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            height: 1.5,
+                            color: TelegramColors.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          children: <Widget>[
+                            for (final mb in <int>[32, 64, 128, 256])
+                              ChoiceChip(
+                                label: Text('${mb}MB'),
+                                selected:
+                                    ctrl.storageStats.mediaQuotaBytes ==
+                                    mb * 1024 * 1024,
+                                onSelected: (_) => ctrl.setMediaQuotaMb(mb),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        OutlinedButton.icon(
+                          icon: const Icon(
+                            Icons.cleaning_services_outlined,
+                            size: 16,
+                          ),
+                          label: const Text('清空媒体缓存（保留文字记录）'),
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            await ctrl.clearMediaCache();
+                            messenger.showSnackBar(
+                              const SnackBar(content: Text('媒体缓存已清空')),
+                            );
+                          },
+                        ),
+                      ],
+                    ),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ],
@@ -480,70 +579,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ),
     );
     if (ok == true) {
+      if (!context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
       try {
         await ctrl.addRelay(urlCtl.text);
       } on Object catch (e) {
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('$e')),
-        );
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
       }
     }
-  }
-
-  Future<void> _showKeyDialog(
-    BuildContext context,
-    EchoController ctrl,
-    EchoIdentity id,
-  ) async {
-    final nsecCtl = TextEditingController();
-    await showDialog<void>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('私钥管理（请勿泄露给他人）'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              const Text('当前私钥（nsec）：', style: TextStyle(fontSize: 12)),
-              const SizedBox(height: 4),
-              SelectableText(id.nsec, style: const TextStyle(fontSize: 12)),
-              const Divider(height: 20),
-              TextField(
-                controller: nsecCtl,
-                decoration: const InputDecoration(
-                  labelText: '导入已有 nsec1... 私钥替换身份',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx),
-            child: const Text('关闭'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              final raw = nsecCtl.text.trim();
-              if (raw.isEmpty) return;
-              try {
-                await ctrl.importNsec(raw);
-                if (!dlgCtx.mounted) return;
-                Navigator.pop(dlgCtx);
-              } on Object catch (e) {
-                if (!context.mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('$e')),
-                );
-              }
-            },
-            child: const Text('导入'),
-          ),
-        ],
-      ),
-    );
   }
 
   static String _fmtBytes(int bytes) {
