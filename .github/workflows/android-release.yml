@@ -1,0 +1,118 @@
+name: Build QQectomy Android arm64 APK (Flutter + Rust)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Rust & Flutter Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo (host)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/qqectomy_core -> target
+
+      - name: Run Rust unit tests
+        working-directory: rust/qqectomy_core
+        run: cargo test --locked || cargo test
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get, analyze & test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  build-android-arm64:
+    name: Build Android arm64-v8a Release APK
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk (prebuilt binary)
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Cache Cargo (Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/qqectomy_core -> target
+          key: android-arm64
+
+      - name: Build libqqectomy_core.so (arm64-v8a, release stripped)
+        working-directory: rust/qqectomy_core
+        run: |
+          cargo ndk -t arm64-v8a -p 24 -o ../../android/app/src/main/jniLibs build --release
+          ls -lh ../../android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter Android arm64 Release APK
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
+          ls -lh QQectomy-arm64-release.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QQectomy-arm64-release-apk
+          path: QQectomy-arm64-release.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QQectomy-arm64-release.apk

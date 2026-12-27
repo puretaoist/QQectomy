@@ -1,0 +1,609 @@
+//! 邮箱兜底通道：纯 Rust TLS IMAP4rev1（兼容 QQ 邮箱 `imap.qq.com:993` + 增量 UID + IDLE）
+//! + 标准 SMTP（`lettre`，兼容 QQ 邮箱 `smtp.qq.com:465` 16 位授权码与 50MB 附件）
+//! + `mail-parser`（自动解码 UTF-8 / GBK / GB18030 / Base64 / 附件）。
+//!
+//! 互通策略：
+//! - 对方未装 EchoIM（无公钥）：发送标准纯文本/MIME 邮件，对方可直接在 QQ 邮箱或微信提醒中阅读回复；
+//! - 双方均使用 EchoIM（已有对方公钥）：正文与附件自动使用与 Nostr 同源的 secp256k1 E2EE 加密。
+
+use crate::crypto::{
+    armor_email_e2ee, nip44_conversation_key, parse_pubkey, try_unarmor_email_e2ee,
+    xchacha_decrypt, xchacha_encrypt, EchoKeyPair,
+};
+use crate::models::EmailConfig;
+use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
+use lettre::message::{Attachment, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor};
+use mail_parser::{HeaderValue as MpHeaderValue, MessageParser, MimeHeaders};
+use rustls::{ClientConfig, RootCertStore};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+#[derive(Debug, Error)]
+pub enum EmailError {
+    #[error("邮箱未启用或配置不完整")]
+    NotConfigured,
+    #[error("网络/TLS 错误: {0}")]
+    Net(String),
+    #[error("IMAP 协议错误: {0}")]
+    Imap(String),
+    #[error("SMTP 发送失败: {0}")]
+    Smtp(String),
+    #[error("加密/解密错误: {0}")]
+    Crypto(String),
+}
+
+/// 自定义邮箱 Header，用于识别 EchoIM 聊天邮件并透传公钥/群 ID（兼容普通邮箱转发）。
+macro_rules! custom_header {
+    ($struct_name:ident, $header_name:expr) => {
+        #[derive(Clone)]
+        struct $struct_name(String);
+        impl Header for $struct_name {
+            fn name() -> HeaderName {
+                HeaderName::new_from_ascii_str($header_name)
+            }
+            fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(Self(s.to_string()))
+            }
+            fn display(&self) -> HeaderValue {
+                HeaderValue::new(Self::name(), self.0.clone())
+            }
+        }
+    };
+}
+
+custom_header!(XEchoChat, "X-Echo-Chat");
+custom_header!(XEchoPubkey, "X-Echo-Pubkey");
+custom_header!(XEchoGroupId, "X-Echo-Group-Id");
+custom_header!(XEchoGroupTitle, "X-Echo-Group-Title");
+custom_header!(XEchoAttachmentEnc, "X-Echo-Attachment-Enc");
+
+/// 待发送的邮件请求。
+pub struct OutgoingEmail {
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    /// 单聊且已知对方 Nostr 公钥时启用 E2EE；群聊或对方无公钥则发标准兼容邮件。
+    pub recipient_pubkey_hex: Option<String>,
+    pub group_id: Option<String>,
+    pub group_title: Option<String>,
+    pub attachment: Option<(String, Vec<u8>)>,
+}
+
+/// 从 IMAP 解析出的入站消息。
+#[derive(Debug, Clone)]
+pub struct IncomingEmail {
+    pub uid: u32,
+    pub message_id: String,
+    pub from_email: String,
+    pub from_name: String,
+    pub to_emails: Vec<String>,
+    pub sender_pubkey_hex: Option<String>,
+    pub is_echo_chat: bool,
+    pub group_id: Option<String>,
+    pub group_title: Option<String>,
+    pub body: String,
+    pub encrypted: bool,
+    pub timestamp: i64,
+    pub attachment: Option<(String, Vec<u8>)>,
+}
+
+/// 通过标准 TLS SMTP 发送邮件（适配 QQ 邮箱 `smtp.qq.com:465` 及通用 `587` STARTTLS）。
+pub async fn send_email(
+    cfg: &EmailConfig,
+    my_keys: &EchoKeyPair,
+    req: OutgoingEmail,
+) -> Result<String, EmailError> {
+    if !cfg.enabled || cfg.email.trim().is_empty() || cfg.auth_code.trim().is_empty() {
+        return Err(EmailError::NotConfigured);
+    }
+    if req.recipients.is_empty() {
+        return Err(EmailError::Smtp("缺少收件人邮箱".to_string()));
+    }
+
+    let mut encrypted = false;
+    let mut att_encrypted = false;
+    let body_text = if req.recipients.len() == 1 {
+        if let Some(ref peer_hex) = req.recipient_pubkey_hex {
+            let peer_pk = parse_pubkey(peer_hex).map_err(|e| EmailError::Crypto(e.to_string()))?;
+            encrypted = true;
+            armor_email_e2ee(&my_keys.secret_bytes(), &peer_pk, &req.body)
+                .map_err(|e| EmailError::Crypto(e.to_string()))?
+        } else {
+            req.body.clone()
+        }
+    } else {
+        req.body.clone()
+    };
+
+    let from_mb = cfg
+        .email
+        .parse()
+        .map_err(|e| EmailError::Smtp(format!("发件人格式错误: {e}")))?;
+    let mut builder = LettreMessage::builder()
+        .from(from_mb)
+        .subject(req.subject)
+        .header(XEchoChat("1".to_string()))
+        .header(XEchoPubkey(my_keys.pubkey_hex()));
+
+    for rcpt in &req.recipients {
+        let mb = rcpt
+            .parse()
+            .map_err(|e| EmailError::Smtp(format!("收件人 {rcpt} 格式错误: {e}")))?;
+        builder = builder.to(mb);
+    }
+    if let Some(gid) = req.group_id {
+        builder = builder.header(XEchoGroupId(gid));
+    }
+    if let Some(gt) = req.group_title {
+        builder = builder.header(XEchoGroupTitle(gt));
+    }
+
+    let message = if let Some((att_name, mut att_bytes)) = req.attachment {
+        let mut final_name = att_name.clone();
+        if encrypted {
+            if let Some(ref peer_hex) = req.recipient_pubkey_hex {
+                let peer_pk =
+                    parse_pubkey(peer_hex).map_err(|e| EmailError::Crypto(e.to_string()))?;
+                let conv_key = nip44_conversation_key(&my_keys.secret_bytes(), &peer_pk)
+                    .map_err(|e| EmailError::Crypto(e.to_string()))?;
+                att_bytes = xchacha_encrypt(&conv_key, &att_bytes)
+                    .map_err(|e| EmailError::Crypto(e.to_string()))?;
+                final_name = format!("{att_name}.echoenc");
+                att_encrypted = true;
+            }
+        }
+        if att_encrypted {
+            builder = builder.header(XEchoAttachmentEnc("1".to_string()));
+        }
+        let att_part = Attachment::new(final_name).body(
+            att_bytes,
+            ContentType::parse("application/octet-stream").unwrap(),
+        );
+        builder
+            .multipart(
+                MultiPart::mixed()
+                    .singlepart(SinglePart::plain(body_text))
+                    .singlepart(att_part),
+            )
+            .map_err(|e| EmailError::Smtp(e.to_string()))?
+    } else {
+        builder
+            .body(body_text)
+            .map_err(|e| EmailError::Smtp(e.to_string()))?
+    };
+
+    let msg_id = message
+        .headers()
+        .get_raw("Message-ID")
+        .unwrap_or_default()
+        .to_string();
+
+    let tls_params = TlsParameters::new(cfg.smtp_host.clone())
+        .map_err(|e| EmailError::Net(e.to_string()))?;
+    let tls = if cfg.smtp_port == 465 {
+        Tls::Wrapper(tls_params)
+    } else {
+        Tls::Required(tls_params)
+    };
+    let creds = Credentials::new(cfg.email.clone(), cfg.auth_code.clone());
+    let mailer: AsyncSmtpTransport<Tokio1Executor> =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.smtp_host)
+            .port(cfg.smtp_port)
+            .tls(tls)
+            .credentials(creds)
+            .timeout(Some(Duration::from_secs(25)))
+            .build();
+
+    mailer
+        .send(message)
+        .await
+        .map_err(|e| EmailError::Smtp(e.to_string()))?;
+
+    Ok(msg_id)
+}
+
+/// 从标准 TLS IMAP 增量拉取新邮件（首次仅拉取最近 25 封，避免历史邮箱撑爆本地存储）。
+pub async fn fetch_new_emails(
+    cfg: &EmailConfig,
+    my_keys: &EchoKeyPair,
+) -> Result<(u32, Vec<IncomingEmail>), EmailError> {
+    if !cfg.enabled || cfg.email.trim().is_empty() || cfg.auth_code.trim().is_empty() {
+        return Err(EmailError::NotConfigured);
+    }
+
+    let mut imap = ImapConn::connect(&cfg.imap_host, cfg.imap_port).await?;
+    imap.login(&cfg.email, &cfg.auth_code).await?;
+    // 尝试创建专属文件夹（若已存在服务端返回 NO，安全忽略）
+    if !cfg.chat_folder.trim().is_empty() {
+        let _ = imap.create_folder(&cfg.chat_folder).await;
+    }
+    imap.select("INBOX").await?;
+
+    let mut uids = imap.uid_search_after(cfg.last_uid).await?;
+    // 首次同步只看最近 25 封，保护存储和流量
+    if cfg.last_uid == 0 && uids.len() > 25 {
+        uids = uids[uids.len() - 25..].to_vec();
+    }
+
+    let mut max_uid = cfg.last_uid;
+    let mut parsed_list = Vec::new();
+    for uid in uids {
+        if uid <= cfg.last_uid {
+            continue;
+        }
+        if let Ok(raw) = imap.uid_fetch_rfc822(uid).await {
+            if let Some(parsed) = parse_incoming_mime(uid, &raw, my_keys) {
+                parsed_list.push(parsed);
+            }
+        }
+        if uid > max_uid {
+            max_uid = uid;
+        }
+    }
+
+    let _ = imap.logout().await;
+    Ok((max_uid, parsed_list))
+}
+
+/// 纯 Rust MIME 解析（支持 UTF-8 / GBK / GB18030 / 附件 / EchoIM E2EE 自动解密）。
+pub fn parse_incoming_mime(
+    uid: u32,
+    raw: &[u8],
+    my_keys: &EchoKeyPair,
+) -> Option<IncomingEmail> {
+    let msg = MessageParser::default().parse(raw)?;
+    let from = msg.from()?.first()?;
+    let from_email = from.address()?.to_lowercase();
+    let from_name = from
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| from_email.clone());
+
+    let mut to_emails = Vec::new();
+    if let Some(to_list) = msg.to() {
+        for addr in to_list.iter() {
+            if let Some(a) = addr.address() {
+                to_emails.push(a.to_lowercase());
+            }
+        }
+    }
+
+    let message_id = msg
+        .message_id()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("imap-uid-{uid}"));
+
+    let is_echo_chat = header_str(&msg, "X-Echo-Chat").is_some()
+        || header_str(&msg, "Chat-Version").is_some();
+    let sender_pubkey_hex = header_str(&msg, "X-Echo-Pubkey");
+    let group_id = header_str(&msg, "X-Echo-Group-Id")
+        .or_else(|| header_str(&msg, "Chat-Group-ID"));
+    let group_title = header_str(&msg, "X-Echo-Group-Title")
+        .or_else(|| msg.subject().map(|s| s.to_string()));
+    let att_is_enc = header_str(&msg, "X-Echo-Attachment-Enc").as_deref() == Some("1");
+
+    let raw_body = msg
+        .body_text(0)
+        .map(|c| c.into_owned())
+        .unwrap_or_default();
+
+    let mut encrypted = false;
+    let mut final_body = raw_body.trim().to_string();
+    if let Some(ref pk_hex) = sender_pubkey_hex {
+        if let Ok(peer_pk) = parse_pubkey(pk_hex) {
+            if let Ok(Some(plain)) =
+                try_unarmor_email_e2ee(&my_keys.secret_bytes(), &peer_pk, &raw_body)
+            {
+                final_body = plain;
+                encrypted = true;
+            }
+        }
+    }
+
+    let mut attachment: Option<(String, Vec<u8>)> = None;
+    if let Some(att) = msg.attachments().next() {
+        let mut fname = att
+            .attachment_name()
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let mut bytes = att.contents().to_vec();
+        if att_is_enc {
+            if let Some(ref pk_hex) = sender_pubkey_hex {
+                if let Ok(peer_pk) = parse_pubkey(pk_hex) {
+                    if let Ok(conv_key) =
+                        nip44_conversation_key(&my_keys.secret_bytes(), &peer_pk)
+                    {
+                        if let Ok(dec) = xchacha_decrypt(&conv_key, &bytes) {
+                            bytes = dec;
+                            fname = fname.strip_suffix(".echoenc").unwrap_or(&fname).to_string();
+                        }
+                    }
+                }
+            }
+        }
+        attachment = Some((fname, bytes));
+    }
+
+    let timestamp = msg
+        .date()
+        .map(|d| d.to_timestamp())
+        .unwrap_or_else(crate::nostr::now_unix_secs);
+
+    Some(IncomingEmail {
+        uid,
+        message_id,
+        from_email,
+        from_name,
+        to_emails,
+        sender_pubkey_hex,
+        is_echo_chat,
+        group_id,
+        group_title,
+        body: final_body,
+        encrypted,
+        timestamp,
+        attachment,
+    })
+}
+
+fn header_str(msg: &mail_parser::Message<'_>, name: &str) -> Option<String> {
+    match msg.header(name)? {
+        MpHeaderValue::Text(t) => Some(t.trim().to_string()),
+        MpHeaderValue::TextList(l) => l.first().map(|s| s.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// 极简纯 Rust TLS IMAP4rev1 客户端（零第三方 IMAP 依赖，专治 QQ 邮箱长连接/UID 增量）。
+struct ImapConn {
+    reader: BufReader<TlsStream<TcpStream>>,
+    tag_seq: u32,
+}
+
+impl ImapConn {
+    async fn connect(host: &str, port: u16) -> Result<Self, EmailError> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect((host, port)),
+        )
+        .await
+        .map_err(|_| EmailError::Net("IMAP 连接超时".to_string()))?
+        .map_err(|e| EmailError::Net(e.to_string()))?;
+
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+        let tls = tokio::time::timeout(
+            Duration::from_secs(15),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| EmailError::Net("IMAP TLS 握手超时".to_string()))?
+        .map_err(|e| EmailError::Net(e.to_string()))?;
+
+        let mut conn = Self {
+            reader: BufReader::new(tls),
+            tag_seq: 0,
+        };
+        // 读取服务端欢迎横幅 (* OK ...)
+        let mut banner = String::new();
+        conn.reader
+            .read_line(&mut banner)
+            .await
+            .map_err(|e| EmailError::Imap(e.to_string()))?;
+        if !banner.contains("OK") {
+            return Err(EmailError::Imap(format!("异常欢迎语: {}", banner.trim())));
+        }
+        Ok(conn)
+    }
+
+    fn next_tag(&mut self) -> String {
+        self.tag_seq += 1;
+        format!("A{:04}", self.tag_seq)
+    }
+
+    async fn send_cmd(&mut self, cmd: &str) -> Result<Vec<String>, EmailError> {
+        let tag = self.next_tag();
+        let line = format!("{tag} {cmd}\r\n");
+        self.reader
+            .get_mut()
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+        self.reader
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+
+        let mut lines = Vec::new();
+        loop {
+            let mut buf = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut buf))
+                .await
+                .map_err(|_| EmailError::Net("IMAP 读取超时".to_string()))?
+                .map_err(|e| EmailError::Net(e.to_string()))?;
+            if n == 0 {
+                return Err(EmailError::Net("IMAP 对端关闭连接".to_string()));
+            }
+            if buf.starts_with(&format!("{tag} ")) {
+                if buf.contains(" OK") {
+                    return Ok(lines);
+                }
+                return Err(EmailError::Imap(buf.trim().to_string()));
+            }
+            lines.push(buf);
+        }
+    }
+
+    async fn login(&mut self, user: &str, pass: &str) -> Result<(), EmailError> {
+        let cmd = format!("LOGIN \"{}\" \"{}\"", escape_imap(user), escape_imap(pass));
+        self.send_cmd(&cmd).await?;
+        Ok(())
+    }
+
+    async fn create_folder(&mut self, folder: &str) -> Result<(), EmailError> {
+        let cmd = format!("CREATE \"{}\"", escape_imap(folder));
+        self.send_cmd(&cmd).await?;
+        Ok(())
+    }
+
+    async fn select(&mut self, mailbox: &str) -> Result<(), EmailError> {
+        let cmd = format!("SELECT \"{}\"", escape_imap(mailbox));
+        self.send_cmd(&cmd).await?;
+        Ok(())
+    }
+
+    async fn uid_search_after(&mut self, last_uid: u32) -> Result<Vec<u32>, EmailError> {
+        let range = if last_uid == 0 {
+            "ALL".to_string()
+        } else {
+            format!("UID {}:*", last_uid + 1)
+        };
+        let lines = self.send_cmd(&format!("UID SEARCH {range}")).await?;
+        let mut uids = Vec::new();
+        for l in lines {
+            if let Some(rest) = l.strip_prefix("* SEARCH") {
+                for tok in rest.split_whitespace() {
+                    if let Ok(u) = tok.parse::<u32>() {
+                        uids.push(u);
+                    }
+                }
+            }
+        }
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    async fn uid_fetch_rfc822(&mut self, uid: u32) -> Result<Vec<u8>, EmailError> {
+        let tag = self.next_tag();
+        let line = format!("{tag} UID FETCH {uid} (BODY.PEEK[])\r\n");
+        self.reader
+            .get_mut()
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+        self.reader
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+
+        let mut payload = Vec::new();
+        loop {
+            let mut header_line = String::new();
+            let n = tokio::time::timeout(
+                Duration::from_secs(25),
+                self.reader.read_line(&mut header_line),
+            )
+            .await
+            .map_err(|_| EmailError::Net("IMAP FETCH 超时".to_string()))?
+            .map_err(|e| EmailError::Net(e.to_string()))?;
+            if n == 0 {
+                return Err(EmailError::Net("IMAP FETCH 连接断开".to_string()));
+            }
+            if header_line.starts_with(&format!("{tag} ")) {
+                if header_line.contains(" OK") {
+                    return Ok(payload);
+                }
+                return Err(EmailError::Imap(header_line.trim().to_string()));
+            }
+            // 解析 IMAP literal `{size}\r\n`
+            if let Some(size) = parse_imap_literal_size(&header_line) {
+                let mut body = vec![0u8; size];
+                self.reader
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|e| EmailError::Net(e.to_string()))?;
+                if payload.is_empty() {
+                    payload = body;
+                }
+            }
+        }
+    }
+
+    async fn logout(&mut self) -> Result<(), EmailError> {
+        let _ = self.send_cmd("LOGOUT").await;
+        Ok(())
+    }
+}
+
+fn escape_imap(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn parse_imap_literal_size(line: &str) -> Option<usize> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let open = trimmed.rfind('{')?;
+    trimmed[open + 1..trimmed.len() - 1].parse::<usize>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mime_parse_plain_and_e2ee() {
+        let alice = EchoKeyPair::generate();
+        let bob = EchoKeyPair::generate();
+
+        // 1. 普通 QQ 邮箱用户回信（无 E2EE，无 EchoIM 客户端）
+        let plain_raw = b"From: Friend <friend@qq.com>\r\n\
+To: me@qq.com\r\n\
+Subject: Re: Hi\r\n\
+Message-ID: <plain-001@qq.com>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+Hello from QQ Mail web!\r\n";
+        let inc1 = parse_incoming_mime(10, plain_raw, &bob).unwrap();
+        assert_eq!(inc1.from_email, "friend@qq.com");
+        assert!(!inc1.encrypted);
+        assert_eq!(inc1.body, "Hello from QQ Mail web!");
+
+        // 2. 双方都用 EchoIM 的加密邮箱兜底消息
+        let armored = armor_email_e2ee(&alice.secret_bytes(), &bob.pubkey_bytes(), "端到端加密邮件兜底").unwrap();
+        let enc_raw = format!(
+            "From: Alice <alice@qq.com>\r\n\
+To: bob@qq.com\r\n\
+Subject: [EchoIM]\r\n\
+Message-ID: <enc-002@qq.com>\r\n\
+X-Echo-Chat: 1\r\n\
+X-Echo-Pubkey: {}\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+{}",
+            alice.pubkey_hex(),
+            armored
+        );
+        let inc2 = parse_incoming_mime(11, enc_raw.as_bytes(), &bob).unwrap();
+        assert!(inc2.is_echo_chat);
+        assert!(inc2.encrypted);
+        assert_eq!(inc2.body, "端到端加密邮件兜底");
+    }
+
+    #[test]
+    fn imap_literal_size_parser() {
+        assert_eq!(
+            parse_imap_literal_size("* 1 FETCH (UID 42 BODY[] {1234}\r\n"),
+            Some(1234)
+        );
+        assert_eq!(parse_imap_literal_size("A0001 OK FETCH completed\r\n"), None);
+    }
+}
