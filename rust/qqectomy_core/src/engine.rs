@@ -291,12 +291,13 @@ impl EchoEngine {
         if let Some(old) = guard.take() {
             old.shutdown();
         }
-        let relays = self
-            .storage
-            .lock()
-            .unwrap()
-            .list_relays()
-            .unwrap_or_default();
+        let (relays, proxy_url) = {
+            let st = self.storage.lock().unwrap();
+            (
+                st.list_relays().unwrap_or_default(),
+                st.get_meta("nostr_proxy").ok().flatten(),
+            )
+        };
         let my_pk = self.keys.lock().unwrap().pubkey_hex();
         let events = self.events.clone();
         let on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync> = Arc::new(move |list| {
@@ -306,6 +307,7 @@ impl EchoEngine {
             self.rt.handle(),
             my_pk,
             relays,
+            proxy_url,
             self.incoming_nostr_tx.clone(),
             on_status,
         );
@@ -785,6 +787,31 @@ impl EchoEngine {
                 self.restart_nostr_pool();
                 Ok(json!({ "url": url, "enabled": enabled }))
             }
+            CommandRequest::GetNostrProxy => {
+                let proxy = self
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .get_meta("nostr_proxy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Ok(json!({ "proxy": proxy }))
+            }
+            CommandRequest::SetNostrProxy { proxy } => {
+                let clean = proxy.trim();
+                self.storage
+                    .lock()
+                    .unwrap()
+                    .set_meta("nostr_proxy", clean)
+                    .map_err(|e| e.to_string())?;
+                self.restart_nostr_pool();
+                Ok(json!({ "proxy": clean }))
+            }
+            CommandRequest::ReconnectRelays => {
+                self.restart_nostr_pool();
+                Ok(json!({ "restarted": true }))
+            }
             CommandRequest::GetEmailConfig => {
                 let cfg = self
                     .storage
@@ -1160,6 +1187,11 @@ enum CommandRequest {
         url: String,
         enabled: bool,
     },
+    GetNostrProxy,
+    SetNostrProxy {
+        proxy: String,
+    },
+    ReconnectRelays,
     GetEmailConfig,
     SaveEmailConfig {
         config: EmailConfig,

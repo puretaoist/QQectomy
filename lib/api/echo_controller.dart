@@ -50,6 +50,7 @@ class EchoController extends ChangeNotifier {
   EchoIdentity? identity;
   List<EchoConversation> conversations = const <EchoConversation>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
+  String nostrProxy = '';
   EchoEmailConfig emailConfig = const EchoEmailConfig();
   bool emailConnected = false;
   String emailNote = '未启用';
@@ -103,6 +104,9 @@ class EchoController extends ChangeNotifier {
     relays = relayRaw
         .map((e) => EchoRelayStatus.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
+
+    final proxyRaw = await client.command('get_nostr_proxy');
+    nostrProxy = ((proxyRaw as Map<String, dynamic>)['proxy'] ?? '').toString();
 
     final emailRaw = await client.command('get_email_config');
     emailConfig = EchoEmailConfig.fromJson(emailRaw as Map<String, dynamic>);
@@ -341,6 +345,21 @@ class EchoController extends ChangeNotifier {
       'url': url,
       'enabled': enabled,
     });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> setNostrProxy(String proxy) async {
+    await client.command('set_nostr_proxy', <String, dynamic>{
+      'proxy': proxy.trim(),
+    });
+    nostrProxy = proxy.trim();
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> reconnectRelays() async {
+    await client.command('reconnect_relays');
     await _reloadCoreState();
     notifyListeners();
   }

@@ -7,6 +7,7 @@ use crate::crypto::{
 use crate::models::RelayStatus;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,15 +15,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
 pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://relay.0xchat.com",
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
-    "wss://nostr.oxtr.dev",
 ];
 
 #[derive(Debug, Error)]
@@ -267,6 +271,7 @@ impl NostrPool {
         rt: &tokio::runtime::Handle,
         my_pubkey_hex: String,
         relays: Vec<RelayStatus>,
+        proxy_url: Option<String>,
         incoming_tx: mpsc::UnboundedSender<NostrEvent>,
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
     ) -> Self {
@@ -281,6 +286,7 @@ impl NostrPool {
                     rt,
                     r.url,
                     my_pubkey_hex.clone(),
+                    proxy_url.clone(),
                     publish_tx.subscribe(),
                     stop_tx.subscribe(),
                     incoming_tx.clone(),
@@ -333,6 +339,7 @@ fn spawn_relay_worker(
     rt: &tokio::runtime::Handle,
     url: String,
     my_pubkey: String,
+    proxy_url: Option<String>,
     mut publish_rx: broadcast::Receiver<String>,
     mut stop_rx: broadcast::Receiver<()>,
     incoming_tx: mpsc::UnboundedSender<NostrEvent>,
@@ -347,11 +354,14 @@ fn spawn_relay_worker(
             }
             let conn = tokio::select! {
                 _ = stop_rx.recv() => break,
-                res = tokio::time::timeout(Duration::from_secs(12), connect_async(&url)) => res,
+                res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    connect_ws_with_optional_proxy(&url, proxy_url.as_deref()),
+                ) => res,
             };
 
             match conn {
-                Ok(Ok((ws_stream, _))) => {
+                Ok(Ok(ws_stream)) => {
                     backoff_secs = 2;
                     update_relay_status(&statuses, &url, true, None, &on_status);
                     let (mut write, mut read) = ws_stream.split();
@@ -428,13 +438,13 @@ fn spawn_relay_worker(
                     update_relay_status(&statuses, &url, false, Some(e.to_string()), &on_status);
                 }
                 Err(_) => {
-                    update_relay_status(
-                        &statuses,
-                        &url,
-                        false,
-                        Some("连接超时".to_string()),
-                        &on_status,
-                    );
+                    let hint = if proxy_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        "连接超时（国内网络建议在设置中填写本地代理如 http://127.0.0.1:7890）"
+                            .to_string()
+                    } else {
+                        "经代理连接超时（请确认代理端口已开启）".to_string()
+                    };
+                    update_relay_status(&statuses, &url, false, Some(hint), &on_status);
                 }
             }
 
@@ -445,6 +455,213 @@ fn spawn_relay_worker(
             backoff_secs = (backoff_secs * 2).min(60);
         }
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WsEndpoint {
+    tls: bool,
+    host: String,
+    port: u16,
+}
+
+fn parse_ws_endpoint(url: &str) -> Result<WsEndpoint, String> {
+    let trimmed = url.trim();
+    let (tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return Err(format!("无效 WebSocket 地址: {url}"));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("缺少主机名: {url}"));
+    }
+    let default_port = if tls { 443 } else { 80 };
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(']') {
+            let port = p.parse::<u16>().map_err(|_| format!("无效端口: {p}"))?;
+            return Ok(WsEndpoint {
+                tls,
+                host: h.to_string(),
+                port,
+            });
+        }
+    }
+    Ok(WsEndpoint {
+        tls,
+        host: authority.to_string(),
+        port: default_port,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyTarget {
+    HttpConnect(String, u16),
+    Socks5(String, u16),
+}
+
+fn parse_proxy_url(raw: &str) -> Result<ProxyTarget, String> {
+    let s = raw.trim();
+    let (is_socks, rest) = if let Some(r) = s
+        .strip_prefix("socks5h://")
+        .or_else(|| s.strip_prefix("socks5://"))
+    {
+        (true, r)
+    } else if let Some(r) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map(|(_, a)| a).unwrap_or(authority);
+    let (host, port_str) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| format!("代理缺少端口（示例 http://127.0.0.1:7890）: {raw}"))?;
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|_| format!("代理端口无效: {port_str}"))?;
+    if host.is_empty() {
+        return Err(format!("代理主机为空: {raw}"));
+    }
+    if is_socks {
+        Ok(ProxyTarget::Socks5(host.to_string(), port))
+    } else {
+        Ok(ProxyTarget::HttpConnect(host.to_string(), port))
+    }
+}
+
+/// 支持直连 / HTTP CONNECT / SOCKS5 代理的纯 Rust WebSocket 连接（显式使用 rustls + webpki-roots）。
+async fn connect_ws_with_optional_proxy(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let ep = parse_ws_endpoint(url)?;
+    let env_proxy = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .or_else(|_| std::env::var("ALL_PROXY"))
+        .ok();
+    let effective_proxy = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    let tcp = match effective_proxy {
+        None => TcpStream::connect((ep.host.as_str(), ep.port))
+            .await
+            .map_err(|e| format!("TCP 连接失败: {e}"))?,
+        Some(p_raw) => match parse_proxy_url(p_raw)? {
+            ProxyTarget::HttpConnect(ph, pp) => {
+                let mut s = TcpStream::connect((ph.as_str(), pp))
+                    .await
+                    .map_err(|e| format!("连接代理 {ph}:{pp} 失败: {e}"))?;
+                let req = format!(
+                    "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+                    ep.host, ep.port, ep.host, ep.port
+                );
+                s.write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
+                let mut resp = Vec::with_capacity(256);
+                let mut byte = [0u8; 1];
+                while resp.len() < 4096 {
+                    let n = s
+                        .read(&mut byte)
+                        .await
+                        .map_err(|e| format!("读取代理响应失败: {e}"))?;
+                    if n == 0 {
+                        return Err("代理提前关闭连接".to_string());
+                    }
+                    resp.push(byte[0]);
+                    if resp.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&resp);
+                let first_line = head.lines().next().unwrap_or("");
+                if !first_line.contains(" 200") {
+                    return Err(format!("代理拒绝 CONNECT: {first_line}"));
+                }
+                s
+            }
+            ProxyTarget::Socks5(ph, pp) => {
+                let mut s = TcpStream::connect((ph.as_str(), pp))
+                    .await
+                    .map_err(|e| format!("连接 SOCKS5 {ph}:{pp} 失败: {e}"))?;
+                // 无认证握手
+                s.write_all(&[0x05, 0x01, 0x00])
+                    .await
+                    .map_err(|e| format!("SOCKS5 握手失败: {e}"))?;
+                let mut greet = [0u8; 2];
+                s.read_exact(&mut greet)
+                    .await
+                    .map_err(|e| format!("SOCKS5 握手响应失败: {e}"))?;
+                if greet != [0x05, 0x00] {
+                    return Err(format!("SOCKS5 认证方式不受支持: {greet:?}"));
+                }
+                let host_bytes = ep.host.as_bytes();
+                if host_bytes.len() > 255 {
+                    return Err("域名过长".to_string());
+                }
+                let mut req = Vec::with_capacity(7 + host_bytes.len());
+                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+                req.extend_from_slice(host_bytes);
+                req.extend_from_slice(&ep.port.to_be_bytes());
+                s.write_all(&req)
+                    .await
+                    .map_err(|e| format!("SOCKS5 连接请求失败: {e}"))?;
+                let mut rep = [0u8; 4];
+                s.read_exact(&mut rep)
+                    .await
+                    .map_err(|e| format!("SOCKS5 响应失败: {e}"))?;
+                if rep[1] != 0x00 {
+                    return Err(format!("SOCKS5 连接失败码: 0x{:02x}", rep[1]));
+                }
+                // 消费 BND.ADDR + BND.PORT
+                let skip = match rep[3] {
+                    0x01 => 4 + 2,
+                    0x04 => 16 + 2,
+                    0x03 => {
+                        let mut len_b = [0u8; 1];
+                        s.read_exact(&mut len_b)
+                            .await
+                            .map_err(|e| format!("SOCKS5 读域名长失败: {e}"))?;
+                        len_b[0] as usize + 2
+                    }
+                    _ => return Err("SOCKS5 地址类型无效".to_string()),
+                };
+                let mut sink = vec![0u8; skip];
+                s.read_exact(&mut sink)
+                    .await
+                    .map_err(|e| format!("SOCKS5 尾部读取失败: {e}"))?;
+                s
+            }
+        },
+    };
+
+    let connector = if ep.tls {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Some(Connector::Rustls(Arc::new(tls_cfg)))
+    } else {
+        Some(Connector::Plain)
+    };
+
+    let request = url
+        .into_client_request()
+        .map_err(|e| format!("构造 WS 请求失败: {e}"))?;
+    let (ws_stream, _) = client_async_tls_with_config(request, tcp, None, connector)
+        .await
+        .map_err(|e| format!("TLS/WS 握手失败: {e}"))?;
+    Ok(ws_stream)
 }
 
 fn update_relay_status(
@@ -497,5 +714,26 @@ mod tests {
         assert_eq!(dec.rumor_id, rumor_id);
         assert_eq!(dec.sender_pubkey, alice.pubkey_hex());
         assert_eq!(dec.content, "你好 Bob，这是 NIP-17 加密私聊");
+    }
+
+    #[test]
+    fn ws_and_proxy_url_parsing() {
+        let ep = parse_ws_endpoint("wss://relay.damus.io").unwrap();
+        assert!(ep.tls);
+        assert_eq!(ep.host, "relay.damus.io");
+        assert_eq!(ep.port, 443);
+
+        let ep2 = parse_ws_endpoint("ws://127.0.0.1:8080/nostr").unwrap();
+        assert!(!ep2.tls);
+        assert_eq!(ep2.port, 8080);
+
+        assert_eq!(
+            parse_proxy_url("http://127.0.0.1:7890").unwrap(),
+            ProxyTarget::HttpConnect("127.0.0.1".to_string(), 7890)
+        );
+        assert_eq!(
+            parse_proxy_url("socks5://127.0.0.1:7891").unwrap(),
+            ProxyTarget::Socks5("127.0.0.1".to_string(), 7891)
+        );
     }
 }

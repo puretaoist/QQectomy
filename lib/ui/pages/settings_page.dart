@@ -14,6 +14,7 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
+  late final TextEditingController _proxyCtl;
   late final TextEditingController _emailCtl;
   late final TextEditingController _authCtl;
   late final TextEditingController _imapHostCtl;
@@ -27,6 +28,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    _proxyCtl = TextEditingController();
     _emailCtl = TextEditingController();
     _authCtl = TextEditingController();
     _imapHostCtl = TextEditingController(text: 'imap.qq.com');
@@ -41,6 +43,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   @override
   void dispose() {
+    _proxyCtl.dispose();
     _emailCtl.dispose();
     _authCtl.dispose();
     _imapHostCtl.dispose();
@@ -51,9 +54,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     super.dispose();
   }
 
-  void _hydrateEmail(EchoEmailConfig cfg) {
+  void _hydrateFromCtrl(EchoController ctrl) {
     if (_syncedFromCtrl) return;
     _syncedFromCtrl = true;
+    _proxyCtl.text = ctrl.nostrProxy;
+    final cfg = ctrl.emailConfig;
     _emailEnabled = cfg.enabled;
     _emailCtl.text = cfg.email;
     _authCtl.text = cfg.authCode;
@@ -68,7 +73,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Widget build(BuildContext context) {
     final ctrl = ref.watch(echoControllerProvider);
     final id = ctrl.identity;
-    _hydrateEmail(ctrl.emailConfig);
+    _hydrateFromCtrl(ctrl);
 
     return Scaffold(
       appBar: AppBar(title: const Text('设置与双通道配置')),
@@ -148,13 +153,58 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      TextButton.icon(
-                        icon: const Icon(Icons.add, size: 18),
-                        label: const Text('添加'),
-                        onPressed: () => _showAddRelayDialog(context, ctrl),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          IconButton(
+                            tooltip: '立即重连全部中继',
+                            icon: const Icon(Icons.refresh, size: 19),
+                            onPressed: () => ctrl.reconnectRelays(),
+                          ),
+                          TextButton.icon(
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('添加'),
+                            onPressed: () => _showAddRelayDialog(context, ctrl),
+                          ),
+                        ],
                       ),
                     ],
                   ),
+                  TextField(
+                    controller: _proxyCtl,
+                    decoration: const InputDecoration(
+                      labelText: 'Nostr 代理（国内直连超时时填，如 http://127.0.0.1:7890）',
+                      hintText: '留空直连，支持 http:// 与 socks5://',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: <Widget>[
+                      ActionChip(
+                        label: const Text('填入 127.0.0.1:7890'),
+                        onPressed: () =>
+                            _proxyCtl.text = 'http://127.0.0.1:7890',
+                      ),
+                      ActionChip(
+                        label: const Text('清空直连'),
+                        onPressed: () => _proxyCtl.clear(),
+                      ),
+                      FilledButton.tonal(
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          await ctrl.setNostrProxy(_proxyCtl.text);
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('代理已保存，正在重连中继…')),
+                          );
+                        },
+                        child: const Text('保存并重连'),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
                   for (final r in ctrl.relays)
                     ListTile(
                       dense: true,

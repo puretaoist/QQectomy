@@ -126,6 +126,7 @@ class NativeEchoCoreClient implements EchoCoreClient {
 /// 内存态客户端：供 `flutter test` 或无原生 `.so` 预览使用。
 class InMemoryEchoCoreClient implements EchoCoreClient {
   String _displayName = '我';
+  String _nostrProxy = '';
   Map<String, dynamic> _emailConfig = <String, dynamic>{
     'enabled': false,
     'email': '',
@@ -281,6 +282,13 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
           if (r['url'] == a['url']) r['enabled'] = a['enabled'];
         }
         return a;
+      case 'get_nostr_proxy':
+        return <String, dynamic>{'proxy': _nostrProxy};
+      case 'set_nostr_proxy':
+        _nostrProxy = (a['proxy'] ?? '').toString();
+        return <String, dynamic>{'proxy': _nostrProxy};
+      case 'reconnect_relays':
+        return <String, dynamic>{'restarted': true};
       case 'get_email_config':
         return Map<String, dynamic>.from(_emailConfig);
       case 'save_email_config':
