@@ -3,11 +3,19 @@ import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
 import 'package:qqectomy/ui/pages/home_page.dart';
 import 'package:qqectomy/ui/theme/echo_theme.dart';
+import 'package:qqectomy/ui/widgets/media_viewers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('classifyMediaKind 正确区分图片/视频/语音/通用附件', () {
+    expect(classifyMediaKind('photo.webp'), MediaKind.image);
+    expect(classifyMediaKind('clip.mkv'), MediaKind.video);
+    expect(classifyMediaKind('voice_123.m4a'), MediaKind.audio);
+    expect(classifyMediaKind('doc.pdf'), MediaKind.file);
+  });
+
   testWidgets('HomePage 展示双通道状态，并支持新建会话与 Nostr/邮箱路由发送', (
     WidgetTester tester,
   ) async {

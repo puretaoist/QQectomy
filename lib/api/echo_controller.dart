@@ -2,10 +2,14 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
 
 import '../ffi/echo_core_client.dart';
 import 'echo_models.dart';
@@ -54,6 +58,9 @@ class EchoController extends ChangeNotifier {
   final Map<String, List<EchoMessage>> _messages =
       <String, List<EchoMessage>>{};
   Timer? _pollTimer;
+  AudioRecorder? _recorder;
+  String? _recordingPath;
+  bool isRecordingVoice = false;
 
   EchoController(this.client);
 
@@ -371,7 +378,20 @@ class EchoController extends ChangeNotifier {
     await refreshStorageStats();
   }
 
+  /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。
   Future<PickedFileInfo?> pickAttachment() async {
+    try {
+      final xf = await openFile();
+      if (xf != null) {
+        final len = await xf.length();
+        return PickedFileInfo(path: xf.path, name: xf.name, size: len);
+      }
+      return null;
+    } on MissingPluginException {
+      // 回落到 Android 原生通道
+    } on Object {
+      // 若桌面/移动端取消或异常，尝试回落原生通道
+    }
     try {
       final res = await _fileChannel.invokeMapMethod<String, dynamic>(
         'pickFile',
@@ -387,9 +407,53 @@ class EchoController extends ChangeNotifier {
     }
   }
 
+  /// 全平台语音录制（`record` 插件，AAC-LC `.m4a` 32kbps，Android/Windows/macOS/iOS 通用）。
+  Future<void> startVoiceRecording() async {
+    if (isRecordingVoice) return;
+    final rec = _recorder ??= AudioRecorder();
+    if (!await rec.hasPermission()) {
+      throw const EchoCoreException('缺少麦克风录音权限');
+    }
+    final tmp = await getTemporaryDirectory();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final path = '${tmp.path}${Platform.pathSeparator}voice_$ts.m4a';
+    await rec.start(
+      const RecordConfig(
+        encoder: AudioEncoder.aacLc,
+        bitRate: 32000,
+        sampleRate: 16000,
+        numChannels: 1,
+      ),
+      path: path,
+    );
+    _recordingPath = path;
+    isRecordingVoice = true;
+    notifyListeners();
+  }
+
+  /// 停止录音并返回录音文件信息（可直接作为语音附件发送）。
+  Future<PickedFileInfo?> stopVoiceRecording({bool cancel = false}) async {
+    if (!isRecordingVoice) return null;
+    final path = await _recorder?.stop() ?? _recordingPath;
+    _recordingPath = null;
+    isRecordingVoice = false;
+    notifyListeners();
+    if (path == null || path.isEmpty) return null;
+    final f = File(path);
+    if (cancel) {
+      if (await f.exists()) await f.delete();
+      return null;
+    }
+    if (!await f.exists()) return null;
+    final size = await f.length();
+    final name = path.split(Platform.pathSeparator).last;
+    return PickedFileInfo(path: path, name: name, size: size);
+  }
+
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _recorder?.dispose();
     client.shutdown();
     super.dispose();
   }

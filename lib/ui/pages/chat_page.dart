@@ -82,6 +82,23 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     }
   }
 
+  Future<void> _toggleVoiceRecord() async {
+    final ctrl = ref.read(echoControllerProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      if (!ctrl.isRecordingVoice) {
+        await ctrl.startVoiceRecording();
+      } else {
+        final voice = await ctrl.stopVoiceRecording();
+        if (voice != null && mounted) {
+          setState(() => _pendingFile = voice);
+        }
+      }
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = ref.watch(echoControllerProvider);
@@ -164,6 +181,22 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                     },
                   ),
           ),
+          if (ctrl.isRecordingVoice)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              color: Colors.redAccent.withValues(alpha: 0.14),
+              child: Row(
+                children: <Widget>[
+                  const Icon(Icons.mic, color: Colors.redAccent, size: 18),
+                  const SizedBox(width: 8),
+                  const Expanded(child: Text('正在录音（AAC 32kbps）… 点击右侧停止')),
+                  TextButton(
+                    onPressed: () => ctrl.stopVoiceRecording(cancel: true),
+                    child: const Text('取消'),
+                  ),
+                ],
+              ),
+            ),
           if (_pendingFile != null)
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -193,9 +226,17 @@ class _ChatPageState extends ConsumerState<ChatPage> {
               child: Row(
                 children: <Widget>[
                   IconButton(
-                    tooltip: '添加附件（自动走邮箱兜底）',
+                    tooltip: '添加图片/视频/文件（自动走邮箱兜底）',
                     icon: const Icon(Icons.attach_file),
                     onPressed: _pickFile,
+                  ),
+                  IconButton(
+                    tooltip: ctrl.isRecordingVoice ? '停止录音' : '录制语音消息',
+                    icon: Icon(
+                      ctrl.isRecordingVoice ? Icons.stop_circle : Icons.mic_none,
+                      color: ctrl.isRecordingVoice ? Colors.redAccent : null,
+                    ),
+                    onPressed: _toggleVoiceRecord,
                   ),
                   Expanded(
                     child: TextField(
