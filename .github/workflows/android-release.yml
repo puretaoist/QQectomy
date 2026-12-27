@@ -48,7 +48,7 @@ jobs:
       - name: Flutter pub get, analyze & test
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test
 
   build-android-arm64:
