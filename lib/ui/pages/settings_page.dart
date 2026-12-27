@@ -184,6 +184,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     runSpacing: 4,
                     children: <Widget>[
                       ActionChip(
+                        label: const Text('重置为国内直连中继'),
+                        onPressed: () async {
+                          final messenger = ScaffoldMessenger.of(context);
+                          await ctrl.resetDefaultRelays();
+                          messenger.showSnackBar(
+                            const SnackBar(content: Text('已切换为 5 个实测直连中继并重连')),
+                          );
+                        },
+                      ),
+                      ActionChip(
                         label: const Text('填入 127.0.0.1:7890'),
                         onPressed: () =>
                             _proxyCtl.text = 'http://127.0.0.1:7890',

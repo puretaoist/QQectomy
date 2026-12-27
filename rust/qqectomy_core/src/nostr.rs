@@ -22,11 +22,13 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
+/// 经国内零代理直连实测可达的默认公共中继（支持 NIP-17 kind 1059 与 NIP-42 认证）。
 pub const DEFAULT_RELAYS: &[&str] = &[
-    "wss://relay.0xchat.com",
-    "wss://relay.damus.io",
-    "wss://nos.lol",
-    "wss://relay.primal.net",
+    "wss://asia.vectorapp.io/nostr",
+    "wss://relay.nostr.wirednet.jp",
+    "wss://yabu.me",
+    "wss://relay.noderunners.network",
+    "wss://nostr.lopp.social",
 ];
 
 #[derive(Debug, Error)]
@@ -269,7 +271,7 @@ pub struct NostrPool {
 impl NostrPool {
     pub fn spawn(
         rt: &tokio::runtime::Handle,
-        my_pubkey_hex: String,
+        my_keys: EchoKeyPair,
         relays: Vec<RelayStatus>,
         proxy_url: Option<String>,
         incoming_tx: mpsc::UnboundedSender<NostrEvent>,
@@ -285,7 +287,7 @@ impl NostrPool {
                 spawn_relay_worker(
                     rt,
                     r.url,
-                    my_pubkey_hex.clone(),
+                    my_keys.clone(),
                     proxy_url.clone(),
                     publish_tx.subscribe(),
                     stop_tx.subscribe(),
@@ -338,7 +340,7 @@ impl NostrPool {
 fn spawn_relay_worker(
     rt: &tokio::runtime::Handle,
     url: String,
-    my_pubkey: String,
+    my_keys: EchoKeyPair,
     proxy_url: Option<String>,
     mut publish_rx: broadcast::Receiver<String>,
     mut stop_rx: broadcast::Receiver<()>,
@@ -346,6 +348,7 @@ fn spawn_relay_worker(
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
 ) {
+    let my_pubkey = my_keys.pubkey_hex();
     rt.spawn(async move {
         let mut backoff_secs = 2u64;
         loop {
@@ -367,14 +370,16 @@ fn spawn_relay_worker(
                     let (mut write, mut read) = ws_stream.split();
 
                     // 订阅过去 7 天内的 Gift Wrap（NIP-59 随机时间偏移最多 2 天，留 5 天冗余）
-                    let since = now_unix_secs().saturating_sub(7 * 86_400);
-                    let req = json!([
-                        "REQ",
-                        "echo_gw",
-                        { "kinds": [1059], "#p": [my_pubkey], "since": since }
-                    ])
-                    .to_string();
-                    if write.send(WsMsg::Text(req.into())).await.is_err() {
+                    let build_req = || {
+                        let since = now_unix_secs().saturating_sub(7 * 86_400);
+                        json!([
+                            "REQ",
+                            "echo_gw",
+                            { "kinds": [1059], "#p": [my_pubkey], "since": since }
+                        ])
+                        .to_string()
+                    };
+                    if write.send(WsMsg::Text(build_req().into())).await.is_err() {
                         update_relay_status(
                             &statuses,
                             &url,
@@ -412,6 +417,20 @@ fn spawn_relay_worker(
                                             if arr.len() >= 3 && arr[0] == "EVENT" {
                                                 if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
                                                     let _ = incoming_tx.send(ev);
+                                                }
+                                            } else if arr.len() >= 2 && arr[0] == "AUTH" {
+                                                // NIP-42 自动认证（支持 yabu.me / relay.nostr.net 等隐私中继）
+                                                if let Some(challenge) = arr[1].as_str() {
+                                                    let tags = vec![
+                                                        vec!["relay".to_string(), url.clone()],
+                                                        vec!["challenge".to_string(), challenge.to_string()],
+                                                    ];
+                                                    if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
+                                                        let auth_wire = json!(["AUTH", auth_ev]).to_string();
+                                                        if write.send(WsMsg::Text(auth_wire.into())).await.is_ok() {
+                                                            let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

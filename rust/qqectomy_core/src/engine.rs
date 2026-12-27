@@ -298,14 +298,14 @@ impl EchoEngine {
                 st.get_meta("nostr_proxy").ok().flatten(),
             )
         };
-        let my_pk = self.keys.lock().unwrap().pubkey_hex();
+        let my_keys = self.keys.lock().unwrap().clone();
         let events = self.events.clone();
         let on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync> = Arc::new(move |list| {
             Self::push_event(&events, CoreEvent::RelayStatusChanged { relays: list });
         });
         let pool = NostrPool::spawn(
             self.rt.handle(),
-            my_pk,
+            my_keys,
             relays,
             proxy_url,
             self.incoming_nostr_tx.clone(),
@@ -812,6 +812,20 @@ impl EchoEngine {
                 self.restart_nostr_pool();
                 Ok(json!({ "restarted": true }))
             }
+            CommandRequest::ResetDefaultRelays => {
+                {
+                    let st = self.storage.lock().unwrap();
+                    let existing = st.list_relays().map_err(|e| e.to_string())?;
+                    for r in existing {
+                        let _ = st.remove_relay(&r.url);
+                    }
+                    for r in DEFAULT_RELAYS {
+                        st.upsert_relay(r, true).map_err(|e| e.to_string())?;
+                    }
+                }
+                self.restart_nostr_pool();
+                Ok(json!({ "relays": DEFAULT_RELAYS }))
+            }
             CommandRequest::GetEmailConfig => {
                 let cfg = self
                     .storage
@@ -1192,6 +1206,7 @@ enum CommandRequest {
         proxy: String,
     },
     ReconnectRelays,
+    ResetDefaultRelays,
     GetEmailConfig,
     SaveEmailConfig {
         config: EmailConfig,

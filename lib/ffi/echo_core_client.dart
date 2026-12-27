@@ -289,6 +289,8 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
         return <String, dynamic>{'proxy': _nostrProxy};
       case 'reconnect_relays':
         return <String, dynamic>{'restarted': true};
+      case 'reset_default_relays':
+        return <String, dynamic>{'relays': _relays.map((e) => e['url']).toList()};
       case 'get_email_config':
         return Map<String, dynamic>.from(_emailConfig);
       case 'save_email_config':

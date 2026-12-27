@@ -364,6 +364,12 @@ class EchoController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> resetDefaultRelays() async {
+    await client.command('reset_default_relays');
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
   Future<void> saveEmailConfig(EchoEmailConfig cfg) async {
     await client.command('save_email_config', <String, dynamic>{
       'config': cfg.toJson(),
