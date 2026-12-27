@@ -4672,7 +4672,7 @@ impl EchoEngine {
                 Ok(serde_json::to_value(msg).unwrap())
             }
             TransportKind::Nostr => {
-                let wire_content = if let Some((desc, bytes, _)) = attachment_info {
+                let wire_content = if let Some((ref desc, ref bytes, _)) = attachment_info {
                     if !plan.inline_nostr_media {
                         return Err("大附件禁止经 Nostr 传输".to_string());
                     }
@@ -4680,8 +4680,8 @@ impl EchoEngine {
                         v: 1,
                         message_id: unified_mid.clone(),
                         body: trimmed.clone(),
-                        descriptor: desc,
-                        data_b64: B64.encode(&bytes),
+                        descriptor: desc.clone(),
+                        data_b64: B64.encode(bytes.as_slice()),
                     };
                     format!(
                         "{NOSTR_SMALL_MEDIA_PREFIX}{}",
