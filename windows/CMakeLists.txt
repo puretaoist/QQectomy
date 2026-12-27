@@ -2,6 +2,10 @@
 cmake_minimum_required(VERSION 3.14)
 project(qqectomy LANGUAGES CXX)
 
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
+  message(FATAL_ERROR "QQectomy Windows builds are restricted to AMD64 (x86_64)")
+endif()
+
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "qqectomy")

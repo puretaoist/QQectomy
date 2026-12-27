@@ -151,6 +151,16 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
           ls -lh QQectomy-arm64-release.apk
 
+      - name: Verify APK contains only arm64-v8a native libraries
+        run: |
+          ABIS="$(unzip -Z1 QQectomy-arm64-release.apk | awk -F/ '/^lib\/[^/]+\// {print $2}' | sort -u)"
+          echo "APK native ABIs: ${ABIS:-<none>}"
+          if [ "$ABIS" != "arm64-v8a" ]; then
+            echo "::error::Expected APK native ABIs to be arm64-v8a only"
+            exit 1
+          fi
+          unzip -Z1 QQectomy-arm64-release.apk | grep -qx 'lib/arm64-v8a/libqqectomy_core.so'
+
       - name: Cleanup Temporary Keystore
         if: always()
         run: rm -f android/app/release-keystore.jks
@@ -189,6 +199,8 @@ jobs:
 
       - name: Setup Rust nightly (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo (Windows)
         uses: Swatinem/rust-cache@v2
@@ -196,9 +208,9 @@ jobs:
           workspaces: rust/qqectomy_core -> target
           key: windows-x64
 
-      - name: Build qqectomy_core.dll (release)
+      - name: Build qqectomy_core.dll (release, AMD64)
         working-directory: rust/qqectomy_core
-        run: cargo build --release
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -206,13 +218,47 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build Flutter Windows Release & Bundle DLL
+      - name: Build Flutter Windows AMD64 Release & Bundle DLL
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           flutter pub get
           flutter build windows --release
-          Copy-Item rust\qqectomy_core\target\release\qqectomy_core.dll build\windows\x64\runner\Release\qqectomy_core.dll -Force
-          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath QQectomy-windows-x64.zip -Force
+          $bundle = 'build\windows\x64\runner\Release'
+          Copy-Item rust\qqectomy_core\target\x86_64-pc-windows-msvc\release\qqectomy_core.dll "$bundle\qqectomy_core.dll" -Force
+
+          function Get-PeMachine([string]$Path) {
+            $stream = [System.IO.File]::OpenRead($Path)
+            try {
+              $reader = [System.IO.BinaryReader]::new($stream)
+              try {
+                if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE file: $Path" }
+                $stream.Position = 0x3C
+                $peOffset = $reader.ReadInt32()
+                $stream.Position = $peOffset
+                if ($reader.ReadUInt32() -ne 0x00004550) { throw "Missing PE signature: $Path" }
+                return $reader.ReadUInt16()
+              } finally {
+                $reader.Dispose()
+              }
+            } finally {
+              $stream.Dispose()
+            }
+          }
+
+          $peFiles = @(Get-ChildItem -Path $bundle -Recurse -File | Where-Object {
+            $_.Extension -in '.exe', '.dll'
+          })
+          if ($peFiles.Count -eq 0) { throw "No Windows PE files found in $bundle" }
+          foreach ($file in $peFiles) {
+            $machine = Get-PeMachine $file.FullName
+            if ($machine -ne 0x8664) {
+              throw ("Non-AMD64 PE file: {0} (machine=0x{1:X4})" -f $file.FullName, $machine)
+            }
+          }
+          Write-Output "Verified $($peFiles.Count) Windows PE files are AMD64 (0x8664)."
+
+          Compress-Archive -Path "$bundle\*" -DestinationPath QQectomy-windows-x64.zip -Force
           Get-Item QQectomy-windows-x64.zip
 
       - name: Upload Windows Artifact
