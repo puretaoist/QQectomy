@@ -1,18 +1,25 @@
-/// Telegram 风格聊天面板（窄屏全屏滑入，宽屏/Windows 桌面常驻右栏）。
+/// Telegram 13 风格聊天面板：
+/// - 全屏壁纸铺底 + 悬浮三胶囊毛玻璃顶栏（支持原地变形搜索）+ 悬浮毛玻璃胶囊输入栏
+/// - 反向 ListView（始终稳停最新消息，上滑自动分页加载更早记录）
+/// - 新消息 250ms TG 弹性入场 + 毛玻璃「跳到底部」圆钮 + 单击气泡毛玻璃操作浮层
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../prefs/ui_prefs.dart';
-import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_wallpaper.dart';
+import '../widgets/glass_surface.dart';
+import '../widgets/message_action_popup.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/telegram_avatar.dart';
-import '../widgets/tg_action_bar.dart';
+import '../widgets/tg_animations.dart';
+import '../widgets/tg_chat_header.dart';
+import '../widgets/tg_chat_input_bar.dart';
 
 class ChatPane extends ConsumerStatefulWidget {
   const ChatPane({
@@ -30,11 +37,21 @@ class ChatPane extends ConsumerStatefulWidget {
 
 class _ChatPaneState extends ConsumerState<ChatPane> {
   final TextEditingController _input = TextEditingController();
+  final TextEditingController _searchCtl = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
+
   PickedFileInfo? _pendingFile;
   bool _sending = false;
   bool _loadingOlder = false;
+  bool _noMoreOlder = false;
   bool _hasText = false;
+  bool _atBottom = true;
+  bool _searching = false;
+  String _searchQuery = '';
+
+  /// 已展示过的消息 ID，避免翻历史时反复播放入场动画。
+  final Set<String> _seenIds = <String>{};
 
   @override
   void initState() {
@@ -43,7 +60,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       final nonEmpty = _input.text.trim().isNotEmpty;
       if (nonEmpty != _hasText) setState(() => _hasText = nonEmpty);
     });
+    _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       ref.read(echoControllerProvider).openConversation(widget.conversationId);
     });
   }
@@ -53,6 +72,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.conversationId != widget.conversationId) {
       _pendingFile = null;
+      _noMoreOlder = false;
+      _searching = false;
+      _searchQuery = '';
+      _searchCtl.clear();
+      _seenIds.clear();
+      _atBottom = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         ref
@@ -64,9 +89,50 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
   @override
   void dispose() {
-    _input.dispose();
+    _scroll.removeListener(_onScroll);
     _scroll.dispose();
+    _input.dispose();
+    _searchCtl.dispose();
+    _searchFocus.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    final atBottom = pos.pixels <= 110;
+    if (atBottom != _atBottom) {
+      setState(() => _atBottom = atBottom);
+    }
+    // 反向列表顶端（maxScrollExtent）即更早的历史消息：靠近时自动静默加载
+    if (!_loadingOlder &&
+        !_noMoreOlder &&
+        pos.maxScrollExtent > 0 &&
+        pos.pixels >= pos.maxScrollExtent - 160) {
+      _loadOlder();
+    }
+  }
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder || _noMoreOlder) return;
+    setState(() => _loadingOlder = true);
+    final loaded = await ref
+        .read(echoControllerProvider)
+        .loadOlderMessages(widget.conversationId);
+    if (!mounted) return;
+    setState(() {
+      _loadingOlder = false;
+      if (!loaded) _noMoreOlder = true;
+    });
+  }
+
+  void _jumpToLatest() {
+    if (!_scroll.hasClients) return;
+    _scroll.animateTo(
+      0,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   EchoConversation? _findConv(EchoController ctrl) {
@@ -74,6 +140,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       if (c.id == widget.conversationId) return c;
     }
     return null;
+  }
+
+  bool _shouldAnimate(EchoMessage m) {
+    if (_seenIds.contains(m.id)) return false;
+    _seenIds.add(m.id);
+    if (_seenIds.length > 400) _seenIds.remove(_seenIds.first);
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    return (nowSec - m.createdAt).abs() <= 8;
   }
 
   Future<void> _send() async {
@@ -92,13 +166,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       );
       _input.clear();
       if (mounted) setState(() => _pendingFile = null);
-      if (_scroll.hasClients) {
-        _scroll.animateTo(
-          _scroll.position.maxScrollExtent + 100,
-          duration: Motion.normal,
-          curve: Motion.enter,
-        );
-      }
+      _jumpToLatest();
     } on Object catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('$e')));
     } finally {
@@ -130,61 +198,270 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     }
   }
 
+  void _openBubbleMenu(
+    BuildContext bubbleCtx,
+    EchoMessage msg,
+    EchoController ctrl,
+  ) {
+    final box = bubbleCtx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final topLeft = box.localToGlobal(Offset.zero);
+    final anchor = topLeft & box.size;
+    final messenger = ScaffoldMessenger.of(context);
+
+    final actions = <TgPopupAction>[
+      if (msg.body.trim().isNotEmpty)
+        TgPopupAction(
+          icon: Icons.copy_rounded,
+          label: '复制文字',
+          onTap: () {
+            Clipboard.setData(ClipboardData(text: msg.body));
+            messenger.showSnackBar(const SnackBar(content: Text('已复制消息文本')));
+          },
+        ),
+      if (msg.status == MessageStatus.failed)
+        TgPopupAction(
+          icon: Icons.refresh_rounded,
+          label: '重新发送',
+          onTap: () async {
+            try {
+              await ctrl.sendMessage(
+                conversationId: widget.conversationId,
+                body: msg.body,
+                attachmentPath: msg.attachmentPath,
+                attachmentName: msg.attachmentName,
+              );
+            } on Object catch (e) {
+              messenger.showSnackBar(SnackBar(content: Text('$e')));
+            }
+          },
+        ),
+      TgPopupAction(
+        icon: Icons.shield_outlined,
+        label: '加密与通道详情',
+        onTap: () => _showMessageInfoSheet(msg),
+      ),
+    ];
+
+    showMessageActionPopup(
+      context,
+      anchor: anchor,
+      outgoing: msg.outgoing,
+      items: actions,
+    );
+  }
+
+  void _showMessageInfoSheet(EchoMessage m) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(m.createdAt * 1000);
+    showGlassSheet<void>(
+      context: context,
+      builder: (_) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              '消息安全与路由详情',
+              style: TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                color: TelegramColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            _infoLine(
+              '传输通道',
+              m.transport == TransportKind.nostr
+                  ? '⚡ Nostr 中继（主力）'
+                  : '✉️ 标准邮箱（兜底）',
+            ),
+            _infoLine(
+              '加密状态',
+              m.encrypted ? '🔒 端到端加密（secp256k1 / NIP-44）' : '明文兼容邮件',
+            ),
+            _infoLine('发送时间', dt.toString().substring(0, 19)),
+            _infoLine('消息 ID', m.id),
+            if (m.error != null) _infoLine('失败原因', m.error!, danger: true),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showConversationInfoSheet(EchoConversation conv) {
+    final messenger = ScaffoldMessenger.of(context);
+    showGlassSheet<void>(
+      context: context,
+      builder: (_) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                TelegramAvatar(
+                  name: conv.title,
+                  size: 48,
+                  isGroup: conv.kind == ConversationKind.group,
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        conv.title,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: TelegramColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '当前通道策略：${conv.preferredRoute.label}',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: TelegramColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            if (conv.peerPubkey != null && conv.peerPubkey!.isNotEmpty)
+              _copyableInfoLine(
+                'Nostr 公钥',
+                conv.peerPubkey!,
+                onCopy: () {
+                  Clipboard.setData(ClipboardData(text: conv.peerPubkey!));
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('已复制对方公钥')),
+                  );
+                },
+              ),
+            if (conv.peerEmail != null && conv.peerEmail!.isNotEmpty)
+              _copyableInfoLine(
+                '兜底邮箱',
+                conv.peerEmail!,
+                onCopy: () {
+                  Clipboard.setData(ClipboardData(text: conv.peerEmail!));
+                  messenger.showSnackBar(
+                    const SnackBar(content: Text('已复制对方邮箱')),
+                  );
+                },
+              ),
+            if (conv.kind == ConversationKind.group)
+              _infoLine('加密小群成员', '${conv.members.length} 人'),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _infoLine(String k, String v, {bool danger = false}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        SizedBox(
+          width: 82,
+          child: Text(
+            k,
+            style: TextStyle(fontSize: 13.5, color: TelegramColors.textSecondary),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            v,
+            style: TextStyle(
+              fontSize: 13.5,
+              color: danger
+                  ? TelegramColors.danger
+                  : TelegramColors.textPrimary,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _copyableInfoLine(
+    String k,
+    String v, {
+    required VoidCallback onCopy,
+  }) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(
+      children: <Widget>[
+        SizedBox(
+          width: 82,
+          child: Text(
+            k,
+            style: TextStyle(fontSize: 13.5, color: TelegramColors.textSecondary),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            v,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13.5, color: TelegramColors.textPrimary),
+          ),
+        ),
+        IconButton(
+          visualDensity: VisualDensity.compact,
+          icon: Icon(
+            Icons.copy_rounded,
+            size: 16,
+            color: TelegramColors.accent,
+          ),
+          onPressed: onCopy,
+        ),
+      ],
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     applyThemePalette(ref);
     final prefs = ref.watch(uiPrefsProvider);
     final ctrl = ref.watch(echoControllerProvider);
     final conv = _findConv(ctrl);
-    final msgs = ctrl.messagesOf(widget.conversationId);
+    final allMsgs = ctrl.messagesOf(widget.conversationId);
+    final q = _searchQuery.trim().toLowerCase();
+    final msgs = q.isEmpty
+        ? allMsgs
+        : allMsgs
+            .where(
+              (m) =>
+                  m.body.toLowerCase().contains(q) ||
+                  (m.attachmentName?.toLowerCase().contains(q) ?? false),
+            )
+            .toList(growable: false);
+
     final topInset = MediaQuery.viewPaddingOf(context).top;
-    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
-    final showSend = _hasText || _pendingFile != null;
+    final listTopPad = topInset + TgChatHeader.totalHeight + 8;
+    final listBottomPad = TgChatInputBar.reserve(context) + 10;
+
+    final subtitle = conv == null
+        ? ''
+        : <String>[
+            if (conv.hasNostr) '⚡Nostr',
+            if (conv.hasEmail) '✉️邮箱',
+            conv.preferredRoute.label,
+          ].join(' · ');
 
     return ColoredBox(
       color: TelegramColors.bgChat,
-      child: Column(
+      child: Stack(
         children: <Widget>[
-          TgActionBar(
-            topInset: topInset,
-            onBack: widget.onBack,
-            leading: TelegramAvatar(
-              name: conv?.title ?? '对话',
-              size: 40,
-              corners: prefs.avatarCorners,
-              isGroup: conv?.kind == ConversationKind.group,
-            ),
-            title: conv?.title ?? '对话',
-            subtitle: conv == null
-                ? null
-                : '${conv.hasNostr ? "⚡Nostr" : ""}'
-                      '${conv.hasNostr && conv.hasEmail ? " · " : ""}'
-                      '${conv.hasEmail ? "✉️邮箱" : ""}'
-                      '  (${conv.preferredRoute.label})',
-            actions: <Widget>[
-              if (conv != null)
-                PopupMenuButton<RoutePreference>(
-                  tooltip: '切换本会话发送通道',
-                  icon: Icon(
-                    Icons.alt_route,
-                    color: TelegramColors.textSecondary,
-                  ),
-                  initialValue: conv.preferredRoute,
-                  onSelected: (r) =>
-                      ctrl.setRoutePreference(widget.conversationId, r),
-                  itemBuilder: (_) => RoutePreference.values
-                      .map(
-                        (r) => PopupMenuItem<RoutePreference>(
-                          value: r,
-                          child: Text(r.label),
-                        ),
-                      )
-                      .toList(),
-                ),
-            ],
-          ),
-          Container(height: 1, color: TelegramColors.divider),
-          Expanded(
+          // 1. 全屏铺底聊天壁纸 + 反向消息流（从顶栏和输入栏毛玻璃下方穿过）
+          Positioned.fill(
             child: ChatWallpaperBackground(
               wallpaperId: prefs.wallpaperId,
               child: msgs.isEmpty
@@ -195,249 +472,212 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                           vertical: 10,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.25),
-                          borderRadius: BorderRadius.circular(14),
+                          color: Colors.black.withValues(alpha: 0.28),
+                          borderRadius: BorderRadius.circular(16),
                         ),
                         child: Text(
-                          '暂无消息，输入内容开始加密对话',
-                          style: TextStyle(
-                            color: TelegramColors.textPrimary,
+                          q.isNotEmpty ? '没有匹配的聊天记录' : '暂无消息，输入内容开始加密对话',
+                          style: const TextStyle(
+                            color: Colors.white,
                             fontSize: 14,
                           ),
                         ),
                       ),
                     )
-                  : ListView.builder(
-                      controller: _scroll,
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      itemCount: msgs.length + 1,
-                      itemBuilder: (ctx, i) {
-                        if (i == 0) {
-                          return Center(
-                            child: TextButton(
-                              onPressed: _loadingOlder
-                                  ? null
-                                  : () async {
-                                      final messenger = ScaffoldMessenger.of(
-                                        context,
-                                      );
-                                      setState(() => _loadingOlder = true);
-                                      final loaded = await ctrl
-                                          .loadOlderMessages(
-                                            widget.conversationId,
-                                          );
-                                      if (!mounted) return;
-                                      setState(() => _loadingOlder = false);
-                                      if (!loaded) {
-                                        messenger.showSnackBar(
-                                          const SnackBar(
-                                            content: Text('已到最早一条本地记录'),
-                                          ),
-                                        );
-                                      }
-                                    },
-                              child: Text(
-                                _loadingOlder ? '加载中…' : '加载更早消息',
-                                style: TextStyle(
-                                  color: TelegramColors.textSecondary,
-                                  fontSize: 13,
+                  : NotificationListener<ScrollNotification>(
+                      onNotification: (n) {
+                        if (n is ScrollStartNotification &&
+                            n.dragDetails != null) {
+                          FocusScope.of(context).unfocus();
+                        }
+                        return false;
+                      },
+                      child: ListView.builder(
+                        key: ValueKey<String>('msglist-${widget.conversationId}'),
+                        controller: _scroll,
+                        reverse: true,
+                        padding: EdgeInsets.only(
+                          top: listTopPad,
+                          bottom: listBottomPad,
+                        ),
+                        itemCount: msgs.length + (_loadingOlder ? 1 : 0),
+                        itemBuilder: (ctx, revIdx) {
+                          if (_loadingOlder && revIdx == msgs.length) {
+                            return const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 12),
+                              child: Center(
+                                child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+                          final idx = msgs.length - 1 - revIdx;
+                          final cur = msgs[idx];
+                          final prev = idx > 0 ? msgs[idx - 1] : null;
+                          final next =
+                              idx + 1 < msgs.length ? msgs[idx + 1] : null;
+
+                          final showDateChip =
+                              prev == null ||
+                              !_sameDay(prev.createdAt, cur.createdAt);
+                          final isFirst =
+                              showDateChip ||
+                              prev.senderId != cur.senderId ||
+                              prev.outgoing != cur.outgoing ||
+                              (cur.createdAt - prev.createdAt).abs() > 180;
+                          final isLast =
+                              next == null ||
+                              !_sameDay(cur.createdAt, next.createdAt) ||
+                              next.senderId != cur.senderId ||
+                              next.outgoing != cur.outgoing ||
+                              (next.createdAt - cur.createdAt).abs() > 180;
+
+                          final animate = _shouldAnimate(cur);
+
+                          Widget bubble = Builder(
+                            builder: (bCtx) => PressableScale(
+                              scale: 0.985,
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.translucent,
+                                onTap: () => _openBubbleMenu(bCtx, cur, ctrl),
+                                child: MessageBubble(
+                                  message: cur,
+                                  showSender:
+                                      conv?.kind == ConversationKind.group,
+                                  isFirst: isFirst,
+                                  isLast: isLast,
+                                  bubbleRadius: prefs.bubbleRadius,
+                                  avatarCorners: prefs.avatarCorners,
+                                  timeWithSeconds: prefs.timeWithSeconds,
                                 ),
                               ),
                             ),
                           );
-                        }
-                        final idx = i - 1;
-                        final cur = msgs[idx];
-                        final prev = idx > 0 ? msgs[idx - 1] : null;
-                        final next = idx + 1 < msgs.length
-                            ? msgs[idx + 1]
-                            : null;
-                        final showDateChip =
-                            prev == null ||
-                            !_sameDay(prev.createdAt, cur.createdAt);
-                        final isFirst =
-                            showDateChip ||
-                            prev.senderId != cur.senderId ||
-                            prev.outgoing != cur.outgoing ||
-                            (cur.createdAt - prev.createdAt).abs() > 180;
-                        final isLast =
-                            next == null ||
-                            !_sameDay(cur.createdAt, next.createdAt) ||
-                            next.senderId != cur.senderId ||
-                            next.outgoing != cur.outgoing ||
-                            (next.createdAt - cur.createdAt).abs() > 180;
 
-                        final bubble = MessageBubble(
-                          message: cur,
-                          showSender: conv?.kind == ConversationKind.group,
-                          isFirst: isFirst,
-                          isLast: isLast,
-                          bubbleRadius: prefs.bubbleRadius,
-                          avatarCorners: prefs.avatarCorners,
-                          timeWithSeconds: prefs.timeWithSeconds,
-                        );
+                          bubble = BubbleEntrance(
+                            key: ValueKey<String>('be-${cur.id}'),
+                            animate: animate,
+                            alignment: cur.outgoing
+                                ? Alignment.bottomRight
+                                : Alignment.centerLeft,
+                            slideBegin: cur.outgoing
+                                ? const Offset(0, 0.16)
+                                : const Offset(0, 0.06),
+                            scaleBegin: cur.outgoing ? 0.78 : 0.9,
+                            child: bubble,
+                          );
 
-                        if (!showDateChip) return bubble;
-                        return Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            _DateChip(unixSecs: cur.createdAt),
-                            bubble,
-                          ],
-                        );
-                      },
+                          if (!showDateChip) return bubble;
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              _DateChip(unixSecs: cur.createdAt),
+                              bubble,
+                            ],
+                          );
+                        },
+                      ),
                     ),
             ),
           ),
-          if (ctrl.isRecordingVoice)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              color: TelegramColors.danger.withValues(alpha: 0.16),
-              child: Row(
-                children: <Widget>[
-                  Icon(Icons.mic, color: TelegramColors.danger, size: 18),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '正在录制语音（AAC 32kbps）… 点击右侧停止',
-                      style: TextStyle(
-                        color: TelegramColors.textPrimary,
-                        fontSize: 13.5,
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => ctrl.stopVoiceRecording(cancel: true),
-                    child: const Text('取消'),
-                  ),
-                ],
-              ),
-            ),
-          if (_pendingFile != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-              color: TelegramColors.bgHeader,
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    Icons.mail_outline,
-                    size: 18,
-                    color: TelegramColors.accent,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '待发附件（自动走邮箱兜底）：${_pendingFile!.name}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: TelegramColors.textPrimary,
-                        fontSize: 13.5,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.close,
-                      size: 18,
-                      color: TelegramColors.textSecondary,
-                    ),
-                    onPressed: () => setState(() => _pendingFile = null),
-                  ),
-                ],
-              ),
-            ),
-          Container(
-            decoration: BoxDecoration(
-              color: TelegramColors.bgHeader,
-              border: Border(
-                top: BorderSide(color: TelegramColors.divider, width: 0.8),
-              ),
-            ),
-            padding: EdgeInsets.fromLTRB(6, 6, 6, 6 + bottomInset),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                IconButton(
-                  tooltip: '添加图片/视频/文件（自动走邮箱兜底）',
-                  icon: Icon(
-                    Icons.attach_file,
-                    color: TelegramColors.textSecondary,
-                  ),
-                  onPressed: _pickFile,
-                ),
-                Expanded(
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: TelegramColors.isDark
-                          ? Colors.white.withValues(alpha: 0.06)
-                          : Colors.black.withValues(alpha: 0.04),
-                      borderRadius: BorderRadius.circular(
-                        TelegramMetrics.inputRadius,
-                      ),
-                    ),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: TextField(
-                      controller: _input,
-                      minLines: 1,
-                      maxLines: 5,
-                      cursorColor: TelegramColors.accent,
-                      style: TextStyle(
-                        color: TelegramColors.textPrimary,
-                        fontSize: TelegramMetrics.fontBody,
-                      ),
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _send(),
-                      decoration: InputDecoration(
-                        hintText: '消息',
-                        hintStyle: TextStyle(color: TelegramColors.textMuted),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          vertical: 10,
+
+          // 2. 状态栏顶部柔和暗渐变（防止亮壁纸吞掉状态栏图标）
+          if (topInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: topInset + 32,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        Colors.black.withValues(
+                          alpha: TelegramColors.isDark ? 0.36 : 0.16,
                         ),
-                      ),
+                        Colors.black.withValues(alpha: 0),
+                      ],
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
-                AnimatedSwitcher(
-                  duration: Motion.fast,
-                  transitionBuilder: (child, anim) =>
-                      ScaleTransition(scale: anim, child: child),
-                  child: showSend
-                      ? IconButton(
-                          key: const ValueKey<String>('btn-send'),
-                          tooltip: '发送',
-                          onPressed: _sending ? null : _send,
-                          icon: _sending
-                              ? const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Icon(
-                                  Icons.send,
-                                  color: TelegramColors.accent,
-                                ),
-                        )
-                      : IconButton(
-                          key: const ValueKey<String>('btn-mic'),
-                          tooltip: ctrl.isRecordingVoice ? '停止录音' : '录制语音',
-                          onPressed: _toggleVoiceRecord,
-                          icon: Icon(
-                            ctrl.isRecordingVoice
-                                ? Icons.stop_circle
-                                : Icons.mic_none,
-                            color: ctrl.isRecordingVoice
-                                ? TelegramColors.danger
-                                : TelegramColors.textSecondary,
-                          ),
-                        ),
-                ),
-              ],
+              ),
+            ),
+
+          // 3. 悬浮三胶囊毛玻璃顶栏
+          Positioned(
+            top: topInset,
+            left: 0,
+            right: 0,
+            child: TgChatHeader(
+              title: conv?.title ?? '对话',
+              subtitle: subtitle,
+              isGroup: conv?.kind == ConversationKind.group,
+              avatarCorners: prefs.avatarCorners,
+              currentRoute: conv?.preferredRoute ?? RoutePreference.auto,
+              onBack: widget.onBack,
+              onSelectRoute: conv == null
+                  ? null
+                  : (r) => ctrl.setRoutePreference(widget.conversationId, r),
+              onStartSearch: () {
+                setState(() => _searching = true);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _searchFocus.requestFocus();
+                });
+              },
+              onExitSearch: () {
+                _searchFocus.unfocus();
+                _searchCtl.clear();
+                setState(() {
+                  _searching = false;
+                  _searchQuery = '';
+                });
+              },
+              onShowInfo: conv == null
+                  ? null
+                  : () => _showConversationInfoSheet(conv),
+              searching: _searching,
+              searchController: _searchCtl,
+              searchFocus: _searchFocus,
+              onSearchChanged: (v) => setState(() => _searchQuery = v),
+              searchMatchLabel: q.isEmpty ? null : '${msgs.length} 条',
+            ),
+          ),
+
+          // 4. 右下角毛玻璃「跳到底部」圆钮
+          Positioned(
+            right: 12,
+            bottom: listBottomPad + 4,
+            child: JumpToLatestButton(
+              visible: !_atBottom && msgs.isNotEmpty,
+              unread: conv?.unreadCount ?? 0,
+              onTap: _jumpToLatest,
+            ),
+          ),
+
+          // 5. 悬浮毛玻璃胶囊输入栏
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: TgChatInputBar(
+              controller: _input,
+              hasText: _hasText,
+              sending: _sending,
+              recording: ctrl.isRecordingVoice,
+              pendingFileName: _pendingFile?.name,
+              onSend: _send,
+              onPickAttachment: _pickFile,
+              onToggleVoice: _toggleVoiceRecord,
+              onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
+              onClearPendingFile: () => setState(() => _pendingFile = null),
             ),
           ),
         ],
@@ -472,11 +712,11 @@ class _DateChip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Center(
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 3.5),
           decoration: BoxDecoration(
             color: TelegramColors.isDark
-                ? Colors.black.withValues(alpha: 0.34)
-                : Colors.black.withValues(alpha: 0.20),
+                ? Colors.black.withValues(alpha: 0.36)
+                : Colors.black.withValues(alpha: 0.22),
             borderRadius: BorderRadius.circular(TelegramMetrics.dateChipRadius),
           ),
           child: Text(

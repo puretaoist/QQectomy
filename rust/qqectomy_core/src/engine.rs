@@ -378,13 +378,23 @@ impl EchoEngine {
         cfg: &EmailConfig,
         inc: IncomingEmail,
     ) {
-        let my_email = cfg.email.trim().to_lowercase();
+        let my_email = sanitize_email_address(&cfg.email, default_domain_for_host(&cfg.imap_host))
+            .to_lowercase();
         let outgoing = inc.from_email == my_email;
 
         let st = storage.lock().unwrap();
-        // 过滤普通无关垃圾邮件：只收带有 EchoIM 标记，或发件人已是联系人的邮件
         let known_contact = st.find_contact_by_email(&inc.from_email).ok().flatten();
-        if !inc.is_echo_chat && known_contact.is_none() {
+        // 普通邮箱客户端回信不带 X-Echo-* 头，且发件地址可能是别名（foxmail / 英文别名），
+        // 优先按 In-Reply-To / References 归位到本端发出邮件所在的会话。
+        let threaded_conv = st
+            .find_conversation_by_message_ids(&inc.reply_refs)
+            .ok()
+            .flatten()
+            .and_then(|cid| st.get_conversation(&cid).ok().flatten());
+        let subject_marked = inc.subject.contains("[QQectomy");
+        // 过滤无关邮件：只收 App 标记邮件、已知联系人、回复本端邮件的线程、或主题带 [QQectomy] 的回信
+        if !inc.is_echo_chat && known_contact.is_none() && threaded_conv.is_none() && !subject_marked
+        {
             return;
         }
 
@@ -410,7 +420,16 @@ impl EchoEngine {
             }
         }
 
-        let (conv_id, conv_kind, title, peer_pk, peer_email) = if let Some(ref gid) = inc.group_id {
+        let (conv_id, conv_kind, title, peer_pk, peer_email) = if let Some(ref tc) = threaded_conv {
+            // 线程命中：直接落回原会话，不改对方已绑定的邮箱（兼容别名回信）
+            (
+                tc.id.clone(),
+                tc.kind,
+                tc.title.clone(),
+                tc.peer_pubkey.clone(),
+                tc.peer_email.clone(),
+            )
+        } else if let Some(ref gid) = inc.group_id {
             (
                 format!("grp:{gid}"),
                 ConversationKind::Group,
@@ -460,18 +479,45 @@ impl EchoEngine {
             )
         };
 
-        let _ = st.upsert_conversation(&Conversation {
-            id: conv_id.clone(),
-            kind: conv_kind,
-            title,
-            peer_pubkey: peer_pk,
-            peer_email,
-            members: inc.to_emails.clone(),
-            last_message: String::new(),
-            last_time: 0,
-            unread_count: 0,
-            preferred_route: RoutePreference::Auto,
-        });
+        // 已存在的会话保持用户设定（通道偏好/成员/绑定邮箱）不被来信覆盖，只新建缺失会话
+        let existing = st.get_conversation(&conv_id).ok().flatten();
+        match existing {
+            Some(ref ex) => {
+                if ex.peer_email.is_none() && peer_email.is_some() {
+                    let mut patched = ex.clone();
+                    patched.peer_email = peer_email.clone();
+                    let _ = st.upsert_conversation(&patched);
+                }
+            }
+            None => {
+                let members = if conv_kind == ConversationKind::Group {
+                    let mut m: Vec<String> = inc
+                        .to_emails
+                        .iter()
+                        .chain(std::iter::once(&inc.from_email))
+                        .filter(|e| **e != my_email)
+                        .cloned()
+                        .collect();
+                    m.sort();
+                    m.dedup();
+                    m
+                } else {
+                    Vec::new()
+                };
+                let _ = st.upsert_conversation(&Conversation {
+                    id: conv_id.clone(),
+                    kind: conv_kind,
+                    title,
+                    peer_pubkey: peer_pk,
+                    peer_email,
+                    members,
+                    last_message: String::new(),
+                    last_time: 0,
+                    unread_count: 0,
+                    preferred_route: RoutePreference::Auto,
+                });
+            }
+        }
 
         let (att_name, att_path, att_size) = if let Some((name, bytes)) = inc.attachment {
             let sz = bytes.len() as i64;
@@ -1117,6 +1163,7 @@ impl EchoEngine {
                 let st = self.storage.clone();
                 let evs = self.events.clone();
                 let last_smtp = self.last_smtp_sent.clone();
+                let thread_conv_id = conv.id.clone();
                 self.rt.spawn(async move {
                     // QQ 邮箱 SMTP 防反垃圾频控：两次发信至少间隔 1.5s
                     let wait = {
@@ -1137,12 +1184,17 @@ impl EchoEngine {
                     *last_smtp.lock().unwrap() = Some(Instant::now());
 
                     let updated = match res {
-                        Ok(_) => st.lock().unwrap().update_message_status(
-                            &local_id,
-                            MessageStatus::Sent,
-                            TransportKind::Email,
-                            None,
-                        ),
+                        Ok(mid) => {
+                            let guard = st.lock().unwrap();
+                            // 记录 Message-ID → 会话，对方用普通邮箱回信时靠引用头归位
+                            let _ = guard.record_email_thread(&mid, &thread_conv_id, now);
+                            guard.update_message_status(
+                                &local_id,
+                                MessageStatus::Sent,
+                                TransportKind::Email,
+                                None,
+                            )
+                        }
                         Err(e) => st.lock().unwrap().update_message_status(
                             &local_id,
                             MessageStatus::Failed,

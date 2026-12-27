@@ -18,3 +18,8 @@ Thumbs.db
 QQectomy-*.apk
 QQectomy-*.zip
 *.iml
+
+# Android signing keys (never commit)
+*.jks
+*.keystore
+android/key.properties

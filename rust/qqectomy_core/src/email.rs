@@ -7,7 +7,7 @@
 //! - 双方均使用 EchoIM（已有对方公钥）：正文与附件自动使用与 Nostr 同源的 secp256k1 E2EE 加密。
 
 use crate::crypto::{
-    armor_email_e2ee, nip44_conversation_key, parse_pubkey, try_unarmor_email_e2ee,
+    armor_email_e2ee, nip44_conversation_key, parse_pubkey, sha256_hex, try_unarmor_email_e2ee,
     xchacha_decrypt, xchacha_encrypt, EchoKeyPair,
 };
 use crate::models::EmailConfig;
@@ -93,6 +93,62 @@ pub struct IncomingEmail {
     pub encrypted: bool,
     pub timestamp: i64,
     pub attachment: Option<(String, Vec<u8>)>,
+    /// In-Reply-To + References 中的 Message-ID（已归一化），用于把普通邮箱回信归位到原会话。
+    pub reply_refs: Vec<String>,
+    pub subject: String,
+}
+
+/// Message-ID 归一化：去掉尖括号与空白并转小写，保证收发两端可比对。
+pub fn normalize_message_id(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_lowercase()
+}
+
+/// 去掉普通邮箱回信里引用的原文（QQ 邮箱「原始邮件」、Outlook「Original Message」、
+/// Gmail「On ... wrote:」、「在 ... 写道：」、`>` 引用行及被引用的 E2EE 密文块），只留对方新写的内容。
+pub fn strip_quoted_reply(body: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        let norm = line.replace('\u{a0}', " ");
+        let t = norm.trim();
+        let is_separator = (t.starts_with("---") || t.starts_with("___"))
+            && (t.contains("原始邮件") || t.contains("Original") || t.contains("回复的原邮件"));
+        let is_wrote = (t.starts_with("On ") && t.ends_with("wrote:"))
+            || (t.starts_with('在') && (t.ends_with("写道：") || t.ends_with("写道:")));
+        if is_separator || is_wrote || t.starts_with("-----BEGIN QQECTOMY-E2EE-----") {
+            break;
+        }
+        if t.starts_with('>') {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
+fn collect_message_ids(v: &MpHeaderValue<'_>, out: &mut Vec<String>) {
+    match v {
+        MpHeaderValue::Text(t) => {
+            for part in t.split_whitespace() {
+                let n = normalize_message_id(part);
+                if !n.is_empty() {
+                    out.push(n);
+                }
+            }
+        }
+        MpHeaderValue::TextList(list) => {
+            for t in list {
+                let n = normalize_message_id(t);
+                if !n.is_empty() {
+                    out.push(n);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// 根据 SMTP/IMAP 主机推断常见邮箱默认域名（目前针对 QQ 邮箱纯数字账号自动补全）。
@@ -216,7 +272,24 @@ pub async fn send_email(
 
     let default_dom = default_domain_for_host(smtp_host);
     let (from_addr, from_mb) = parse_mailbox(&cfg.email, default_dom, "发件人邮箱")?;
+    // 显式生成 Message-ID，便于对方用普通邮箱回信时靠 In-Reply-To/References 归位到原会话
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let mid_domain = from_addr.rsplit('@').next().unwrap_or("qqectomy.local");
+    let mid_seed = format!(
+        "{nanos}:{}:{}:{}",
+        my_keys.pubkey_hex(),
+        req.recipients.join(","),
+        req.body.len()
+    );
+    let raw_message_id = format!(
+        "<qqectomy.{}@{mid_domain}>",
+        &sha256_hex(mid_seed.as_bytes())[..32]
+    );
     let mut builder = LettreMessage::builder()
+        .message_id(Some(raw_message_id.clone()))
         .from(from_mb)
         .subject(req.subject)
         .header(XEchoChat("1".to_string()))
@@ -267,11 +340,7 @@ pub async fn send_email(
             .map_err(|e| EmailError::Smtp(e.to_string()))?
     };
 
-    let msg_id = message
-        .headers()
-        .get_raw("Message-ID")
-        .unwrap_or_default()
-        .to_string();
+    let msg_id = normalize_message_id(&raw_message_id);
 
     let tls_params = TlsParameters::new(smtp_host.to_string())
         .map_err(|e| EmailError::Net(e.to_string()))?;
@@ -398,6 +467,22 @@ pub fn parse_incoming_mime(
             }
         }
     }
+    // 普通邮箱客户端的回信：去掉引用原文，只保留对方新写的内容
+    if !encrypted {
+        let stripped = strip_quoted_reply(&final_body);
+        if !stripped.is_empty() {
+            final_body = stripped;
+        }
+    }
+
+    let mut reply_refs = Vec::new();
+    if let Some(v) = msg.header("In-Reply-To") {
+        collect_message_ids(v, &mut reply_refs);
+    }
+    if let Some(v) = msg.header("References") {
+        collect_message_ids(v, &mut reply_refs);
+    }
+    let subject = msg.subject().map(|s| s.to_string()).unwrap_or_default();
 
     let mut attachment: Option<(String, Vec<u8>)> = None;
     if let Some(att) = msg.attachments().next() {
@@ -442,6 +527,8 @@ pub fn parse_incoming_mime(
         encrypted,
         timestamp,
         attachment,
+        reply_refs,
+        subject,
     })
 }
 
@@ -717,5 +804,47 @@ Content-Type: text/plain; charset=utf-8\r\n\
 
         let err = parse_mailbox("not-an-email", None, "发件人").unwrap_err();
         assert!(err.to_string().contains("not-an-email"));
+    }
+
+    #[test]
+    fn plain_mail_client_reply_is_threaded_and_unquoted() {
+        let me = EchoKeyPair::generate();
+        // 模拟 QQ 邮箱网页端普通回信：无 X-Echo-* 头、发件地址为 foxmail 别名、带引用原文
+        let raw = "From: =?UTF-8?B?5bCP546L?= <xiaowang@foxmail.com>\r\n\
+To: me@qq.com\r\n\
+Subject: Re: [QQectomy] 小王\r\n\
+Message-ID: <reply-001@foxmail.com>\r\n\
+In-Reply-To: <qqectomy.abc123@qq.com>\r\n\
+References: <qqectomy.first@qq.com> <qqectomy.abc123@qq.com>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+收到啦，晚上见\r\n\
+\r\n\
+------------------\u{a0}原始邮件\u{a0}------------------\r\n\
+发件人: me@qq.com\r\n\
+你好\r\n";
+        let inc = parse_incoming_mime(20, raw.as_bytes(), &me).unwrap();
+        assert!(!inc.is_echo_chat);
+        assert_eq!(inc.from_email, "xiaowang@foxmail.com");
+        assert_eq!(inc.body, "收到啦，晚上见");
+        assert!(inc.reply_refs.contains(&"qqectomy.abc123@qq.com".to_string()));
+        assert!(inc.reply_refs.contains(&"qqectomy.first@qq.com".to_string()));
+        assert!(inc.subject.contains("[QQectomy]"));
+    }
+
+    #[test]
+    fn quote_stripper_handles_common_clients() {
+        assert_eq!(
+            strip_quoted_reply("好的\n\n在 2026年12月27日 16:00，me@qq.com 写道：\n> 你好"),
+            "好的"
+        );
+        assert_eq!(
+            strip_quoted_reply("OK\nOn Sat, Dec 27, 2026 at 4 PM <me@qq.com> wrote:\n> hi"),
+            "OK"
+        );
+        assert_eq!(
+            strip_quoted_reply("收到\n-----BEGIN QQECTOMY-E2EE-----\nxxx"),
+            "收到"
+        );
     }
 }

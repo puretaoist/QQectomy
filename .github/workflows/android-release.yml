@@ -27,8 +27,8 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust (nightly)
+        uses: dtolnay/rust-toolchain@nightly
 
       - name: Cache Cargo (host)
         uses: Swatinem/rust-cache@v2
@@ -96,8 +96,8 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK_DIR"
 
-      - name: Setup Rust (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust nightly (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@nightly
         with:
           targets: aarch64-linux-android
 
@@ -128,12 +128,29 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Decode Android Release Keystore (from GitHub Secrets)
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/release-keystore.jks
+          echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/android/app/release-keystore.jks" >> "$GITHUB_ENV"
+          echo "Release keystore decoded successfully."
+
       - name: Build Flutter Android arm64 Release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           flutter pub get
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
           ls -lh QQectomy-arm64-release.apk
+
+      - name: Cleanup Temporary Keystore
+        if: always()
+        run: rm -f android/app/release-keystore.jks
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -167,8 +184,8 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup Rust (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust nightly (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@nightly
 
       - name: Cache Cargo (Windows)
         uses: Swatinem/rust-cache@v2
