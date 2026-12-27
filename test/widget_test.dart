@@ -5,6 +5,7 @@ import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
+import 'package:qqectomy/ui/pages/my_profile_page.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
 
@@ -95,5 +96,48 @@ void main() {
     await tester.tap(find.text('我的'));
     await tester.pumpAndSettle();
     expect(find.text('我的 Nostr 名片（扫码加我）'), findsOneWidget);
+    final profileScroll = find
+        .descendant(
+          of: find.byType(MyProfilePage),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      find.text('只导出账号密钥（nsec）'),
+      240,
+      scrollable: profileScroll,
+    );
+    expect(find.text('只导出账号密钥（nsec）'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('导出完整加密备份（.qqebackup）'),
+      240,
+      scrollable: profileScroll,
+    );
+    expect(find.text('导出完整加密备份（.qqebackup）'), findsOneWidget);
+
+    // 7. 验证显式导出私钥、多账号创建切换、应用锁 PIN 与备份预览
+    await expectLater(
+      ctrl.exportNsec(confirm: false),
+      throwsA(isA<EchoCoreException>()),
+    );
+    final nsec = await ctrl.exportNsec(confirm: true);
+    expect(nsec.startsWith('nsec1'), isTrue);
+
+    final firstPk = ctrl.identity!.pubkeyHex;
+    await ctrl.createAccount(displayName: '工作小号', localNote: '测试隔离');
+    expect(ctrl.accounts.length, 2);
+    expect(ctrl.identity!.displayName, '工作小号');
+    await ctrl.switchAccount(firstPk);
+    expect(ctrl.identity!.pubkeyHex, firstPk);
+
+    await ctrl.setAppLockPin('135790');
+    expect(ctrl.appLockEnabled, isTrue);
+    expect(await ctrl.unlockAppWithPin('000000'), isFalse);
+    expect(await ctrl.unlockAppWithPin('135790'), isTrue);
+    await ctrl.clearAppLockPin('135790');
+    expect(ctrl.appLockEnabled, isFalse);
+
+    final bak = await ctrl.exportAccountBackup(passphrase: 'Strong#Pass1');
+    expect(bak.version, 1);
   });
 }

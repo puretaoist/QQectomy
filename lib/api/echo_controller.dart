@@ -48,6 +48,12 @@ class EchoController extends ChangeNotifier {
   bool initialized = false;
   String? bootError;
   EchoIdentity? identity;
+  List<EchoAccountSummary> accounts = const <EchoAccountSummary>[];
+  String vaultMode = '';
+  String vaultNotice = '';
+  bool appLockEnabled = false;
+  bool appLocked = false;
+  void Function(String accountDir)? onAccountDirectoryChanged;
   List<EchoConversation> conversations = const <EchoConversation>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
@@ -89,6 +95,7 @@ class EchoController extends ChangeNotifier {
     try {
       await client.init(dataDir);
       await _reloadCoreState();
+      appLocked = appLockEnabled;
       initialized = true;
       bootError = null;
       _pollTimer?.cancel();
@@ -105,6 +112,28 @@ class EchoController extends ChangeNotifier {
   Future<void> _reloadCoreState() async {
     final idRaw = await client.command('get_identity');
     identity = EchoIdentity.fromJson(idRaw as Map<String, dynamic>);
+    vaultMode = identity!.vaultMode;
+    vaultNotice = identity!.vaultNotice;
+    appLockEnabled = identity!.appLockEnabled;
+    if (identity!.accountDir.isNotEmpty) {
+      onAccountDirectoryChanged?.call(identity!.accountDir);
+    }
+
+    final accRaw = (await client.command('list_accounts')) as Map<String, dynamic>;
+    final rawList = (accRaw['accounts'] as List<dynamic>?) ?? const <dynamic>[];
+    accounts = rawList
+        .whereType<Map<String, dynamic>>()
+        .map(EchoAccountSummary.fromJson)
+        .toList(growable: false);
+    if (accRaw['vault_mode'] is String) {
+      vaultMode = accRaw['vault_mode'] as String;
+    }
+    if (accRaw['vault_notice'] is String) {
+      vaultNotice = accRaw['vault_notice'] as String;
+    }
+    if (accRaw['app_lock_enabled'] is bool) {
+      appLockEnabled = accRaw['app_lock_enabled'] as bool;
+    }
 
     final convRaw = (await client.command('list_conversations')) as List<dynamic>;
     conversations = convRaw
@@ -178,6 +207,11 @@ class EchoController extends ChangeNotifier {
           } else {
             _transfers.remove(prog.transferId);
           }
+          dirty = true;
+        case 'account_switched':
+          _messages.clear();
+          _transfers.clear();
+          await _reloadCoreState();
           dirty = true;
       }
     }
@@ -352,9 +386,165 @@ class EchoController extends ChangeNotifier {
   }
 
   Future<void> importNsec(String nsec) async {
-    await client.command('import_nsec', <String, dynamic>{'nsec': nsec});
+    await importAccount(nsec: nsec);
+  }
+
+  /// 显式二次确认导出私钥（普通 `get_identity` 永不返回 `nsec`）。
+  Future<String> exportNsec({required bool confirm, String? pin}) async {
+    final raw =
+        (await client.command('export_nsec', <String, dynamic>{
+              'confirm': confirm,
+              if (pin != null) 'pin': pin,
+            }))
+            as Map<String, dynamic>;
+    return (raw['nsec'] ?? '').toString();
+  }
+
+  Future<void> createAccount({
+    required String displayName,
+    String localNote = '',
+  }) async {
+    await client.command('create_account', <String, dynamic>{
+      'display_name': displayName,
+      'local_note': localNote,
+    });
+    _messages.clear();
+    _transfers.clear();
     await _reloadCoreState();
     notifyListeners();
+  }
+
+  Future<void> importAccount({
+    required String nsec,
+    String? displayName,
+    String? localNote,
+    bool switchImmediately = true,
+  }) async {
+    await client.command('import_account', <String, dynamic>{
+      'nsec': nsec.trim(),
+      if (displayName != null && displayName.trim().isNotEmpty)
+        'display_name': displayName.trim(),
+      if (localNote != null && localNote.trim().isNotEmpty)
+        'local_note': localNote.trim(),
+      'switch_immediately': switchImmediately,
+    });
+    _messages.clear();
+    _transfers.clear();
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> switchAccount(String pubkeyHex) async {
+    await client.command('switch_account', <String, dynamic>{
+      'pubkey_hex': pubkeyHex,
+    });
+    _messages.clear();
+    _transfers.clear();
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> updateAccountNote(String pubkeyHex, String localNote) async {
+    await client.command('update_account_note', <String, dynamic>{
+      'pubkey_hex': pubkeyHex,
+      'local_note': localNote,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> deleteAccount({
+    required String pubkeyHex,
+    required String confirmNpubPrefix,
+  }) async {
+    await client.command('delete_account', <String, dynamic>{
+      'pubkey_hex': pubkeyHex,
+      'confirm_npub_prefix': confirmNpubPrefix,
+    });
+    _messages.clear();
+    _transfers.clear();
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> setAppLockPin(String pin) async {
+    await client.command('set_app_lock_pin', <String, dynamic>{'pin': pin});
+    appLockEnabled = true;
+    appLocked = false;
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearAppLockPin(String currentPin) async {
+    await client.command('clear_app_lock_pin', <String, dynamic>{
+      'current_pin': currentPin,
+    });
+    appLockEnabled = false;
+    appLocked = false;
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<bool> unlockAppWithPin(String pin) async {
+    final raw =
+        (await client.command('verify_app_lock_pin', <String, dynamic>{
+              'pin': pin,
+            }))
+            as Map<String, dynamic>;
+    final ok = (raw['verified'] as bool?) ?? false;
+    if (ok) {
+      appLocked = false;
+      notifyListeners();
+    }
+    return ok;
+  }
+
+  Future<EchoBackupPreview> exportAccountBackup({
+    required String passphrase,
+    bool includeMedia = true,
+    String? outPath,
+  }) async {
+    final raw =
+        (await client.command('export_account_backup', <String, dynamic>{
+              'passphrase': passphrase,
+              'include_media': includeMedia,
+              if (outPath != null && outPath.trim().isNotEmpty)
+                'out_path': outPath.trim(),
+            }))
+            as Map<String, dynamic>;
+    return EchoBackupPreview.fromJson(raw);
+  }
+
+  Future<EchoBackupPreview> previewAccountBackup(String filePath) async {
+    final raw =
+        (await client.command('preview_account_backup', <String, dynamic>{
+              'file_path': filePath,
+            }))
+            as Map<String, dynamic>;
+    return EchoBackupPreview.fromJson(raw);
+  }
+
+  Future<void> importAccountBackup({
+    required String filePath,
+    required String passphrase,
+    bool overwriteExisting = false,
+    bool switchImmediately = true,
+  }) async {
+    await client.command('import_account_backup', <String, dynamic>{
+      'file_path': filePath,
+      'passphrase': passphrase,
+      'overwrite_existing': overwriteExisting,
+      'switch_immediately': switchImmediately,
+    });
+    _messages.clear();
+    _transfers.clear();
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<String?> pickBackupFilePath() async {
+    final info = await pickAttachment();
+    return info?.path;
   }
 
   Future<void> addRelay(String url) async {

@@ -265,6 +265,60 @@ impl Storage {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM kv_meta WHERE k = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn list_contacts(&self) -> Result<Vec<Contact>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, pubkey_hex, npub, email, updated_at FROM contacts ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Contact {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                pubkey_hex: r.get(2)?,
+                npub: r.get(3)?,
+                email: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, conversation_id, sender_id, sender_name, body,
+                    transport, encrypted, outgoing, status, created_at,
+                    attachment_name, attachment_path, attachment_size, error, fallback_reason
+             FROM messages ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_message)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_media_blobs(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sha256, file_name FROM media_blobs ORDER BY last_used_at DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn load_email_config(&self) -> Result<EmailConfig, StorageError> {
         match self.get_meta("email_config")? {
             Some(raw) => Ok(serde_json::from_str(&raw)?),

@@ -126,8 +126,21 @@ class NativeEchoCoreClient implements EchoCoreClient {
 /// 内存态客户端：供 `flutter test` 或无原生 `.so` 预览使用。
 class InMemoryEchoCoreClient implements EchoCoreClient {
   String _displayName = '我';
+  String _activePk = '11' * 32;
+  String _activeNpub = 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtest';
   String _nostrProxy = '';
   bool _p2pEnabled = false;
+  String? _appLockPin;
+  final List<Map<String, dynamic>> _accounts = <Map<String, dynamic>>[
+    <String, dynamic>{
+      'pubkey_hex': '11' * 32,
+      'npub': 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtest',
+      'display_name': '我',
+      'local_note': '',
+      'created_at': 1700000000,
+      'last_used_at': 1700000000,
+    },
+  ];
   Map<String, dynamic> _emailConfig = <String, dynamic>{
     'enabled': false,
     'email': '',
@@ -166,14 +179,151 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
     final a = args ?? const <String, dynamic>{};
     switch (cmd) {
       case 'get_identity':
+        return _currentIdentity();
+      case 'export_nsec':
+        if (a['confirm'] != true) {
+          throw const EchoCoreException('导出私钥必须经过二次确认');
+        }
+        if (_appLockPin != null && a['pin'] != _appLockPin) {
+          throw const EchoCoreException('应用锁 PIN 校验失败');
+        }
         return <String, dynamic>{
-          'pubkey_hex': '11' * 32,
-          'npub': 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtest',
           'nsec': 'nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtest',
-          'display_name': _displayName,
+          'npub': _activeNpub,
         };
+      case 'list_accounts':
+        return <String, dynamic>{
+          'active_pubkey_hex': _activePk,
+          'accounts': List<Map<String, dynamic>>.from(_accounts),
+          'vault_mode': 'sandbox_encrypted_vault',
+          'vault_hardware_backed': false,
+          'vault_notice': '测试模式本地加密保险箱',
+          'app_lock_enabled': _appLockPin != null,
+        };
+      case 'create_account':
+        final n = ++_seq;
+        final pk = n.toRadixString(16).padLeft(64, '2');
+        final npub = 'npub1account$n${'q' * 40}';
+        final dn = ((a['display_name'] as String?) ?? '').trim();
+        final acc = <String, dynamic>{
+          'pubkey_hex': pk,
+          'npub': npub,
+          'display_name': dn.isEmpty ? '新账号' : dn,
+          'local_note': (a['local_note'] ?? '').toString(),
+          'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'last_used_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        };
+        _accounts.add(acc);
+        _activePk = pk;
+        _activeNpub = npub;
+        _displayName = acc['display_name'] as String;
+        return _currentIdentity();
+      case 'import_account':
+      case 'import_nsec':
+        final n = ++_seq;
+        final pk = n.toRadixString(16).padLeft(64, '3');
+        final npub = 'npub1import$n${'q' * 40}';
+        final dn = ((a['display_name'] as String?) ?? '').trim();
+        final acc = <String, dynamic>{
+          'pubkey_hex': pk,
+          'npub': npub,
+          'display_name': dn.isEmpty ? '导入账号' : dn,
+          'local_note': (a['local_note'] ?? '').toString(),
+          'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'last_used_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        };
+        _accounts.add(acc);
+        _activePk = pk;
+        _activeNpub = npub;
+        _displayName = acc['display_name'] as String;
+        return _currentIdentity();
+      case 'switch_account':
+        final target = _accounts.firstWhere(
+          (e) => e['pubkey_hex'] == a['pubkey_hex'],
+          orElse: () => throw const EchoCoreException('目标账号不存在'),
+        );
+        _activePk = target['pubkey_hex'] as String;
+        _activeNpub = target['npub'] as String;
+        _displayName = target['display_name'] as String;
+        return _currentIdentity();
+      case 'update_account_note':
+        final target = _accounts.firstWhere(
+          (e) => e['pubkey_hex'] == a['pubkey_hex'],
+          orElse: () => throw const EchoCoreException('目标账号不存在'),
+        );
+        target['local_note'] = (a['local_note'] ?? '').toString();
+        return target;
+      case 'delete_account':
+        final pk = (a['pubkey_hex'] ?? '').toString();
+        final confirm = (a['confirm_npub_prefix'] ?? '').toString();
+        final target = _accounts.firstWhere(
+          (e) => e['pubkey_hex'] == pk,
+          orElse: () => throw const EchoCoreException('目标账号不存在'),
+        );
+        if (confirm.length < 12 ||
+            !(target['npub'] as String).startsWith(confirm)) {
+          throw const EchoCoreException('确认标识不匹配');
+        }
+        _accounts.removeWhere((e) => e['pubkey_hex'] == pk);
+        if (_accounts.isNotEmpty) {
+          _activePk = _accounts.first['pubkey_hex'] as String;
+          _activeNpub = _accounts.first['npub'] as String;
+          _displayName = _accounts.first['display_name'] as String;
+        }
+        return <String, dynamic>{
+          'deleted': pk,
+          'active_identity': _currentIdentity(),
+        };
+      case 'set_app_lock_pin':
+        _appLockPin = (a['pin'] ?? '').toString();
+        return <String, dynamic>{'app_lock_enabled': true};
+      case 'clear_app_lock_pin':
+        if (_appLockPin != null && a['current_pin'] != _appLockPin) {
+          throw const EchoCoreException('应用锁 PIN 校验失败');
+        }
+        _appLockPin = null;
+        return <String, dynamic>{'app_lock_enabled': false};
+      case 'verify_app_lock_pin':
+        return <String, dynamic>{
+          'verified': _appLockPin == null || a['pin'] == _appLockPin,
+        };
+      case 'export_account_backup':
+        return <String, dynamic>{
+          'version': 1,
+          'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'pubkey_hex': _activePk,
+          'npub': _activeNpub,
+          'display_name': _displayName,
+          'message_count': _messages.values.fold<int>(0, (s, l) => s + l.length),
+          'conversation_count': _conversations.length,
+          'media_bytes': 0,
+          'includes_media': (a['include_media'] as bool?) ?? true,
+          'conflict_exists': false,
+          'file_path': (a['out_path'] ?? '/tmp/test.qqebackup').toString(),
+        };
+      case 'preview_account_backup':
+        return <String, dynamic>{
+          'version': 1,
+          'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'pubkey_hex': _activePk,
+          'npub': _activeNpub,
+          'display_name': _displayName,
+          'message_count': 1,
+          'conversation_count': 1,
+          'media_bytes': 0,
+          'includes_media': true,
+          'conflict_exists': true,
+          'file_path': (a['file_path'] ?? '').toString(),
+        };
+      case 'import_account_backup':
+        return _currentIdentity();
       case 'set_display_name':
         _displayName = (a['name'] ?? '我').toString();
+        for (final acc in _accounts) {
+          if (acc['pubkey_hex'] == _activePk) {
+            acc['display_name'] = _displayName;
+          }
+        }
         return <String, dynamic>{'display_name': _displayName};
       case 'list_conversations':
         return List<Map<String, dynamic>>.from(_conversations);
@@ -332,6 +482,17 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
         throw EchoCoreException('未知命令: $cmd');
     }
   }
+
+  Map<String, dynamic> _currentIdentity() => <String, dynamic>{
+    'pubkey_hex': _activePk,
+    'npub': _activeNpub,
+    'display_name': _displayName,
+    'local_note': '',
+    'account_dir': '/tmp/echo_test/accounts/$_activePk',
+    'vault_mode': 'sandbox_encrypted_vault',
+    'vault_notice': '测试模式本地加密保险箱',
+    'app_lock_enabled': _appLockPin != null,
+  };
 
   Map<String, dynamic> _buildP2pStatus() {
     final blocked = _nostrProxy.trim().isNotEmpty;

@@ -1,5 +1,7 @@
 //! EchoIM Rust 核心 C-ABI FFI 出口（零 codegen 依赖，适配任意 Flutter/Dart 版本）。
 
+pub mod accounts;
+pub mod backup;
 pub mod crypto;
 pub mod email;
 pub mod engine;
@@ -7,6 +9,7 @@ pub mod models;
 pub mod nostr;
 pub mod p2p;
 pub mod storage;
+pub mod vault;
 
 use crate::engine::EchoEngine;
 use serde_json::json;

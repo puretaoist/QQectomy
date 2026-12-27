@@ -46,13 +46,50 @@ pub enum ConversationKind {
     Group,
 }
 
-/// 本地用户身份（Nostr 公私钥为根身份）。
+/// 本地用户公开身份（`get_identity` 绝不再返回 `nsec` 私钥，私钥仅由显式确认导出接口返回）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {
     pub pubkey_hex: String,
     pub npub: String,
-    pub nsec: String,
     pub display_name: String,
+    #[serde(default)]
+    pub local_note: String,
+    #[serde(default)]
+    pub account_dir: String,
+    #[serde(default)]
+    pub vault_mode: String,
+    #[serde(default)]
+    pub vault_notice: String,
+    #[serde(default)]
+    pub app_lock_enabled: bool,
+}
+
+/// 本地多账号列表条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub pubkey_hex: String,
+    pub npub: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub local_note: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+}
+
+/// `.qqebackup` 加密备份导入前预览信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupPreview {
+    pub version: u32,
+    pub created_at: i64,
+    pub pubkey_hex: String,
+    pub npub: String,
+    pub display_name: String,
+    pub message_count: i64,
+    pub conversation_count: i64,
+    pub media_bytes: u64,
+    pub includes_media: bool,
+    pub conflict_exists: bool,
+    pub file_path: String,
 }
 
 /// 联系人：可同时绑定 Nostr 公钥与邮箱，支持双通道无缝切换。
@@ -260,4 +297,5 @@ pub enum CoreEvent {
     EmailStatusChanged { connected: bool, note: String },
     P2pStatusChanged { status: P2pStatus },
     P2pTransferProgress { progress: P2pTransferProgress },
+    AccountSwitched { pubkey_hex: String, account_dir: String },
 }

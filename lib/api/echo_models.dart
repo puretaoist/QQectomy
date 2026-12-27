@@ -72,22 +72,105 @@ enum MessageStatus {
 class EchoIdentity {
   final String pubkeyHex;
   final String npub;
-  final String nsec;
   final String displayName;
+  final String localNote;
+  final String accountDir;
+  final String vaultMode;
+  final String vaultNotice;
+  final bool appLockEnabled;
 
   const EchoIdentity({
     required this.pubkeyHex,
     required this.npub,
-    required this.nsec,
     required this.displayName,
+    this.localNote = '',
+    this.accountDir = '',
+    this.vaultMode = '',
+    this.vaultNotice = '',
+    this.appLockEnabled = false,
   });
 
   factory EchoIdentity.fromJson(Map<String, dynamic> j) => EchoIdentity(
     pubkeyHex: (j['pubkey_hex'] ?? '') as String,
     npub: (j['npub'] ?? '') as String,
-    nsec: (j['nsec'] ?? '') as String,
     displayName: (j['display_name'] ?? '我') as String,
+    localNote: (j['local_note'] ?? '') as String,
+    accountDir: (j['account_dir'] ?? '') as String,
+    vaultMode: (j['vault_mode'] ?? '') as String,
+    vaultNotice: (j['vault_notice'] ?? '') as String,
+    appLockEnabled: (j['app_lock_enabled'] as bool?) ?? false,
   );
+}
+
+class EchoAccountSummary {
+  final String pubkeyHex;
+  final String npub;
+  final String displayName;
+  final String localNote;
+  final int createdAt;
+  final int lastUsedAt;
+
+  const EchoAccountSummary({
+    required this.pubkeyHex,
+    required this.npub,
+    required this.displayName,
+    this.localNote = '',
+    this.createdAt = 0,
+    this.lastUsedAt = 0,
+  });
+
+  factory EchoAccountSummary.fromJson(Map<String, dynamic> j) =>
+      EchoAccountSummary(
+        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
+        npub: (j['npub'] ?? '') as String,
+        displayName: (j['display_name'] ?? '我') as String,
+        localNote: (j['local_note'] ?? '') as String,
+        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+        lastUsedAt: (j['last_used_at'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class EchoBackupPreview {
+  final int version;
+  final int createdAt;
+  final String pubkeyHex;
+  final String npub;
+  final String displayName;
+  final int messageCount;
+  final int conversationCount;
+  final int mediaBytes;
+  final bool includesMedia;
+  final bool conflictExists;
+  final String filePath;
+
+  const EchoBackupPreview({
+    required this.version,
+    required this.createdAt,
+    required this.pubkeyHex,
+    required this.npub,
+    required this.displayName,
+    required this.messageCount,
+    required this.conversationCount,
+    required this.mediaBytes,
+    required this.includesMedia,
+    required this.conflictExists,
+    required this.filePath,
+  });
+
+  factory EchoBackupPreview.fromJson(Map<String, dynamic> j) =>
+      EchoBackupPreview(
+        version: (j['version'] as num?)?.toInt() ?? 1,
+        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
+        npub: (j['npub'] ?? '') as String,
+        displayName: (j['display_name'] ?? '') as String,
+        messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
+        conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
+        mediaBytes: (j['media_bytes'] as num?)?.toInt() ?? 0,
+        includesMedia: (j['includes_media'] as bool?) ?? false,
+        conflictExists: (j['conflict_exists'] as bool?) ?? false,
+        filePath: (j['file_path'] ?? '') as String,
+      );
 }
 
 class EchoConversation {

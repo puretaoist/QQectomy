@@ -6,15 +6,19 @@
 //! 3. 大图片/视频/普通附件（> 28KB）：`P2P -> Email`（Nostr 仅传加密 manifest/哈希，绝不传文件本体）；
 //! 4. 群聊大文件：优先向当前在线成员尝试 P2P，其余邮箱成员走 Email，不在 Nostr 产生多个大事件。
 
+use crate::accounts::{
+    account_dir, load_registry, migrate_legacy_if_needed, save_registry, AccountsRegistry,
+};
+use crate::backup::{export_account_backup, import_account_backup, preview_account_backup};
 use crate::crypto::{encode_npub, parse_pubkey, sha256_hex, EchoKeyPair};
 use crate::email::{
     default_domain_for_host, fetch_new_emails, parse_mailbox, sanitize_auth_code,
     sanitize_email_address, send_email, IncomingEmail, OutgoingEmail,
 };
 use crate::models::{
-    Contact, ContentDescriptor, ContentKind, Conversation, ConversationKind, CoreEvent,
-    EmailConfig, Identity, Message, MessageStatus, P2pConfig, P2pStatus, P2pTransferProgress,
-    RelayStatus, RoutePreference, StorageStats, TransportKind,
+    AccountSummary, Contact, ContentDescriptor, ContentKind, Conversation, ConversationKind,
+    CoreEvent, EmailConfig, Identity, Message, MessageStatus, P2pConfig, P2pStatus,
+    P2pTransferProgress, RelayStatus, RoutePreference, StorageStats, TransportKind,
 };
 use crate::nostr::{
     build_nip17_gift_wraps_ext, now_unix_secs, unwrap_nip17_gift_wrap, NostrEvent, NostrPool,
@@ -26,6 +30,7 @@ use crate::p2p::{
     NOSTR_SMALL_MEDIA_PREFIX, P2P_SIGNAL_PREFIX, SMALL_MEDIA_NOSTR_LIMIT_BYTES,
 };
 use crate::storage::Storage;
+use crate::vault::{AccountSecrets, SecretVault};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Deserialize;
@@ -263,8 +268,13 @@ pub fn decide_transport(
 
 pub struct EchoEngine {
     rt: Runtime,
+    root_dir: PathBuf,
+    vault: SecretVault,
+    registry: Arc<Mutex<AccountsRegistry>>,
+    active_account_dir: Arc<Mutex<PathBuf>>,
     storage: Arc<Mutex<Storage>>,
     keys: Arc<Mutex<EchoKeyPair>>,
+    secrets: Arc<Mutex<AccountSecrets>>,
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
@@ -275,27 +285,64 @@ pub struct EchoEngine {
 }
 
 impl EchoEngine {
-    pub fn open(data_dir: &Path) -> Result<Self, String> {
-        // 显式安装 rustls ring 加密提供者，避免 Android 多 crate 场景下默认提供者未初始化。
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let storage = Storage::open(data_dir).map_err(|e| e.to_string())?;
+    /// 打开或初始化单个账号隔离目录，返回 `(Storage, EchoKeyPair, AccountSecrets)`。
+    fn open_account_store(
+        vault: &SecretVault,
+        acc_dir: &Path,
+        fallback_kp: Option<EchoKeyPair>,
+        default_display_name: &str,
+    ) -> Result<(Storage, EchoKeyPair, AccountSecrets), String> {
+        fs::create_dir_all(acc_dir).map_err(|e| e.to_string())?;
+        let storage = Storage::open(acc_dir).map_err(|e| e.to_string())?;
 
-        // 加载或生成根身份密钥
-        let keys = match storage.get_meta("secret_hex").map_err(|e| e.to_string())? {
-            Some(hex_sk) => EchoKeyPair::from_secret_str(&hex_sk).map_err(|e| e.to_string())?,
-            None => {
-                let fresh = EchoKeyPair::generate();
-                storage
-                    .set_meta("secret_hex", &fresh.secret_hex())
+        // 优先从加密保险箱读取敏感凭据；兼容极端情况下的旧 SQLite secret_hex 自动迁入保险箱并清理明文
+        let mut sec = match vault
+            .load_account_secrets(acc_dir)
+            .map_err(|e| e.to_string())?
+        {
+            Some(s) if !s.secret_hex.is_empty() => s,
+            _ => {
+                let kp = match fallback_kp {
+                    Some(k) => k,
+                    None => match storage.get_meta("secret_hex").map_err(|e| e.to_string())? {
+                        Some(h) => EchoKeyPair::from_secret_str(&h).map_err(|e| e.to_string())?,
+                        None => EchoKeyPair::generate(),
+                    },
+                };
+                let legacy_email = storage.load_email_config().unwrap_or_default();
+                let fresh_sec = AccountSecrets {
+                    secret_hex: kp.secret_hex(),
+                    email_auth_code: legacy_email.auth_code.clone(),
+                    ..AccountSecrets::default()
+                };
+                vault
+                    .save_account_secrets(acc_dir, &fresh_sec)
                     .map_err(|e| e.to_string())?;
-                storage
-                    .set_meta("display_name", "我")
-                    .map_err(|e| e.to_string())?;
-                fresh
+                // 清理明文敏感字段
+                let _ = storage.delete_meta("secret_hex");
+                if !legacy_email.auth_code.is_empty() {
+                    let scrubbed = EmailConfig {
+                        auth_code: String::new(),
+                        ..legacy_email
+                    };
+                    let _ = storage.save_email_config(&scrubbed);
+                }
+                fresh_sec
             }
         };
 
-        // 首次启动写入默认公共 Relay
+        let kp = EchoKeyPair::from_secret_str(&sec.secret_hex).map_err(|e| e.to_string())?;
+        if storage
+            .get_meta("display_name")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let _ = storage.set_meta("display_name", default_display_name);
+        }
+
+        // 若该账号尚无任何 Relay，自动写入默认国内直连中继
         if storage
             .list_relays()
             .map_err(|e| e.to_string())?
@@ -305,6 +352,74 @@ impl EchoEngine {
                 let _ = storage.upsert_relay(r, true);
             }
         }
+
+        // 防御性清理：若意外存在明文 secret_hex 或 email auth_code，一并迁入保险箱并清除
+        if storage.get_meta("secret_hex").ok().flatten().is_some() {
+            let _ = storage.delete_meta("secret_hex");
+        }
+        if let Ok(em) = storage.load_email_config() {
+            if !em.auth_code.is_empty() {
+                if sec.email_auth_code.is_empty() {
+                    sec.email_auth_code = em.auth_code.clone();
+                    let _ = vault.save_account_secrets(acc_dir, &sec);
+                }
+                let scrubbed = EmailConfig {
+                    auth_code: String::new(),
+                    ..em
+                };
+                let _ = storage.save_email_config(&scrubbed);
+            }
+        }
+
+        Ok((storage, kp, sec))
+    }
+
+    pub fn open(data_dir: &Path) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let vault = SecretVault::open(data_dir).map_err(|e| e.to_string())?;
+
+        // 1. 若存在老版单账号根目录数据，先备份并安全迁移到 accounts/<pubkey>/
+        let mut reg = match migrate_legacy_if_needed(data_dir, &vault)? {
+            Some(r) => r,
+            None => load_registry(data_dir)?.unwrap_or_default(),
+        };
+
+        // 2. 全新安装或注册表为空：自动创建首个隔离账号
+        let (active_dir, storage, keys, secrets) = if reg.accounts.is_empty() {
+            let fresh = EchoKeyPair::generate();
+            let pk = fresh.pubkey_hex();
+            let acc_dir = account_dir(data_dir, &pk);
+            let (st, kp, sec) = Self::open_account_store(&vault, &acc_dir, Some(fresh), "我")?;
+            let now = now_unix_secs();
+            reg.active_pubkey_hex = pk.clone();
+            reg.upsert(AccountSummary {
+                pubkey_hex: pk,
+                npub: kp.npub(),
+                display_name: "我".to_string(),
+                local_note: String::new(),
+                created_at: now,
+                last_used_at: now,
+            });
+            save_registry(data_dir, &reg)?;
+            (acc_dir, st, kp, sec)
+        } else {
+            let active_pk = if reg.find(&reg.active_pubkey_hex).is_some() {
+                reg.active_pubkey_hex.clone()
+            } else {
+                let first = reg.accounts[0].pubkey_hex.clone();
+                reg.active_pubkey_hex = first.clone();
+                let _ = save_registry(data_dir, &reg);
+                first
+            };
+            let dn = reg
+                .find(&active_pk)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| "我".to_string());
+            let acc_dir = account_dir(data_dir, &active_pk);
+            let (st, kp, sec) = Self::open_account_store(&vault, &acc_dir, None, &dn)?;
+            (acc_dir, st, kp, sec)
+        };
 
         // 限制后台工作线程为 2，严格控制移动端内存占用
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -316,6 +431,9 @@ impl EchoEngine {
 
         let storage = Arc::new(Mutex::new(storage));
         let keys = Arc::new(Mutex::new(keys));
+        let secrets = Arc::new(Mutex::new(secrets));
+        let registry = Arc::new(Mutex::new(reg));
+        let active_account_dir = Arc::new(Mutex::new(active_dir));
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
         let nostr_pool = Arc::new(Mutex::new(None));
         let p2p_node = Arc::new(Mutex::new(None));
@@ -325,8 +443,13 @@ impl EchoEngine {
 
         let engine = Self {
             rt,
+            root_dir: data_dir.to_path_buf(),
+            vault,
+            registry,
+            active_account_dir,
             storage,
             keys,
+            secrets,
             events,
             nostr_pool,
             p2p_node,
@@ -343,6 +466,109 @@ impl EchoEngine {
         engine.restart_p2p_node();
         engine.spawn_email_poller();
         Ok(engine)
+    }
+
+    fn load_hydrated_email_config(&self) -> Result<EmailConfig, String> {
+        let mut cfg = self
+            .storage
+            .lock()
+            .unwrap()
+            .load_email_config()
+            .map_err(|e| e.to_string())?;
+        let auth = self.secrets.lock().unwrap().email_auth_code.clone();
+        if !auth.is_empty() {
+            cfg.auth_code = auth;
+        }
+        Ok(cfg)
+    }
+
+    /// 切换到另一个独立账号目录（完整停止旧连接池、换入新库与保险箱、重启 Nostr/P2P）。
+    fn switch_active_account(&self, target_pubkey_hex: &str) -> Result<Identity, String> {
+        let target_summary = {
+            let reg = self.registry.lock().unwrap();
+            reg.find(target_pubkey_hex)
+                .cloned()
+                .ok_or_else(|| "目标账号不存在".to_string())?
+        };
+        let target_dir = account_dir(&self.root_dir, target_pubkey_hex);
+        let (new_st, new_kp, new_sec) =
+            Self::open_account_store(&self.vault, &target_dir, None, &target_summary.display_name)?;
+
+        // 先停止旧账号的网络连接，避免旧账号回调混入新账号存储
+        if let Some(old_p2p) = self.p2p_node.lock().unwrap().take() {
+            old_p2p.shutdown();
+        }
+        if let Some(old_pool) = self.nostr_pool.lock().unwrap().take() {
+            old_pool.shutdown();
+        }
+
+        {
+            *self.storage.lock().unwrap() = new_st;
+            *self.keys.lock().unwrap() = new_kp.clone();
+            *self.secrets.lock().unwrap() = new_sec;
+            *self.active_account_dir.lock().unwrap() = target_dir.clone();
+        }
+
+        {
+            let mut reg = self.registry.lock().unwrap();
+            reg.active_pubkey_hex = target_pubkey_hex.to_string();
+            if let Some(a) = reg
+                .accounts
+                .iter_mut()
+                .find(|a| a.pubkey_hex == target_pubkey_hex)
+            {
+                a.last_used_at = now_unix_secs();
+            }
+            save_registry(&self.root_dir, &reg)?;
+        }
+
+        self.restart_nostr_pool();
+        self.restart_p2p_node();
+        Self::push_event(
+            &self.events,
+            CoreEvent::AccountSwitched {
+                pubkey_hex: target_pubkey_hex.to_string(),
+                account_dir: target_dir.to_string_lossy().to_string(),
+            },
+        );
+        Ok(self.current_public_identity())
+    }
+
+    fn current_public_identity(&self) -> Identity {
+        let kp = self.keys.lock().unwrap().clone();
+        let pk = kp.pubkey_hex();
+        let display_name = self
+            .storage
+            .lock()
+            .unwrap()
+            .get_meta("display_name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "我".to_string());
+        let local_note = self
+            .registry
+            .lock()
+            .unwrap()
+            .find(&pk)
+            .map(|a| a.local_note.clone())
+            .unwrap_or_default();
+        let acc_dir = self
+            .active_account_dir
+            .lock()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let prot = self.vault.protection_info();
+        Identity {
+            pubkey_hex: pk,
+            npub: kp.npub(),
+            display_name,
+            local_note,
+            account_dir: acc_dir,
+            vault_mode: prot.mode,
+            vault_notice: prot.notice,
+            app_lock_enabled: self.vault.is_app_lock_enabled(),
+        }
     }
 
     fn push_event(events: &Arc<Mutex<VecDeque<CoreEvent>>>, ev: CoreEvent) {
@@ -829,15 +1055,21 @@ impl EchoEngine {
     fn spawn_email_poller(&self) {
         let storage = self.storage.clone();
         let keys = self.keys.clone();
+        let secrets = self.secrets.clone();
         let events = self.events.clone();
         self.rt.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(45));
             loop {
                 iv.tick().await;
-                let cfg = match storage.lock().unwrap().load_email_config() {
-                    Ok(c) if c.enabled && !c.email.is_empty() && !c.auth_code.is_empty() => c,
+                let mut cfg = match storage.lock().unwrap().load_email_config() {
+                    Ok(c) if c.enabled && !c.email.is_empty() => c,
                     _ => continue,
                 };
+                let auth = secrets.lock().unwrap().email_auth_code.clone();
+                if auth.is_empty() {
+                    continue;
+                }
+                cfg.auth_code = auth;
                 let kp = keys.lock().unwrap().clone();
                 Self::run_email_sync_once(&storage, &events, &cfg, &kp).await;
             }
@@ -855,6 +1087,8 @@ impl EchoEngine {
                 if new_uid > cfg.last_uid {
                     let mut updated = cfg.clone();
                     updated.last_uid = new_uid;
+                    // 绝不把授权码回写明文到 SQLite
+                    updated.auth_code = String::new();
                     let _ = storage.lock().unwrap().save_email_config(&updated);
                 }
                 for inc in emails {
@@ -1084,34 +1318,289 @@ impl EchoEngine {
     fn dispatch(&self, req: CommandRequest) -> Result<Value, String> {
         match req {
             CommandRequest::GetIdentity => {
+                Ok(serde_json::to_value(self.current_public_identity()).unwrap())
+            }
+            CommandRequest::ExportNsec { confirm, pin } => {
+                if !confirm {
+                    return Err("导出私钥必须经过用户二次确认".to_string());
+                }
+                if self.vault.is_app_lock_enabled() {
+                    let p = pin.as_deref().unwrap_or("");
+                    if !self
+                        .vault
+                        .verify_app_lock_pin(p)
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Err("应用锁 PIN 校验失败，拒绝导出私钥".to_string());
+                    }
+                }
                 let kp = self.keys.lock().unwrap().clone();
-                let name = self
-                    .storage
-                    .lock()
-                    .unwrap()
-                    .get_meta("display_name")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| "我".to_string());
-                Ok(serde_json::to_value(Identity {
-                    pubkey_hex: kp.pubkey_hex(),
-                    npub: kp.npub(),
-                    nsec: kp.nsec(),
-                    display_name: name,
-                })
-                .unwrap())
+                Ok(json!({ "nsec": kp.nsec(), "npub": kp.npub() }))
+            }
+            CommandRequest::ListAccounts => {
+                let reg = self.registry.lock().unwrap().clone();
+                let prot = self.vault.protection_info();
+                Ok(json!({
+                    "active_pubkey_hex": reg.active_pubkey_hex,
+                    "accounts": reg.accounts,
+                    "vault_mode": prot.mode,
+                    "vault_hardware_backed": prot.hardware_backed,
+                    "vault_notice": prot.notice,
+                    "app_lock_enabled": self.vault.is_app_lock_enabled(),
+                }))
+            }
+            CommandRequest::CreateAccount {
+                display_name,
+                local_note,
+            } => {
+                let fresh = EchoKeyPair::generate();
+                let pk = fresh.pubkey_hex();
+                let dn = display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("新账号")
+                    .to_string();
+                let note = local_note.unwrap_or_default().trim().to_string();
+                let acc_dir = account_dir(&self.root_dir, &pk);
+                let _ = Self::open_account_store(&self.vault, &acc_dir, Some(fresh.clone()), &dn)?;
+                let now = now_unix_secs();
+                {
+                    let mut reg = self.registry.lock().unwrap();
+                    reg.upsert(AccountSummary {
+                        pubkey_hex: pk.clone(),
+                        npub: fresh.npub(),
+                        display_name: dn,
+                        local_note: note,
+                        created_at: now,
+                        last_used_at: now,
+                    });
+                    save_registry(&self.root_dir, &reg)?;
+                }
+                let id = self.switch_active_account(&pk)?;
+                Ok(serde_json::to_value(id).unwrap())
+            }
+            CommandRequest::ImportAccount {
+                nsec,
+                display_name,
+                local_note,
+                switch_immediately,
+            } => {
+                // 导入已有 nsec 一律写入独立 accounts/<pubkey>/ 命名空间，绝不覆盖当前账号数据库
+                let new_kp = EchoKeyPair::from_secret_str(&nsec).map_err(|e| e.to_string())?;
+                let pk = new_kp.pubkey_hex();
+                let dn = display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("导入账号")
+                    .to_string();
+                let note = local_note.unwrap_or_default().trim().to_string();
+                let acc_dir = account_dir(&self.root_dir, &pk);
+                let _ = Self::open_account_store(&self.vault, &acc_dir, Some(new_kp.clone()), &dn)?;
+                let now = now_unix_secs();
+                {
+                    let mut reg = self.registry.lock().unwrap();
+                    let existing_note = reg.find(&pk).map(|a| a.local_note.clone());
+                    reg.upsert(AccountSummary {
+                        pubkey_hex: pk.clone(),
+                        npub: new_kp.npub(),
+                        display_name: dn,
+                        local_note: if note.is_empty() {
+                            existing_note.unwrap_or_default()
+                        } else {
+                            note
+                        },
+                        created_at: now,
+                        last_used_at: now,
+                    });
+                    save_registry(&self.root_dir, &reg)?;
+                }
+                if switch_immediately.unwrap_or(true) {
+                    let id = self.switch_active_account(&pk)?;
+                    Ok(serde_json::to_value(id).unwrap())
+                } else {
+                    Ok(json!({ "npub": new_kp.npub(), "pubkey_hex": pk }))
+                }
+            }
+            CommandRequest::SwitchAccount { pubkey_hex } => {
+                let id = self.switch_active_account(pubkey_hex.trim())?;
+                Ok(serde_json::to_value(id).unwrap())
+            }
+            CommandRequest::UpdateAccountNote {
+                pubkey_hex,
+                local_note,
+            } => {
+                let mut reg = self.registry.lock().unwrap();
+                let acc = reg
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.pubkey_hex == pubkey_hex.trim())
+                    .ok_or_else(|| "目标账号不存在".to_string())?;
+                acc.local_note = local_note.trim().to_string();
+                let updated = acc.clone();
+                save_registry(&self.root_dir, &reg)?;
+                Ok(serde_json::to_value(updated).unwrap())
+            }
+            CommandRequest::DeleteAccount {
+                pubkey_hex,
+                confirm_npub_prefix,
+            } => {
+                let pk = pubkey_hex.trim().to_string();
+                let target = {
+                    let reg = self.registry.lock().unwrap();
+                    reg.find(&pk)
+                        .cloned()
+                        .ok_or_else(|| "目标账号不存在".to_string())?
+                };
+                let confirm = confirm_npub_prefix.trim();
+                let required_prefix: String = target.npub.chars().take(12).collect();
+                if confirm.len() < 12 || !target.npub.starts_with(confirm) {
+                    return Err(format!(
+                        "确认标识不匹配：请输入该账号 npub 前缀（至少 12 位，如 {required_prefix}）"
+                    ));
+                }
+
+                let deleting_active = {
+                    let reg = self.registry.lock().unwrap();
+                    reg.active_pubkey_hex == pk
+                };
+
+                // 若删除当前活跃账号，先切换到其余账号或新建一个空白账号，释放 SQLite 文件句柄后再删目录
+                if deleting_active {
+                    let next_pk = {
+                        let reg = self.registry.lock().unwrap();
+                        reg.accounts
+                            .iter()
+                            .find(|a| a.pubkey_hex != pk)
+                            .map(|a| a.pubkey_hex.clone())
+                    };
+                    if let Some(other) = next_pk {
+                        self.switch_active_account(&other)?;
+                    } else {
+                        let fresh = EchoKeyPair::generate();
+                        let fpk = fresh.pubkey_hex();
+                        let fdir = account_dir(&self.root_dir, &fpk);
+                        let _ = Self::open_account_store(&self.vault, &fdir, Some(fresh.clone()), "我")?;
+                        let now = now_unix_secs();
+                        {
+                            let mut reg = self.registry.lock().unwrap();
+                            reg.upsert(AccountSummary {
+                                pubkey_hex: fpk.clone(),
+                                npub: fresh.npub(),
+                                display_name: "我".to_string(),
+                                local_note: String::new(),
+                                created_at: now,
+                                last_used_at: now,
+                            });
+                            save_registry(&self.root_dir, &reg)?;
+                        }
+                        self.switch_active_account(&fpk)?;
+                    }
+                }
+
+                {
+                    let mut reg = self.registry.lock().unwrap();
+                    reg.remove(&pk);
+                    save_registry(&self.root_dir, &reg)?;
+                }
+                let del_dir = account_dir(&self.root_dir, &pk);
+                let _ = fs::remove_dir_all(&del_dir);
+                Ok(json!({ "deleted": pk, "active_identity": self.current_public_identity() }))
+            }
+            CommandRequest::SetAppLockPin { pin } => {
+                self.vault.set_app_lock_pin(&pin).map_err(|e| e.to_string())?;
+                Ok(json!({ "app_lock_enabled": true }))
+            }
+            CommandRequest::ClearAppLockPin { current_pin } => {
+                self.vault
+                    .clear_app_lock_pin(&current_pin)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "app_lock_enabled": false }))
+            }
+            CommandRequest::VerifyAppLockPin { pin } => {
+                let ok = self
+                    .vault
+                    .verify_app_lock_pin(&pin)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "verified": ok }))
+            }
+            CommandRequest::ExportAccountBackup {
+                passphrase,
+                include_media,
+                out_path,
+            } => {
+                let kp = self.keys.lock().unwrap().clone();
+                let sec = self.secrets.lock().unwrap().clone();
+                let acc_dir = self.active_account_dir.lock().unwrap().clone();
+                let id = self.current_public_identity();
+                let target_path = match out_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(p) => PathBuf::from(p),
+                    None => {
+                        let short: String = id.npub.chars().take(12).collect();
+                        self.root_dir
+                            .join("backups")
+                            .join(format!("qqectomy_{short}_{}.qqebackup", now_unix_secs()))
+                    }
+                };
+                let st = self.storage.lock().unwrap();
+                let preview = export_account_backup(
+                    &acc_dir,
+                    &st,
+                    &sec,
+                    &kp,
+                    &id.display_name,
+                    &id.local_note,
+                    include_media.unwrap_or(true),
+                    &passphrase,
+                    &target_path,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(preview).unwrap())
+            }
+            CommandRequest::PreviewAccountBackup { file_path } => {
+                let reg = self.registry.lock().unwrap();
+                let preview = preview_account_backup(Path::new(file_path.trim()), &reg)
+                    .map_err(|e| e.to_string())?;
+                Ok(serde_json::to_value(preview).unwrap())
+            }
+            CommandRequest::ImportAccountBackup {
+                file_path,
+                passphrase,
+                overwrite_existing,
+                switch_immediately,
+            } => {
+                let summary = {
+                    let mut reg = self.registry.lock().unwrap();
+                    import_account_backup(
+                        &self.root_dir,
+                        &self.vault,
+                        &mut reg,
+                        Path::new(file_path.trim()),
+                        &passphrase,
+                        overwrite_existing.unwrap_or(false),
+                    )
+                    .map_err(|e| e.to_string())?
+                };
+                if switch_immediately.unwrap_or(true) {
+                    let id = self.switch_active_account(&summary.pubkey_hex)?;
+                    Ok(serde_json::to_value(id).unwrap())
+                } else {
+                    Ok(serde_json::to_value(summary).unwrap())
+                }
             }
             CommandRequest::ImportNsec { nsec } => {
-                let new_kp = EchoKeyPair::from_secret_str(&nsec).map_err(|e| e.to_string())?;
-                self.storage
-                    .lock()
-                    .unwrap()
-                    .set_meta("secret_hex", &new_kp.secret_hex())
-                    .map_err(|e| e.to_string())?;
-                *self.keys.lock().unwrap() = new_kp.clone();
-                self.restart_nostr_pool();
-                self.restart_p2p_node();
-                Ok(json!({ "npub": new_kp.npub(), "pubkey_hex": new_kp.pubkey_hex() }))
+                // 兼容旧调用：重定向为独立账号导入并切换，绝不覆盖当前数据库
+                self.dispatch(CommandRequest::ImportAccount {
+                    nsec,
+                    display_name: None,
+                    local_note: None,
+                    switch_immediately: Some(true),
+                })
             }
             CommandRequest::SetDisplayName { name } => {
                 let n = name.trim();
@@ -1123,6 +1612,14 @@ impl EchoEngine {
                     .unwrap()
                     .set_meta("display_name", n)
                     .map_err(|e| e.to_string())?;
+                let pk = self.keys.lock().unwrap().pubkey_hex();
+                {
+                    let mut reg = self.registry.lock().unwrap();
+                    if let Some(a) = reg.accounts.iter_mut().find(|a| a.pubkey_hex == pk) {
+                        a.display_name = n.to_string();
+                    }
+                    let _ = save_registry(&self.root_dir, &reg);
+                }
                 Ok(json!({ "display_name": n }))
             }
             CommandRequest::ListConversations => {
@@ -1450,12 +1947,7 @@ impl EchoEngine {
                 Ok(json!({ "relays": DEFAULT_RELAYS }))
             }
             CommandRequest::GetEmailConfig => {
-                let cfg = self
-                    .storage
-                    .lock()
-                    .unwrap()
-                    .load_email_config()
-                    .map_err(|e| e.to_string())?;
+                let cfg = self.load_hydrated_email_config()?;
                 Ok(serde_json::to_value(cfg).unwrap())
             }
             CommandRequest::SaveEmailConfig { mut config } => {
@@ -1470,20 +1962,28 @@ impl EchoEngine {
                     parse_mailbox(&config.email, dom, "发件人邮箱")
                         .map_err(|e| e.to_string())?;
                 }
+                // 授权码只写入加密保险箱，SQLite 中存空字符串防止明文落盘
+                {
+                    let mut sec = self.secrets.lock().unwrap();
+                    sec.email_auth_code = config.auth_code.clone();
+                    let acc_dir = self.active_account_dir.lock().unwrap().clone();
+                    self.vault
+                        .save_account_secrets(&acc_dir, &sec)
+                        .map_err(|e| e.to_string())?;
+                }
+                let scrubbed = EmailConfig {
+                    auth_code: String::new(),
+                    ..config.clone()
+                };
                 self.storage
                     .lock()
                     .unwrap()
-                    .save_email_config(&config)
+                    .save_email_config(&scrubbed)
                     .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_value(config).unwrap())
             }
             CommandRequest::SyncEmailNow => {
-                let cfg = self
-                    .storage
-                    .lock()
-                    .unwrap()
-                    .load_email_config()
-                    .map_err(|e| e.to_string())?;
+                let cfg = self.load_hydrated_email_config()?;
                 if !cfg.enabled {
                     return Err("邮箱兜底通道尚未启用".to_string());
                 }
@@ -1543,7 +2043,11 @@ impl EchoEngine {
                 .get_conversation(&conversation_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "会话不存在".to_string())?;
-            let cfg = st.load_email_config().map_err(|e| e.to_string())?;
+            let mut cfg = st.load_email_config().map_err(|e| e.to_string())?;
+            let auth = self.secrets.lock().unwrap().email_auth_code.clone();
+            if !auth.is_empty() {
+                cfg.auth_code = auth;
+            }
             let dn = st
                 .get_meta("display_name")
                 .ok()
@@ -2191,6 +2695,55 @@ impl EchoEngine {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum CommandRequest {
     GetIdentity,
+    ExportNsec {
+        confirm: bool,
+        pin: Option<String>,
+    },
+    ListAccounts,
+    CreateAccount {
+        display_name: Option<String>,
+        local_note: Option<String>,
+    },
+    ImportAccount {
+        nsec: String,
+        display_name: Option<String>,
+        local_note: Option<String>,
+        switch_immediately: Option<bool>,
+    },
+    SwitchAccount {
+        pubkey_hex: String,
+    },
+    UpdateAccountNote {
+        pubkey_hex: String,
+        local_note: String,
+    },
+    DeleteAccount {
+        pubkey_hex: String,
+        confirm_npub_prefix: String,
+    },
+    SetAppLockPin {
+        pin: String,
+    },
+    ClearAppLockPin {
+        current_pin: String,
+    },
+    VerifyAppLockPin {
+        pin: String,
+    },
+    ExportAccountBackup {
+        passphrase: String,
+        include_media: Option<bool>,
+        out_path: Option<String>,
+    },
+    PreviewAccountBackup {
+        file_path: String,
+    },
+    ImportAccountBackup {
+        file_path: String,
+        passphrase: String,
+        overwrite_existing: Option<bool>,
+        switch_immediately: Option<bool>,
+    },
     ImportNsec {
         nsec: String,
     },
@@ -2390,5 +2943,77 @@ mod tests {
         .unwrap();
         assert_eq!(p_force_mail.primary, TransportKind::Email);
         assert_eq!(p_force_mail.fallback, None);
+    }
+
+    #[test]
+    fn multi_account_isolation_and_no_nsec_in_get_identity() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("qqectomy_eng_multi_{nanos}"));
+        let eng = EchoEngine::open(&root).unwrap();
+
+        // 1. get_identity 不得返回 nsec
+        let id_resp = eng.handle_command(r#"{"cmd":"get_identity"}"#);
+        assert_eq!(id_resp["ok"], true);
+        assert!(id_resp["data"].get("nsec").is_none());
+        let pk_a = id_resp["data"]["pubkey_hex"].as_str().unwrap().to_string();
+
+        // 2. 显式导出必须 confirm=true
+        assert_eq!(
+            eng.handle_command(r#"{"cmd":"export_nsec","confirm":false}"#)["ok"],
+            false
+        );
+        let exp = eng.handle_command(r#"{"cmd":"export_nsec","confirm":true}"#);
+        assert_eq!(exp["ok"], true);
+        assert!(exp["data"]["nsec"].as_str().unwrap().starts_with("nsec1"));
+
+        // 3. 在账号 A 中创建联系人与设置昵称
+        let _ = eng.handle_command(r#"{"cmd":"set_display_name","name":"账号A"}"#);
+        let _ = eng.handle_command(&format!(
+            r#"{{"cmd":"upsert_direct_chat","name":"好友A","npub_or_hex":"{}"}}"#,
+            "aa".repeat(32)
+        ));
+        assert_eq!(
+            eng.handle_command(r#"{"cmd":"list_conversations"}"#)["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 4. 新建账号 B 并自动切换：账号 A 的联系人、昵称完全隔离
+        let create_b = eng.handle_command(
+            r#"{"cmd":"create_account","display_name":"账号B","local_note":"备用号"}"#,
+        );
+        assert_eq!(create_b["ok"], true);
+        let pk_b = create_b["data"]["pubkey_hex"].as_str().unwrap().to_string();
+        assert_ne!(pk_a, pk_b);
+        assert_eq!(create_b["data"]["display_name"], "账号B");
+        assert_eq!(
+            eng.handle_command(r#"{"cmd":"list_conversations"}"#)["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 5. 切回账号 A：原联系人与昵称完整恢复
+        let sw = eng.handle_command(&format!(
+            r#"{{"cmd":"switch_account","pubkey_hex":"{pk_a}"}}"#
+        ));
+        assert_eq!(sw["ok"], true);
+        assert_eq!(sw["data"]["display_name"], "账号A");
+        assert_eq!(
+            eng.handle_command(r#"{"cmd":"list_conversations"}"#)["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        eng.shutdown();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -28,8 +28,12 @@ class _EchoAppState extends ConsumerState<EchoApp> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final dir = await getApplicationDocumentsDirectory();
       final coreDir = '${dir.path}/qqectomy_core';
+      final ctrl = ref.read(echoControllerProvider);
+      ctrl.onAccountDirectoryChanged = (accountDir) {
+        ref.read(uiPrefsProvider.notifier).bindDirectory(accountDir);
+      };
       await ref.read(uiPrefsProvider.notifier).bindDirectory(coreDir);
-      await ref.read(echoControllerProvider).bootstrap(coreDir);
+      await ctrl.bootstrap(coreDir);
     });
   }
 
@@ -37,6 +41,7 @@ class _EchoAppState extends ConsumerState<EchoApp> {
   Widget build(BuildContext context) {
     final palette = applyThemePalette(ref);
     final prefs = ref.watch(uiPrefsProvider);
+    final ctrl = ref.watch(echoControllerProvider);
 
     return MaterialApp(
       title: 'QQectomy',
@@ -49,7 +54,91 @@ class _EchoAppState extends ConsumerState<EchoApp> {
           child: child ?? const SizedBox.shrink(),
         );
       },
-      home: const HomeShell(),
+      home: ctrl.appLocked ? const _AppLockScreen() : const HomeShell(),
     );
   }
+}
+
+class _AppLockScreen extends ConsumerStatefulWidget {
+  const _AppLockScreen();
+
+  @override
+  ConsumerState<_AppLockScreen> createState() => _AppLockScreenState();
+}
+
+class _AppLockScreenState extends ConsumerState<_AppLockScreen> {
+  final TextEditingController _pinCtl = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _pinCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _unlock() async {
+    final ok = await ref
+        .read(echoControllerProvider)
+        .unlockAppWithPin(_pinCtl.text);
+    if (!ok && mounted) {
+      setState(() => _error = 'PIN 不正确，请重试');
+      _pinCtl.clear();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: TelegramColors.bgApp,
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 320),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.lock_rounded, size: 52, color: TelegramColors.accent),
+              const SizedBox(height: 14),
+              Text(
+                'QQectomy 已锁定',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: TelegramColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '请输入应用锁 PIN 解锁本地加密账号',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 18),
+              TextField(
+                controller: _pinCtl,
+                obscureText: true,
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                onSubmitted: (_) => _unlock(),
+                decoration: InputDecoration(
+                  labelText: '应用锁 PIN',
+                  errorText: _error,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: _unlock,
+                  child: const Text('解锁'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }

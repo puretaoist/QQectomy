@@ -36,7 +36,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late final TextEditingController _smtpPortCtl;
   late final TextEditingController _folderCtl;
   bool _emailEnabled = false;
-  bool _syncedFromCtrl = false;
+  String? _hydratedAccountPk;
 
   @override
   void initState() {
@@ -69,8 +69,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   void _hydrateFromCtrl(EchoController ctrl) {
-    if (_syncedFromCtrl) return;
-    _syncedFromCtrl = true;
+    final pk = ctrl.identity?.pubkeyHex ?? '';
+    if (_hydratedAccountPk == pk && pk.isNotEmpty) return;
+    _hydratedAccountPk = pk;
     _proxyCtl.text = ctrl.nostrProxy;
     final cfg = ctrl.emailConfig;
     _emailEnabled = cfg.enabled;
@@ -149,7 +150,66 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ],
                 ),
 
-                // 2. P2P 直连（NAT 穿透 / 零服务器中继）
+                // 2. 密钥保险箱与应用锁
+                const TelegramSectionHeader(text: '🔐 安全与密钥保护'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '应用锁 PIN（启动与导出私钥前验证）',
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500,
+                                      color: TelegramColors.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    ctrl.appLockEnabled ? '已启用应用锁' : '未启用',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: TelegramColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            FilledButton.tonal(
+                              onPressed: () => _manageAppLockPin(context, ctrl),
+                              child: Text(ctrl.appLockEnabled ? '关闭 PIN' : '设置 PIN'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '存储保护：${ctrl.vaultMode == "windows_dpapi" ? "Windows DPAPI 用户凭据保护" : "本地沙箱加密保险箱 (0600)"}\n'
+                          '${ctrl.vaultNotice}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: TelegramColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 3. P2P 直连（NAT 穿透 / 零服务器中继）
                 TelegramSectionHeader(
                   text:
                       '🔗 P2P 直连（活跃 ${ctrl.p2pStatus.activePeers.length}）',
@@ -689,6 +749,52 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       } on Object catch (e) {
         messenger.showSnackBar(SnackBar(content: Text('$e')));
       }
+    }
+  }
+
+  Future<void> _manageAppLockPin(
+    BuildContext context,
+    EchoController ctrl,
+  ) async {
+    final pinCtl = TextEditingController();
+    final turningOff = ctrl.appLockEnabled;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        title: Text(turningOff ? '关闭应用锁 PIN' : '设置应用锁 PIN'),
+        content: TextField(
+          controller: pinCtl,
+          obscureText: true,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+            labelText: turningOff ? '输入当前 PIN 确认关闭' : '设置 4～32 位应用锁 PIN',
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dlgCtx, true),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      if (turningOff) {
+        await ctrl.clearAppLockPin(pinCtl.text);
+        messenger.showSnackBar(const SnackBar(content: Text('应用锁已关闭')));
+      } else {
+        await ctrl.setAppLockPin(pinCtl.text);
+        messenger.showSnackBar(const SnackBar(content: Text('应用锁 PIN 已启用')));
+      }
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
     }
   }
 
