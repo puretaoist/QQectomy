@@ -7,7 +7,7 @@
 //! - 文件传输：1100B 分块、滑动窗口流控、累计 ACK 重传、取消、进度回调、`.part` 断点续传、
 //!   完整 SHA-256 校验后原子改名、同哈希并发去重
 
-use crate::crypto::{nip44_conversation_key, parse_pubkey, sha256_hex, verify_schnorr, EchoKeyPair};
+use crate::crypto::{nip44_conversation_key, parse_pubkey, verify_schnorr, EchoKeyPair};
 use crate::models::{ContentDescriptor, P2pConfig, P2pPeerStatus, P2pStatus, P2pTransferProgress};
 use crate::nostr::now_unix_secs;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -621,7 +621,6 @@ struct OutgoingTransfer {
 
 struct IncomingTransfer {
     offer: P2pFileOffer,
-    peer_pubkey: String,
     part_path: PathBuf,
     file: File,
     received_offset: u64,
@@ -1097,12 +1096,14 @@ impl P2pActor {
 
         match env.kind {
             SignalKind::Offer => {
-                // 双方同时发起 Offer 时按公钥字典序确定性破局，避免双会话冲突
+                // 同一 session_id 重复 Offer 直接忽略；若对端发来新 session_id 的 Offer，
+                // 只有在双方同时握手中（!connected）才按公钥字典序破局；
+                // 若本地仅残留旧已连会话（对端已断线重连或切网），必须接受新 Offer 替换旧会话。
                 if let Some(existing) = self.sessions_by_peer.get(&from_pubkey) {
-                    if existing.connected {
+                    if existing.session_id == sid && existing.connected {
                         return;
                     }
-                    if existing.initiator && self.keys.pubkey_hex() > from_pubkey {
+                    if !existing.connected && existing.initiator && self.keys.pubkey_hex() > from_pubkey {
                         return;
                     }
                 }
@@ -1632,7 +1633,6 @@ impl P2pActor {
             tid.clone(),
             IncomingTransfer {
                 offer: offer.clone(),
-                peer_pubkey: peer_pubkey.to_string(),
                 part_path,
                 file,
                 received_offset: resume_offset,
@@ -1964,6 +1964,7 @@ impl P2pActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::sha256_hex;
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
