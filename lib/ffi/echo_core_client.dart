@@ -129,7 +129,6 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
   String _activePk = '11' * 32;
   String _activeNpub = 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtest';
   String _nostrProxy = '';
-  bool _p2pEnabled = false;
   String? _appLockPin;
   String? _avatarSha256;
   String? _avatarDataB64;
@@ -663,13 +662,7 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
         return <String, dynamic>{'proxy': _nostrProxy};
       case 'get_p2p_status':
         return _buildP2pStatus();
-      case 'set_p2p_enabled':
-        _p2pEnabled = (a['enabled'] as bool?) ?? false;
-        return _buildP2pStatus();
       case 'connect_p2p_peer':
-        if (!_p2pEnabled) {
-          throw const EchoCoreException('请先在设置中开启 P2P 直连');
-        }
         if (_nostrProxy.trim().isNotEmpty) {
           throw const EchoCoreException('已配置代理且不支持 UDP 转发，已禁止 P2P 直连');
         }
@@ -723,14 +716,12 @@ class InMemoryEchoCoreClient implements EchoCoreClient {
   Map<String, dynamic> _buildP2pStatus() {
     final blocked = _nostrProxy.trim().isNotEmpty;
     return <String, dynamic>{
-      'enabled': _p2pEnabled,
+      'enabled': true,
       'blocked_by_proxy': blocked,
       'block_reason': blocked
           ? '已配置代理且不支持 UDP 转发，已自动禁止 P2P 直连以防 IP 泄露'
           : null,
-      'local_candidates': _p2pEnabled && !blocked
-          ? <String>['127.0.0.1:45678']
-          : <String>[],
+      'local_candidates': blocked ? <String>[] : <String>['127.0.0.1:45678'],
       'public_candidate': null,
       'active_peers': <Map<String, dynamic>>[],
     };

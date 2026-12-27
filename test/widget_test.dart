@@ -77,14 +77,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('你好，Nostr 主力通道'), findsOneWidget);
 
-    // 5. 切到「设置」与「我的」槽，验证各页无报错且包含 P2P 开关与 IP 隐私提示
+    // 5. 切到「设置」与「我的」槽，验证各页无报错且 P2P 不再提供 UI 开关
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('外观与主题'), findsOneWidget);
-    expect(find.text('启用 P2P 端到端直连'), findsOneWidget);
+    expect(find.text('启用 P2P 端到端直连'), findsNothing);
 
-    // 6. 验证 P2P 开关与代理禁连策略
-    await ctrl.setP2pEnabled(true);
+    // 6. 验证 P2P 默认开启且代理策略仍自动禁连
     expect(ctrl.p2pStatus.enabled, isTrue);
     expect(ctrl.p2pStatus.blockedByProxy, isFalse);
 

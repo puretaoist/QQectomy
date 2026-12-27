@@ -823,14 +823,6 @@ class EchoController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setP2pEnabled(bool enabled) async {
-    final raw = await client.command('set_p2p_enabled', <String, dynamic>{
-      'enabled': enabled,
-    });
-    p2pStatus = EchoP2pStatus.fromJson(raw as Map<String, dynamic>);
-    notifyListeners();
-  }
-
   Future<void> connectP2pPeer(String pubkeyHex) async {
     await client.command('connect_p2p_peer', <String, dynamic>{
       'pubkey_hex': pubkeyHex,

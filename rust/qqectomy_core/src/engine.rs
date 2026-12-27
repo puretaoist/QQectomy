@@ -935,7 +935,7 @@ impl EchoEngine {
         let recipients = recipients.to_vec();
         let kp = self.keys.lock().unwrap().clone();
         let nostr_pool = self.nostr_pool.clone();
-        let p2p_node = self.p2p_node.lock().unwrap().clone();
+        let p2p_node = self.p2p_node_handle();
         self.rt.spawn(async move {
             let mut nostr_targets = Vec::new();
             if let Some(node) = p2p_node {
@@ -991,7 +991,7 @@ impl EchoEngine {
         let Ok(js) = serde_json::to_string(ctrl) else {
             return false;
         };
-        let Some(node) = self.p2p_node.lock().unwrap().clone() else {
+        let Some(node) = self.p2p_node_handle() else {
             return false;
         };
         if !node.has_active_session(peer_pk) {
@@ -2126,12 +2126,6 @@ impl EchoEngine {
 
     fn load_p2p_config(&self) -> (P2pConfig, bool, Option<String>, PathBuf) {
         let st = self.storage.lock().unwrap();
-        let enabled = st
-            .get_meta("p2p_enabled")
-            .ok()
-            .flatten()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
         let proxy = st
             .get_meta("nostr_proxy")
             .ok()
@@ -2143,9 +2137,18 @@ impl EchoEngine {
         } else {
             None
         };
-        let mut cfg = P2pConfig::default();
-        cfg.enabled = enabled;
+        let cfg = P2pConfig::default();
         (cfg, blocked_by_proxy, block_reason, st.media_dir().to_path_buf())
+    }
+
+    fn p2p_node_handle(&self) -> Option<Arc<P2pNode>> {
+        self.p2p_node.lock().unwrap().clone()
+    }
+
+    fn p2p_status(&self) -> P2pStatus {
+        self.p2p_node_handle()
+            .map(|node| node.status())
+            .unwrap_or_default()
     }
 
     fn restart_p2p_node(&self) {
@@ -4060,42 +4063,17 @@ impl EchoEngine {
                 Ok(json!({ "proxy": clean }))
             }
             CommandRequest::GetP2pStatus => {
-                let status = self
-                    .p2p_node
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|n| n.status())
-                    .unwrap_or_default();
-                Ok(serde_json::to_value(status).unwrap())
-            }
-            CommandRequest::SetP2pEnabled { enabled } => {
-                self.storage
-                    .lock()
-                    .unwrap()
-                    .set_meta("p2p_enabled", if enabled { "1" } else { "0" })
-                    .map_err(|e| e.to_string())?;
-                self.restart_p2p_node();
-                let status = self
-                    .p2p_node
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|n| n.status())
-                    .unwrap_or_default();
+                let status = self.p2p_status();
                 Ok(serde_json::to_value(status).unwrap())
             }
             CommandRequest::ConnectP2pPeer { pubkey_hex } => {
                 let pk = hex::encode(parse_pubkey(&pubkey_hex).map_err(|e| e.to_string())?);
                 let node = self
-                    .p2p_node
-                    .lock()
-                    .unwrap()
-                    .clone()
+                    .p2p_node_handle()
                     .ok_or_else(|| "P2P 模块未初始化".to_string())?;
                 let st = node.status();
                 if !st.enabled {
-                    return Err("请先在设置中开启 P2P 直连".to_string());
+                    return Err("当前 P2P 直连不可用".to_string());
                 }
                 if st.blocked_by_proxy {
                     return Err(st
@@ -4108,7 +4086,7 @@ impl EchoEngine {
                 Ok(json!({ "started": true }))
             }
             CommandRequest::CancelP2pTransfer { transfer_id } => {
-                if let Some(node) = self.p2p_node.lock().unwrap().clone() {
+                if let Some(node) = self.p2p_node_handle() {
                     node.cancel_transfer(transfer_id);
                 }
                 Ok(json!({ "ok": true }))
@@ -4379,7 +4357,7 @@ impl EchoEngine {
         let email_enabled =
             email_cfg.enabled && !email_cfg.email.is_empty() && !email_cfg.auth_code.is_empty();
 
-        let p2p_node_opt = self.p2p_node.lock().unwrap().clone();
+        let p2p_node_opt = self.p2p_node_handle();
         let p2p_status = p2p_node_opt
             .as_ref()
             .map(|n| n.status())
@@ -5128,9 +5106,6 @@ enum CommandRequest {
         proxy: String,
     },
     GetP2pStatus,
-    SetP2pEnabled {
-        enabled: bool,
-    },
     ConnectP2pPeer {
         pubkey_hex: String,
     },

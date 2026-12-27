@@ -664,7 +664,7 @@ pub struct P2pNode {
 }
 
 impl P2pNode {
-    /// 启动 P2P 节点；若未启用或被代理策略禁止，则不绑定任何 UDP 端口，零网络/IP 泄露。
+    /// 启动 P2P 节点；若配置禁用或被代理策略禁止，则不绑定任何 UDP 端口，零网络/IP 泄露。
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         rt: &Handle,

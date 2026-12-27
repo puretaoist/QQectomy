@@ -212,7 +212,7 @@ pub struct ContentDescriptor {
     pub file_name: String,
 }
 
-/// P2P 直连配置（默认关闭，需用户确认 IP 暴露提示；代理不支持 UDP 时自动禁止直连）。
+/// P2P 直连配置（默认开启且不提供 UI 开关；代理不支持 UDP 时自动禁止直连）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pConfig {
     pub enabled: bool,
@@ -224,7 +224,7 @@ pub struct P2pConfig {
 impl Default for P2pConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             stun_servers: vec![
                 "stun.miwifi.com:3478".to_string(),
                 "stun.qq.com:3478".to_string(),

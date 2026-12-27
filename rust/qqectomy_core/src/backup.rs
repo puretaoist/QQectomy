@@ -80,6 +80,7 @@ struct BackupPayload {
     relays: Vec<RelayStatus>,
     email_config: EmailConfig,
     nostr_proxy: String,
+    // 仅为兼容旧版备份格式保留；新版本 P2P 始终默认开启
     p2p_enabled: bool,
     #[serde(default)]
     avatar_sha256: Option<String>,
@@ -155,12 +156,7 @@ pub fn export_account_backup(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let p2p_enabled = storage
-        .get_meta("p2p_enabled")
-        .ok()
-        .flatten()
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let p2p_enabled = true;
     let avatar_sha256 = storage
         .get_meta("avatar_sha256")
         .ok()
@@ -372,8 +368,6 @@ pub fn import_account_backup(
         st.set_meta("display_name", &payload.display_name)
             .map_err(|e| BackupError::Internal(e.to_string()))?;
         st.set_meta("nostr_proxy", &payload.nostr_proxy)
-            .map_err(|e| BackupError::Internal(e.to_string()))?;
-        st.set_meta("p2p_enabled", if payload.p2p_enabled { "1" } else { "0" })
             .map_err(|e| BackupError::Internal(e.to_string()))?;
 
         // 邮箱配置入库前清除明文 auth_code（已由 secrets.vault 保护）

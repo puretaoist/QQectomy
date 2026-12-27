@@ -527,7 +527,7 @@ class EchoP2pStatus {
   final List<EchoP2pPeerStatus> activePeers;
 
   const EchoP2pStatus({
-    this.enabled = false,
+    this.enabled = true,
     this.blockedByProxy = false,
     this.blockReason,
     this.localCandidates = const <String>[],
@@ -541,7 +541,7 @@ class EchoP2pStatus {
   }
 
   factory EchoP2pStatus.fromJson(Map<String, dynamic> j) => EchoP2pStatus(
-    enabled: (j['enabled'] as bool?) ?? false,
+    enabled: (j['enabled'] as bool?) ?? true,
     blockedByProxy: (j['blocked_by_proxy'] as bool?) ?? false,
     blockReason: j['block_reason'] as String?,
     localCandidates:
