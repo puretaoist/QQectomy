@@ -22,65 +22,47 @@ Color solveSrcColor(Color bg, Color target, double alpha) {
 class GlassCapsule {
   GlassCapsule._();
 
-  /// LiteMode.FLAG_LIQUID_GLASS 开启时官方用 0.85，关闭时 0.76。
-  static const double alpha = 0.76;
-  static const double strokeWidth = 0.4;
-  static const double blurSigma = 24;
-  static const double shadowBlurRadius = 2.667;
-  static const Offset shadowOffset = Offset(0, 0.85);
+  /// 叠色不透明度：0.85 会把模糊背景盖住只剩 15% 透出，看不出毛玻璃。
+  /// 取 0.62 让模糊后的背景清晰可辨，同时保证文字对比度。
+  static const double alpha = 0.62;
+  static const double strokeWidth = 0.55;
+
+  /// 毛玻璃模糊强度：sigma 14 足以把气泡/文字边缘化成柔和色晕，而非锐利轮廓。
+  static const double blurSigma = 14;
 
   /// mainTabs 底栏胶囊（solveSrcColor(bg, glass_targetMainTabs, 0.76)）。
-  static Color tabFill() =>
-      solveSrcColor(TelegramColors.bgApp, TelegramColors.glassTargetTabs, alpha);
+  static Color tabFill() => solveSrcColor(
+      TelegramColors.bgApp, TelegramColors.glassTargetTabs, alpha);
 
   /// topPanelChatActivity：基色 chat_topPanelBackground * 0.76。
-  static Color chatTopFill() =>
-      TelegramColors.chatTopPanelBg.withValues(alpha: alpha);
+  static Color chatTopFill() => TelegramColors.chatTopPanelBg.withValues(
+        alpha: TelegramColors.isDark ? alpha : 0.72,
+      );
 
   /// 输入岛：浅色 216/255，暗色 0.76（ChatActivity.java blurredBackgroundColorProvider）。
   static Color inputFill() => TelegramColors.messagePanelBg.withValues(
-    alpha: TelegramColors.isDark ? alpha : 216 / 255,
-  );
+        alpha: TelegramColors.isDark ? alpha : 0.74,
+      );
 
-  static Color strokeTop() => TelegramColors.isDark
-      ? const Color(0x06FFFFFF)
-      : const Color(0x11000000);
+  static Color strokeTop() =>
+      TelegramColors.isDark ? const Color(0x06FFFFFF) : const Color(0x11000000);
 
-  static Color strokeBottom() => TelegramColors.isDark
-      ? const Color(0x11FFFFFF)
-      : const Color(0x20000000);
+  static Color strokeBottom() =>
+      TelegramColors.isDark ? const Color(0x11FFFFFF) : const Color(0x20000000);
 
   static Color chatTopStrokeTop() =>
-      TelegramColors.isDark ? const Color(0x20FFFFFF) : Colors.white;
+      TelegramColors.isDark ? const Color(0x20FFFFFF) : const Color(0x99FFFFFF);
 
   static Color chatTopStrokeBottom() =>
-      TelegramColors.isDark ? const Color(0x14FFFFFF) : Colors.white;
+      TelegramColors.isDark ? const Color(0x14FFFFFF) : const Color(0x52FFFFFF);
 
   static Color inputStrokeTop() =>
-      TelegramColors.isDark ? const Color(0x16FFFFFF) : Colors.white;
+      TelegramColors.isDark ? const Color(0x28FFFFFF) : const Color(0x99FFFFFF);
 
   static Color inputStrokeBottom() =>
-      TelegramColors.isDark ? const Color(0x14FFFFFF) : Colors.white;
+      TelegramColors.isDark ? const Color(0x14FFFFFF) : const Color(0x52FFFFFF);
 
-  static List<BoxShadow> shadows() => <BoxShadow>[
-    BoxShadow(
-      color: TelegramColors.isDark
-          ? const Color(0x04FFFFFF)
-          : const Color(0x20000000),
-      blurRadius: shadowBlurRadius,
-      offset: shadowOffset,
-    ),
-  ];
-
-  static List<BoxShadow> chatTopShadows() => <BoxShadow>[
-    BoxShadow(
-      color: TelegramColors.isDark
-          ? Colors.transparent
-          : const Color(0x20000000),
-      blurRadius: 2.5,
-      offset: const Offset(0, 0.85),
-    ),
-  ];
+  // 玻璃胶囊只用模糊 + 描边表现层次，全项目不绘制投影。
 }
 
 class GlassCapsuleBorder extends StatelessWidget {
@@ -101,14 +83,14 @@ class GlassCapsuleBorder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => CustomPaint(
-    foregroundPainter: _CapsuleBorderPainter(
-      radius: radius,
-      topColor: topColor,
-      bottomColor: bottomColor,
-      strokeWidth: strokeWidth,
-    ),
-    child: child,
-  );
+        foregroundPainter: _CapsuleBorderPainter(
+          radius: radius,
+          topColor: topColor,
+          bottomColor: bottomColor,
+          strokeWidth: strokeWidth,
+        ),
+        child: child,
+      );
 }
 
 class _CapsuleBorderPainter extends CustomPainter {

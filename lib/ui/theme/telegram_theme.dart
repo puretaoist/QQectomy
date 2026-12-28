@@ -116,7 +116,7 @@ class TelegramPalette {
     glassTabUnselected: Color(0xFFFFFFFF),
     chatTopPanelBg: Color(0xFF212D3B),
     messagePanelBg: Color(0xFF212D3B),
-    glassIcon: Color(0xA0FFFFFF),
+    glassIcon: Color(0xD9FFFFFF),
     glassTargetTabs: Color(0xFF202E3E),
     isDark: true,
   );
@@ -153,7 +153,7 @@ class TelegramPalette {
     glassTabUnselected: Color(0xFF1A1D21),
     chatTopPanelBg: Color(0xFFFFFFFF),
     messagePanelBg: Color(0xFFFFFFFF),
-    glassIcon: Color(0x991B2227),
+    glassIcon: Color(0xCC1B2227),
     glassTargetTabs: Color(0xFFFFFFFF),
     isDark: false,
   );
@@ -168,48 +168,48 @@ class TelegramPalette {
     Color? badge,
     Color? glassTabSelected,
     Color? glassTabSelectedText,
-  }) => TelegramPalette(
-    bgApp: bgApp,
-    bgSidebar: bgSidebar,
-    bgChat: bgChat,
-    bgHeader: bgHeader,
-    bgGlassPanel: bgGlassPanel,
-    bgInput: bgInput,
-    bgHover: bgHover,
-    bgSelected: bgSelected ?? this.bgSelected,
-    bubbleOut: bubbleOut ?? this.bubbleOut,
-    bubbleIn: bubbleIn,
-    bubbleOutText: bubbleOutText ?? this.bubbleOutText,
-    bubbleInText: bubbleInText,
-    bubbleOutTime: bubbleOutTime ?? this.bubbleOutTime,
-    bubbleInTime: bubbleInTime,
-    bubbleLinkOut: bubbleLinkOut,
-    bubbleLinkIn: bubbleLinkIn,
-    accent: accent ?? this.accent,
-    accentHover: accentHover ?? this.accentHover,
-    textPrimary: textPrimary,
-    textSecondary: textSecondary,
-    textMuted: textMuted,
-    divider: divider,
-    online: online,
-    badge: badge ?? this.badge,
-    badgeMuted: badgeMuted,
-    danger: danger,
-    glassTabSelected: glassTabSelected ?? this.glassTabSelected,
-    glassTabSelectedText: glassTabSelectedText ?? this.glassTabSelectedText,
-    glassTabUnselected: glassTabUnselected,
-    chatTopPanelBg: chatTopPanelBg,
-    messagePanelBg: messagePanelBg,
-    glassIcon: glassIcon,
-    glassTargetTabs: glassTargetTabs,
-    isDark: isDark,
-  );
+  }) =>
+      TelegramPalette(
+        bgApp: bgApp,
+        bgSidebar: bgSidebar,
+        bgChat: bgChat,
+        bgHeader: bgHeader,
+        bgGlassPanel: bgGlassPanel,
+        bgInput: bgInput,
+        bgHover: bgHover,
+        bgSelected: bgSelected ?? this.bgSelected,
+        bubbleOut: bubbleOut ?? this.bubbleOut,
+        bubbleIn: bubbleIn,
+        bubbleOutText: bubbleOutText ?? this.bubbleOutText,
+        bubbleInText: bubbleInText,
+        bubbleOutTime: bubbleOutTime ?? this.bubbleOutTime,
+        bubbleInTime: bubbleInTime,
+        bubbleLinkOut: bubbleLinkOut,
+        bubbleLinkIn: bubbleLinkIn,
+        accent: accent ?? this.accent,
+        accentHover: accentHover ?? this.accentHover,
+        textPrimary: textPrimary,
+        textSecondary: textSecondary,
+        textMuted: textMuted,
+        divider: divider,
+        online: online,
+        badge: badge ?? this.badge,
+        badgeMuted: badgeMuted,
+        danger: danger,
+        glassTabSelected: glassTabSelected ?? this.glassTabSelected,
+        glassTabSelectedText: glassTabSelectedText ?? this.glassTabSelectedText,
+        glassTabUnselected: glassTabUnselected,
+        chatTopPanelBg: chatTopPanelBg,
+        messagePanelBg: messagePanelBg,
+        glassIcon: glassIcon,
+        glassTargetTabs: glassTargetTabs,
+        isDark: isDark,
+      );
 }
 
 TelegramPalette paletteWithAccent({required bool dark, required Color accent}) {
-  final TelegramPalette base = dark
-      ? TelegramPalette.dark
-      : TelegramPalette.light;
+  final TelegramPalette base =
+      dark ? TelegramPalette.dark : TelegramPalette.light;
   final Color hover = Color.lerp(accent, Colors.white, 0.22)!;
   final Color selected = Color.alphaBlend(
     accent.withValues(alpha: dark ? 0.28 : 0.14),
@@ -224,7 +224,8 @@ TelegramPalette paletteWithAccent({required bool dark, required Color accent}) {
     bubbleOutText: Colors.white,
     bubbleOutTime: Colors.white.withValues(alpha: 0.72),
     glassTabSelected: accent,
-    glassTabSelectedText: dark ? Color.lerp(accent, Colors.white, 0.35) : accent,
+    glassTabSelectedText:
+        dark ? Color.lerp(accent, Colors.white, 0.35) : accent,
   );
 }
 
@@ -329,6 +330,8 @@ ThemeData buildTelegramTheme({
     useMaterial3: true,
     brightness: dark ? Brightness.dark : Brightness.light,
     scaffoldBackgroundColor: palette.bgApp,
+    // 全局禁用 Material 投影（对话框、菜单、弹层、SnackBar、FAB 等）。
+    shadowColor: Colors.transparent,
     canvasColor: palette.bgSidebar,
     dividerColor: palette.divider,
     splashFactory: InkRipple.splashFactory,
@@ -419,19 +422,43 @@ ThemeData buildTelegramTheme({
     ),
     popupMenuTheme: PopupMenuThemeData(
       color: palette.bgGlassPanel,
+      elevation: 0,
+      shadowColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       textStyle: TextStyle(color: palette.textPrimary, fontSize: 15),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: palette.bgGlassPanel,
+      elevation: 0,
+      modalElevation: 0,
+      shadowColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       modalBackgroundColor: palette.bgGlassPanel,
+    ),
+    dialogTheme: DialogThemeData(
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+    ),
+    menuTheme: const MenuThemeData(
+      style: MenuStyle(
+        elevation: WidgetStatePropertyAll<double>(0),
+        shadowColor: WidgetStatePropertyAll<Color>(Colors.transparent),
+      ),
+    ),
+    floatingActionButtonTheme: const FloatingActionButtonThemeData(
+      elevation: 0,
+      focusElevation: 0,
+      hoverElevation: 0,
+      highlightElevation: 0,
+      disabledElevation: 0,
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: dark ? const Color(0xFF2C3948) : const Color(0xFF323739),
       contentTextStyle: const TextStyle(color: Colors.white),
       behavior: SnackBarBehavior.floating,
+      elevation: 0,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
     ),
     filledButtonTheme: FilledButtonThemeData(

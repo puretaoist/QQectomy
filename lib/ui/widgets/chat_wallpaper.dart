@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
+import 'wallpaper_pattern.dart';
 
 class ChatWallpaper {
   const ChatWallpaper({
@@ -192,23 +193,29 @@ class _ChatWallpaperBackgroundState extends State<ChatWallpaperBackground> {
     }
     // 用 CustomPaint 包住 child：尺寸跟随 child，既能在聊天页铺满，
     // 也能在外观设置页的 ListView 预览框（高度不受限）里正常布局。
-    return RepaintBoundary(
-      child: CustomPaint(
-        painter: _MeshGradientPainter(
-          image: _meshKey == key ? _mesh : null,
-          colors: colors,
-        ),
-        child: widget.child,
+    return CustomPaint(
+      painter: _MeshGradientPainter(
+        image: _meshKey == key ? _mesh : null,
+        colors: colors,
+        patternColor: dark
+            ? const Color(0x0BFFFFFF)
+            : const Color(0x0A000000),
       ),
+      child: widget.child,
     );
   }
 }
 
 class _MeshGradientPainter extends CustomPainter {
-  const _MeshGradientPainter({required this.image, required this.colors});
+  const _MeshGradientPainter({
+    required this.image,
+    required this.colors,
+    required this.patternColor,
+  });
 
   final ui.Image? image;
   final List<Color> colors;
+  final Color patternColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -226,25 +233,29 @@ class _MeshGradientPainter extends CustomPainter {
             colors: colors,
           ).createShader(rect),
       );
-      return;
+    } else {
+      // 图片像素 [0,2]×[0,2] 直接拉伸铺满整个背景，四角像素即四角色
+      final matrix = Matrix4.diagonal3Values(
+        size.width / 2,
+        size.height / 2,
+        1,
+      );
+      final shader = ui.ImageShader(
+        img,
+        TileMode.clamp,
+        TileMode.clamp,
+        matrix.storage,
+        filterQuality: FilterQuality.medium,
+      );
+      canvas.drawRect(rect, Paint()..shader = shader);
     }
-    // 图片像素 [0,2]×[0,2] 直接拉伸铺满整个背景，四角像素即四角色
-    final matrix = Matrix4.diagonal3Values(
-      size.width / 2,
-      size.height / 2,
-      1,
-    );
-    final shader = ui.ImageShader(
-      img,
-      TileMode.clamp,
-      TileMode.clamp,
-      matrix.storage,
-      filterQuality: FilterQuality.medium,
-    );
-    canvas.drawRect(rect, Paint()..shader = shader);
+    // 涂鸦暗纹并入背景 painter，保证画在消息气泡与顶栏之下。
+    WallpaperPatternPainter(color: patternColor).paint(canvas, size);
   }
 
   @override
   bool shouldRepaint(_MeshGradientPainter old) =>
-      old.image != image || !listEquals(old.colors, colors);
+      old.image != image ||
+      !listEquals(old.colors, colors) ||
+      old.patternColor != patternColor;
 }

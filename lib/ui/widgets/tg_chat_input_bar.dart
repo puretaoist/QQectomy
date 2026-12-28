@@ -193,7 +193,7 @@ class TgChatInputBar extends StatelessWidget {
                               filled: false,
                               hintText: '消息',
                               hintStyle: TextStyle(
-                                color: TelegramColors.textMuted,
+                                color: TelegramColors.glassIcon,
                                 fontSize: 18,
                               ),
                               border: InputBorder.none,
@@ -208,35 +208,26 @@ class TgChatInputBar extends StatelessWidget {
                           ),
                         ),
                         // 输入文字时回形针按 TG 110ms 缩放淡出，避免挤占空间
-                        AnimatedOpacity(
-                          opacity: hasText ? 0 : 1,
+                        AnimatedSize(
                           duration: const Duration(milliseconds: 110),
-                          child: AnimatedScale(
-                            scale: hasText ? 0.5 : 1,
-                            duration: const Duration(milliseconds: 110),
-                            curve: Curves.easeOut,
-                            child: IgnorePointer(
-                              ignoring: hasText,
-                              child: Tooltip(
-                                message: '添加图片/视频/文件（自动走邮箱兜底）',
-                                child: InkResponse(
-                                  onTap: onPickAttachment,
-                                  radius: 20,
-                                  child: SizedBox(
-                                    width: 36,
-                                    height: 44,
-                                    child: Center(
+                          alignment: Alignment.centerRight,
+                          child: hasText
+                              ? const SizedBox(height: 44)
+                              : Tooltip(
+                                  message: '添加图片、视频或文件',
+                                  child: InkResponse(
+                                    onTap: onPickAttachment,
+                                    radius: 22,
+                                    child: SizedBox.square(
+                                      dimension: 44,
                                       child: Icon(
                                         Icons.attach_file_rounded,
                                         color: TelegramColors.glassIcon,
-                                        size: 22,
+                                        size: 23,
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
-                          ),
                         ),
                         Padding(
                           padding: const EdgeInsets.only(right: 4, bottom: 4),

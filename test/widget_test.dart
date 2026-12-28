@@ -4,10 +4,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
+import 'package:qqectomy/ui/pages/chat_pane.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
 import 'package:qqectomy/ui/pages/my_profile_page.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
+import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
 
 void main() {
   test('classifyMediaKind 正确区分图片/视频/语音/通用附件', () {
@@ -76,6 +78,24 @@ void main() {
     await tester.tap(find.text('Alice'));
     await tester.pumpAndSettle();
     expect(find.text('你好，Nostr 主力通道'), findsOneWidget);
+
+    final composer = find.byType(TgChatInputBar);
+    final field = find.descendant(of: composer, matching: find.byType(TextField));
+    final lastMessage = find.descendant(
+      of: find.byType(ChatPane),
+      matching: find.text('大文件通过 QQ 邮箱兜底'),
+    );
+    final initialTop = tester.getTopLeft(composer).dy;
+    final initialWidth = tester.getSize(field).width;
+    await tester.enterText(field, '第一行\n第二行\n第三行\n第四行');
+    await tester.pumpAndSettle();
+    final expandedTop = tester.getTopLeft(composer).dy;
+    expect(expandedTop, lessThan(initialTop));
+    expect(tester.getBottomLeft(lastMessage).dy, lessThan(expandedTop));
+    expect(tester.getSize(field).width, greaterThan(initialWidth));
+    await tester.enterText(field, '');
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(composer).dy, closeTo(initialTop, 1));
 
     // 5. 切到「设置」与「我的」槽，验证各页无报错且 P2P 不再提供 UI 开关
     await tester.tap(find.text('设置'));

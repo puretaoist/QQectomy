@@ -105,15 +105,15 @@ class _MessageActionPopupState extends State<_MessageActionPopup>
   Widget build(BuildContext context) {
     final screen = widget.screenSize;
     final menuH = widget.items.length * _itemH + 8;
-    final rawLeft = widget.outgoing
-        ? widget.anchor.right - _width
-        : widget.anchor.left;
-    final left = rawLeft.clamp(10.0, (screen.width - _width - 10).clamp(10.0, double.infinity));
+    final rawLeft =
+        widget.outgoing ? widget.anchor.right - _width : widget.anchor.left;
+    final left = rawLeft.clamp(
+        10.0, (screen.width - _width - 10).clamp(10.0, double.infinity));
     final preferBelow = widget.anchor.bottom + 8 + menuH < screen.height - 16;
-    final rawTop = preferBelow
-        ? widget.anchor.bottom + 6
-        : widget.anchor.top - menuH - 6;
-    final top = rawTop.clamp(16.0, (screen.height - menuH - 16).clamp(16.0, double.infinity));
+    final rawTop =
+        preferBelow ? widget.anchor.bottom + 6 : widget.anchor.top - menuH - 6;
+    final top = rawTop.clamp(
+        16.0, (screen.height - menuH - 16).clamp(16.0, double.infinity));
 
     final curve = CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic);
 
@@ -140,72 +140,60 @@ class _MessageActionPopupState extends State<_MessageActionPopup>
               alignment: widget.outgoing
                   ? (preferBelow ? Alignment.topRight : Alignment.bottomRight)
                   : (preferBelow ? Alignment.topLeft : Alignment.bottomLeft),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(_radius),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: Colors.black.withValues(
-                        alpha: TelegramColors.isDark ? 0.42 : 0.18,
-                      ),
-                      blurRadius: 18,
-                      offset: const Offset(0, 6),
-                    ),
-                  ],
-                ),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(_radius),
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                    child: Material(
-                      color: TelegramColors.bgSidebar.withValues(alpha: 0.92),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            for (int i = 0; i < widget.items.length; i++) ...<Widget>[
-                              if (i > 0 && widget.items[i].danger)
-                                Divider(height: 1, color: TelegramColors.divider),
-                              InkWell(
-                                onTap: () => _close(widget.items[i].onTap),
-                                child: SizedBox(
-                                  height: _itemH,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                    ),
-                                    child: Row(
-                                      children: <Widget>[
-                                        Icon(
-                                          widget.items[i].icon,
-                                          size: 20,
-                                          color: widget.items[i].danger
-                                              ? TelegramColors.danger
-                                              : TelegramColors.textSecondary,
-                                        ),
-                                        const SizedBox(width: 12),
-                                        Expanded(
-                                          child: Text(
-                                            widget.items[i].label,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 15,
-                                              color: widget.items[i].danger
-                                                  ? TelegramColors.danger
-                                                  : TelegramColors.textPrimary,
-                                            ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(_radius),
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                  child: Material(
+                    color: TelegramColors.bgSidebar.withValues(alpha: 0.92),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          for (int i = 0;
+                              i < widget.items.length;
+                              i++) ...<Widget>[
+                            if (i > 0 && widget.items[i].danger)
+                              Divider(height: 1, color: TelegramColors.divider),
+                            InkWell(
+                              onTap: () => _close(widget.items[i].onTap),
+                              child: SizedBox(
+                                height: _itemH,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                  ),
+                                  child: Row(
+                                    children: <Widget>[
+                                      Icon(
+                                        widget.items[i].icon,
+                                        size: 20,
+                                        color: widget.items[i].danger
+                                            ? TelegramColors.danger
+                                            : TelegramColors.textSecondary,
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Text(
+                                          widget.items[i].label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            color: widget.items[i].danger
+                                                ? TelegramColors.danger
+                                                : TelegramColors.textPrimary,
                                           ),
                                         ),
-                                      ],
-                                    ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
-                            ],
+                            ),
                           ],
-                        ),
+                        ],
                       ),
                     ),
                   ),

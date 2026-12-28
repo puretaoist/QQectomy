@@ -68,8 +68,8 @@ class TgChatHeader extends StatelessWidget {
       fontWeight: FontWeight.w600,
     );
     final subStyle = TextStyle(
-      color: TelegramColors.textMuted,
-      fontSize: 14,
+      color: TelegramColors.glassIcon,
+      fontSize: 13,
       height: 1.15,
     );
 

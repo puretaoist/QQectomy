@@ -37,6 +37,18 @@ class ChatPane extends ConsumerStatefulWidget {
 
 class _ChatPaneState extends ConsumerState<ChatPane> {
   final TextEditingController _input = TextEditingController();
+  final _composerKey = GlobalKey();
+  double? _composerHeight;
+
+  void _measureComposer() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final height = _composerKey.currentContext?.size?.height;
+      if (height != null && height != _composerHeight) {
+        setState(() => _composerHeight = height);
+      }
+    });
+  }
   final TextEditingController _searchCtl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
@@ -56,6 +68,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   @override
   void initState() {
     super.initState();
+    _measureComposer();
     _input.addListener(() {
       final nonEmpty = _input.text.trim().isNotEmpty;
       if (nonEmpty != _hasText) setState(() => _hasText = nonEmpty);
@@ -766,7 +779,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final listTopPad = topInset + TgChatHeader.totalHeight + 8;
-    final listBottomPad = TgChatInputBar.reserve(context) + 10;
+    final listBottomPad = (_composerHeight ?? TgChatInputBar.reserve(context)) + 10;
 
     final p2pConnected = ctrl.p2pStatus.isPeerConnected(conv?.peerPubkey);
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
@@ -1066,44 +1079,53 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             left: 0,
             right: 0,
             bottom: 0,
-            child: conv?.leftOrRemoved == true
-                ? Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      12,
-                      0,
-                      12,
-                      10 + MediaQuery.viewPaddingOf(context).bottom,
-                    ),
-                    child: GlassSurface.capsule(
-                      radius: 22,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 12,
-                      ),
-                      child: Center(
-                        child: Text(
-                          '你已退出或被移出该群，无法继续发送消息（历史记录无法远程抹除）',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: TelegramColors.textSecondary,
+            child: NotificationListener<SizeChangedLayoutNotification>(
+              onNotification: (_) {
+                _measureComposer();
+                return false;
+              },
+              child: SizeChangedLayoutNotifier(
+                key: _composerKey,
+                child: conv?.leftOrRemoved == true
+                    ? Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          12,
+                          0,
+                          12,
+                          10 + MediaQuery.viewPaddingOf(context).bottom,
+                        ),
+                        child: GlassSurface.capsule(
+                          radius: 22,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 12,
+                          ),
+                          child: Center(
+                            child: Text(
+                              '你已退出或被移出该群，无法继续发送消息（历史记录无法远程抹除）',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: TelegramColors.textSecondary,
+                              ),
+                            ),
                           ),
                         ),
+                      )
+                    : TgChatInputBar(
+                        controller: _input,
+                        hasText: _hasText,
+                        sending: _sending,
+                        recording: ctrl.isRecordingVoice,
+                        pendingFileName: _pendingFile?.name,
+                        onSend: _send,
+                        onPickAttachment: _pickFile,
+                        onToggleVoice: _toggleVoiceRecord,
+                        onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
+                        onClearPendingFile: () =>
+                            setState(() => _pendingFile = null),
                       ),
-                    ),
-                  )
-                : TgChatInputBar(
-                    controller: _input,
-                    hasText: _hasText,
-                    sending: _sending,
-                    recording: ctrl.isRecordingVoice,
-                    pendingFileName: _pendingFile?.name,
-                    onSend: _send,
-                    onPickAttachment: _pickFile,
-                    onToggleVoice: _toggleVoiceRecord,
-                    onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
-                    onClearPendingFile: () =>
-                        setState(() => _pendingFile = null),
-                  ),
+              ),
+            ),
           ),
         ],
       ),
