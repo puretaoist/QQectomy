@@ -1,5 +1,5 @@
-/// Telegram 13 悬浮毛玻璃胶囊输入栏（左右留白 8dp、壁纸从下方透出，
-/// 150ms 平滑长高、输入时回形针微缩隐藏、右侧独立圆形发送/语音按钮）。
+/// Telegram 13 悬浮毛玻璃输入岛（一整条圆角 22dp 胶囊，水平边距 7dp、离底 9dp、
+/// 最小高 44dp；内部右侧 36dp 圆形发送钮 / 麦克风图标）。
 library;
 
 import 'package:flutter/material.dart';
@@ -24,9 +24,9 @@ class TgChatInputBar extends StatelessWidget {
     required this.onClearPendingFile,
   });
 
-  /// 浮层在列表底部的留白基准（48dp 胶囊 + 8dp 离底 + 安全区）。
+  /// 输入岛本体 44dp + 离底 9dp + 顶部余量 4dp + 安全区。
   static double reserve(BuildContext context) =>
-      60 + MediaQuery.viewPaddingOf(context).bottom;
+      57 + MediaQuery.viewPaddingOf(context).bottom;
 
   final TextEditingController controller;
   final bool hasText;
@@ -45,7 +45,7 @@ class TgChatInputBar extends StatelessWidget {
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(8, 0, 8, 8 + bottomInset),
+      padding: EdgeInsets.fromLTRB(7, 0, 7, 9 + bottomInset),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 740),
@@ -84,6 +84,8 @@ class TgChatInputBar extends StatelessWidget {
                               Expanded(
                                 child: Text(
                                   '正在录制语音（AAC 32kbps）… 点右侧停止',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 13.5,
                                     color: TelegramColors.textPrimary,
@@ -160,163 +162,161 @@ class TgChatInputBar extends StatelessWidget {
                       ),
               ),
 
-              // 主输入行：左侧毛玻璃输入胶囊 + 右侧独立 48dp 圆钮
+              // 主输入岛：回形针、输入框、发送/语音同处一条玻璃胶囊内
               AnimatedSize(
                 duration: const Duration(milliseconds: 150),
                 curve: Curves.easeOutCubic,
                 alignment: Alignment.bottomCenter,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: <Widget>[
-                    Expanded(
-                      child: GlassSurface.capsule(
-                        radius: 24,
-                        padding: EdgeInsets.zero,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 48),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: <Widget>[
-                              const SizedBox(width: 16),
-                              Expanded(
-                                child: TextField(
-                                  controller: controller,
-                                  minLines: 1,
-                                  maxLines: 6,
-                                  cursorColor: TelegramColors.accent,
-                                  style: TextStyle(
-                                    color: TelegramColors.textPrimary,
-                                    fontSize: 16.5,
-                                    height: 1.32,
-                                  ),
-                                  textInputAction: TextInputAction.send,
-                                  onSubmitted: (_) => onSend(),
-                                  decoration: InputDecoration(
-                                    hintText: '消息',
-                                    hintStyle: TextStyle(
-                                      color: TelegramColors.textMuted,
-                                      fontSize: 16.5,
-                                    ),
-                                    border: InputBorder.none,
-                                    isDense: true,
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      vertical: 12,
-                                    ),
-                                  ),
-                                ),
+                child: GlassSurface.input(
+                  radius: TelegramMetrics.inputRadius,
+                  padding: EdgeInsets.zero,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 44),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: <Widget>[
+                        const SizedBox(width: 13),
+                        Expanded(
+                          child: TextField(
+                            controller: controller,
+                            minLines: 1,
+                            maxLines: 6,
+                            cursorColor: TelegramColors.accent,
+                            style: TextStyle(
+                              color: TelegramColors.textPrimary,
+                              fontSize: 18,
+                              height: 1.3,
+                            ),
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => onSend(),
+                            decoration: InputDecoration(
+                              filled: false,
+                              hintText: '消息',
+                              hintStyle: TextStyle(
+                                color: TelegramColors.textMuted,
+                                fontSize: 18,
                               ),
-                              // 输入文字时回形针按 TG 100ms 缩放淡出，避免挤占空间
-                              AnimatedOpacity(
-                                opacity: hasText ? 0 : 1,
-                                duration: const Duration(milliseconds: 110),
-                                child: AnimatedScale(
-                                  scale: hasText ? 0.5 : 1,
-                                  duration: const Duration(milliseconds: 110),
-                                  curve: Curves.easeOut,
-                                  child: IgnorePointer(
-                                    ignoring: hasText,
-                                    child: IconButton(
-                                      tooltip: '添加图片/视频/文件（自动走邮箱兜底）',
-                                      onPressed: onPickAttachment,
-                                      icon: Icon(
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              isDense: true,
+                              contentPadding: const EdgeInsets.only(
+                                top: 10,
+                                bottom: 11,
+                              ),
+                            ),
+                          ),
+                        ),
+                        // 输入文字时回形针按 TG 110ms 缩放淡出，避免挤占空间
+                        AnimatedOpacity(
+                          opacity: hasText ? 0 : 1,
+                          duration: const Duration(milliseconds: 110),
+                          child: AnimatedScale(
+                            scale: hasText ? 0.5 : 1,
+                            duration: const Duration(milliseconds: 110),
+                            curve: Curves.easeOut,
+                            child: IgnorePointer(
+                              ignoring: hasText,
+                              child: Tooltip(
+                                message: '添加图片/视频/文件（自动走邮箱兜底）',
+                                child: InkResponse(
+                                  onTap: onPickAttachment,
+                                  radius: 20,
+                                  child: SizedBox(
+                                    width: 36,
+                                    height: 44,
+                                    child: Center(
+                                      child: Icon(
                                         Icons.attach_file_rounded,
-                                        color: TelegramColors.textSecondary,
+                                        color: TelegramColors.glassIcon,
                                         size: 22,
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 7),
-                    // 右侧 48dp 独立圆钮：发送（品牌蓝实心）↔ 语音（毛玻璃）
-                    PressableScale(
-                      scale: 0.92,
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 160),
-                        switchInCurve: Curves.easeOutBack,
-                        switchOutCurve: Curves.easeIn,
-                        transitionBuilder: (child, anim) => FadeTransition(
-                          opacity: anim,
-                          child: ScaleTransition(
-                            scale: Tween<double>(begin: 0.45, end: 1.0).animate(
-                              anim,
                             ),
-                            child: child,
                           ),
                         ),
-                        child: showSend
-                            ? Material(
-                                key: const ValueKey<String>('fab-send'),
-                                color: TelegramColors.accent,
-                                shape: const CircleBorder(),
-                                elevation: 2,
-                                shadowColor: TelegramColors.accent.withValues(
-                                  alpha: 0.35,
-                                ),
-                                child: InkWell(
-                                  customBorder: const CircleBorder(),
-                                  onTap: sending ? null : onSend,
-                                  child: SizedBox(
-                                    width: 48,
-                                    height: 48,
-                                    child: Center(
-                                      child: sending
-                                          ? const SizedBox(
-                                              width: 20,
-                                              height: 20,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2.2,
-                                                color: Colors.white,
-                                              ),
-                                            )
-                                          : const Icon(
-                                              Icons.arrow_upward_rounded,
-                                              color: Colors.white,
-                                              size: 24,
-                                            ),
-                                    ),
-                                  ),
-                                ),
-                              )
-                            : GlassSurface.capsule(
-                                key: ValueKey<String>(
-                                  recording ? 'fab-stop-mic' : 'fab-mic',
-                                ),
-                                radius: 24,
-                                padding: EdgeInsets.zero,
-                                child: Material(
-                                  color: recording
-                                      ? TelegramColors.danger.withValues(
-                                          alpha: 0.22,
-                                        )
-                                      : Colors.transparent,
-                                  child: InkWell(
-                                    customBorder: const CircleBorder(),
-                                    onTap: onToggleVoice,
-                                    child: SizedBox(
-                                      width: 48,
-                                      height: 48,
-                                      child: Icon(
-                                        recording
-                                            ? Icons.stop_rounded
-                                            : Icons.mic_none_rounded,
-                                        color: recording
-                                            ? TelegramColors.danger
-                                            : TelegramColors.textSecondary,
-                                        size: 24,
+                        Padding(
+                          padding: const EdgeInsets.only(right: 4, bottom: 4),
+                          child: PressableScale(
+                            scale: 0.92,
+                            child: SizedBox(
+                              width: 36,
+                              height: 36,
+                              child: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 160),
+                                switchInCurve: Curves.easeOutBack,
+                                switchOutCurve: Curves.easeIn,
+                                transitionBuilder: (child, anim) =>
+                                    FadeTransition(
+                                      opacity: anim,
+                                      child: ScaleTransition(
+                                        scale: Tween<double>(
+                                          begin: 0.55,
+                                          end: 1.0,
+                                        ).animate(anim),
+                                        child: child,
                                       ),
                                     ),
-                                  ),
-                                ),
+                                child: showSend
+                                    ? Material(
+                                        key: const ValueKey<String>('fab-send'),
+                                        color: TelegramColors.accent,
+                                        shape: const CircleBorder(),
+                                        child: InkWell(
+                                          customBorder: const CircleBorder(),
+                                          onTap: sending ? null : onSend,
+                                          child: Center(
+                                            child: sending
+                                                ? const SizedBox(
+                                                    width: 16,
+                                                    height: 16,
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                          strokeWidth: 2,
+                                                          color: Colors.white,
+                                                        ),
+                                                  )
+                                                : const CustomPaint(
+                                                    size: Size(20, 20),
+                                                    painter: _SendGlyphPainter(),
+                                                  ),
+                                          ),
+                                        ),
+                                      )
+                                    : Material(
+                                        key: ValueKey<String>(
+                                          recording
+                                              ? 'fab-stop-mic'
+                                              : 'fab-mic',
+                                        ),
+                                        color: Colors.transparent,
+                                        shape: const CircleBorder(),
+                                        child: InkWell(
+                                          customBorder: const CircleBorder(),
+                                          onTap: onToggleVoice,
+                                          child: Center(
+                                            child: Icon(
+                                              recording
+                                                  ? Icons.stop_rounded
+                                                  : Icons.mic_none_rounded,
+                                              color: recording
+                                                  ? TelegramColors.danger
+                                                  : TelegramColors.glassIcon,
+                                              size: 23,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                               ),
-                      ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             ],
@@ -325,4 +325,46 @@ class TgChatInputBar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 白色纸飞机发送图标（形状参考 Telegram `send_plane_24`，72x72 视图）。
+class _SendGlyphPainter extends CustomPainter {
+  const _SendGlyphPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width / 72.0;
+    final path = Path()
+      ..moveTo(6.0 * s, 34.5 * s)
+      ..lineTo(64.5 * s, 7.5 * s)
+      ..lineTo(53.0 * s, 63.5 * s)
+      ..lineTo(37.5 * s, 45.0 * s)
+      ..close();
+    final paint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.fill;
+    canvas.drawPath(path, paint);
+    // 折线：机翼与机身的折痕留白
+    final fold = Paint()
+      ..color = TelegramColors.accent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.2 * s
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    canvas.drawPath(
+      Path()
+        ..moveTo(23.5 * s, 38.0 * s)
+        ..lineTo(64.5 * s, 7.5 * s),
+      fold,
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(23.5 * s, 38.0 * s)
+        ..lineTo(37.5 * s, 45.0 * s),
+      fold,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_SendGlyphPainter oldDelegate) => false;
 }

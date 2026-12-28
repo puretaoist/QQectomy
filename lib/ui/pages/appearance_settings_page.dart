@@ -113,20 +113,16 @@ class AppearanceSettingsPage extends ConsumerWidget {
 
                 const TelegramSectionHeader(text: '强调色'),
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
                   child: Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
+                    spacing: 8,
+                    runSpacing: 8,
                     children: <Widget>[
                       for (final c in accentChoices)
-                        ChoiceChip(
-                          avatar: CircleAvatar(
-                            backgroundColor: c.color,
-                            radius: 8,
-                          ),
-                          label: Text(c.name),
+                        _AccentSwatch(
+                          choice: c,
                           selected: prefs.accentId == c.id,
-                          onSelected: (_) => notifier.setAccent(c.id),
+                          onTap: () => notifier.setAccent(c.id),
                         ),
                     ],
                   ),
@@ -134,18 +130,25 @@ class AppearanceSettingsPage extends ConsumerWidget {
 
                 const TelegramSectionHeader(text: '聊天背景'),
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: <Widget>[
-                      for (final w in wallpaperChoices)
-                        ChoiceChip(
-                          label: Text(w.name),
-                          selected: prefs.wallpaperId == w.id,
-                          onSelected: (_) => notifier.setWallpaper(w.id),
-                        ),
-                    ],
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                  child: LayoutBuilder(
+                    builder: (ctx, c) {
+                      const gap = 10.0;
+                      final itemW = (c.maxWidth - gap * 2) / 3;
+                      return Wrap(
+                        spacing: gap,
+                        runSpacing: 12,
+                        children: <Widget>[
+                          for (final w in wallpaperChoices)
+                            _WallpaperSwatch(
+                              wallpaper: w,
+                              width: itemW,
+                              selected: prefs.wallpaperId == w.id,
+                              onTap: () => notifier.setWallpaper(w.id),
+                            ),
+                        ],
+                      );
+                    },
                   ),
                 ),
 
@@ -207,6 +210,157 @@ class AppearanceSettingsPage extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// Telegram 风格圆形强调色色点：选中时外圈同色描边 + 白色对勾。
+class _AccentSwatch extends StatelessWidget {
+  const _AccentSwatch({
+    required this.choice,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AccentChoice choice;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: choice.name,
+    child: Semantics(
+      button: true,
+      selected: selected,
+      label: '强调色：${choice.name}',
+      child: InkResponse(
+        onTap: onTap,
+        radius: 24,
+        child: SizedBox(
+          width: 44,
+          height: 44,
+          child: Center(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              width: 44,
+              height: 44,
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: selected
+                      ? choice.color
+                      : Colors.transparent,
+                  width: 2,
+                ),
+              ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: choice.color,
+                  shape: BoxShape.circle,
+                ),
+                child: selected
+                    ? const Icon(
+                        Icons.check_rounded,
+                        size: 20,
+                        color: Colors.white,
+                      )
+                    : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Telegram 风格渐变壁纸缩略图：直接渲染真实壁纸，选中时品牌色描边 + 对勾。
+class _WallpaperSwatch extends StatelessWidget {
+  const _WallpaperSwatch({
+    required this.wallpaper,
+    required this.width,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ChatWallpaper wallpaper;
+  final double width;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(14);
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '聊天背景：${wallpaper.name}',
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: radius,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              width: width,
+              height: 68,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                border: Border.all(
+                  color: selected
+                      ? TelegramColors.accent
+                      : Colors.transparent,
+                  width: 2,
+                ),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: ChatWallpaperBackground(
+                  wallpaperId: wallpaper.id,
+                  child: selected
+                      ? const Center(child: _SelectedBadge())
+                      : const SizedBox.expand(),
+                ),
+              ),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              wallpaper.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: selected
+                    ? TelegramColors.accent
+                    : TelegramColors.textSecondary,
+                fontWeight: selected
+                    ? FontWeight.w600
+                    : FontWeight.w400,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SelectedBadge extends StatelessWidget {
+  const _SelectedBadge();
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 22,
+    height: 22,
+    decoration: const BoxDecoration(
+      color: Color(0x66000000),
+      shape: BoxShape.circle,
+    ),
+    child: const Icon(Icons.check_rounded, size: 15, color: Colors.white),
+  );
 }
 
 class _SliderTile extends StatelessWidget {

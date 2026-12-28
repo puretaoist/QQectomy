@@ -47,10 +47,10 @@ class MessageBubble extends StatelessWidget {
     final bg = outgoing ? TelegramColors.bubbleOut : TelegramColors.bubbleIn;
     final fg = outgoing
         ? TelegramColors.bubbleOutText
-        : TelegramColors.textPrimary;
+        : TelegramColors.bubbleInText;
     final metaColor = outgoing
         ? TelegramColors.bubbleOutTime
-        : TelegramColors.textSecondary;
+        : TelegramColors.bubbleInTime;
 
     final maxW = math.min(
       MediaQuery.sizeOf(context).width * 0.78,
@@ -350,7 +350,9 @@ class MessageBubble extends StatelessWidget {
         TextSpan(
           text: url,
           style: TextStyle(
-            color: TelegramColors.accent,
+            color: message.outgoing
+                ? TelegramColors.bubbleLinkOut
+                : TelegramColors.bubbleLinkIn,
             decoration: TextDecoration.underline,
           ),
           recognizer: TapGestureRecognizer()

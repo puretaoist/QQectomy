@@ -11,6 +11,59 @@
 - 不把媒体缓存、联系人或签名密钥暴露给任意节点。
 - 所有构建、测试和最终验证通过 GitHub Actions CI 完成。
 
+## P1：依赖与工具链全量升级（审计于 2026-12-27）
+
+> 目标：所有已列入依赖的工具链和库全部升级到当前最新稳定版，不留旧大版本；**分批次提交、每批独立通过 CI verify + 构建**，禁止一次性混升导致无法定位回归。
+> 当前基线：Rust `nightly`（CI 实测 `1.103.0-nightly`）、Flutter 最新 tag `3.50.4`（本机 `3.50.3`）/ Dart `3.14.3`、AGP `9.3.1`、Kotlin `2.4.20`、Gradle `9.5.0`（最新 `9.9.4`）、CI 实测 NDK `30.0.16248370`（工作流兜底写死 `27.2.12479018`）。
+> 与下方“代码解耦与复用治理”的执行关系：先做批次 1（不动业务代码）→ 若准备做解耦治理，优先完成 `engine.rs` 纯搬运拆分再回来做批次 2/4/5；否则至少不要与解耦拆分放在同一个分支/同一批提交里同时进行。
+
+### 批次 1：构建链、CI 锁文件纪律与小版本对齐（低风险，可先行）
+- [ ] `android/gradle/wrapper/gradle-wrapper.properties`：Gradle `9.5.0` → `9.9.4`（同步 `gradle-wrapper.jar` 并校验哈希；若当前 AGP 不支持 9.9.4 则与下一项 AGP 升级一起做）。
+- [ ] `android/settings.gradle.kts`：`com.android.application` 与 `org.jetbrains.kotlin.android` 升至查询时最新稳定版（当前 AGP `9.3.1`、Kotlin `2.4.20`；升级后用 CI 验证 Java 17 `compileOptions` 和 NDK 配置兼容性）。
+- [ ] 统一 NDK 版本：`.github/workflows/android-release.yml` 删除硬编码回退 `27.2.12479018`，改为与 `flutter.ndkVersion`（或显式统一声明的最新稳定 NDK）一致；CI Rust `.so` 链接 NDK 与 Flutter Gradle 构建使用的 `ndkVersion` 保持一致，并验证 Android `minSdk 24` 兼容（当前 CI 脚本硬编码 `aarch64-linux-android24-clang`，需同步最新 NDK 工具链路径）。
+- [ ] Rust 补丁级跟进：`tokio` 1.55.0 → 1.55.1（及 `tokio` 生态组件）、`thiserror` → 最新补丁；提交更新后的 `Cargo.lock`。
+- [ ] CI 收紧可复现构建：`.github/workflows/android-release.yml` 中 `cargo test --locked || cargo test` 改为强制 `cargo test --locked --all-targets`（禁止锁文件解析失败时静默忽略 `--locked` 升级依赖）；三处 `cargo build --release` 同样加 `--locked`；Flutter 侧在锁文件受控时使用 `flutter pub get --enforce-lockfile`。
+- [ ] 清理重复锁文件版本（在后续批次升级直接依赖后自然收敛，目标单一版本）：`rand`（0.8.8 与 0.9.5 并存）、`base64`（0.22.1 与 0.23.1 并存）、`webpki-roots`（0.26.11 与 1.0.12 并存，统一 `lettre` 与 `rustls` 根证书策略）。
+
+### 批次 2：Rust 网络栈与 TLS 现代化（中等风险）
+- [ ] `tokio-tungstenite`：`0.26.2` → 最新稳定 **`0.30.0`**（检查 WebSocket `Message::Text` 的 `Utf8Bytes` 类型、代理隧道握手、tungstenite 错误变体与 ping/pong 语义；保持 `rustls-tls-webpki-roots` feature 对齐 `rustls` 主版本）。
+- [ ] `rustls`：稳定线保持最新 `0.23.x`（0.23.49+；若届时 `0.24` 正式稳定版已发布则一并升级），同步适配 `tokio-rustls` 最新版。
+- [ ] 消除全部 `rustls` deprecated 警告（当前 `engine.rs:385` `ring::default_provider().install_default()`、`email.rs:562` 与 `nostr.rs:767` `ClientConfig::builder()`）：
+  - [ ] 统一封装一个共享的 `tls_client_config()` 构造函数供 `lettre`、`nostr.rs` 与代理隧道共用，显式使用 `ClientConfig::builder_with_provider(...)` 和显式根证书。
+  - [ ] 评估将 provider 从 `ring` 切换为 `rustls` 的 `aws-lc-rs` 默认 provider（支持后量子混合密钥交换）以消掉 “no support for post-quantum algorithms” 提示；若 `aws-lc-rs` 在 Android arm64 NDK 交叉编译引入额外 C/CMake 工具链问题，则保持 `ring` provider 并用显式 `builder_with_provider` 消除弃用警告、在 README 说明取舍，不强行卡死 Android 构建。
+  - [ ] `webpki-roots` 升级到最新 `1.0.x`（与所选 `rustls` 版本兼容）。
+
+### 批次 3：Dart / Flutter 依赖与 Lints 全量升级
+- [ ] `pubspec.yaml` 的 Dart SDK 下限从 `>=3.5.0` 调整为当前实际使用的 Dart 稳定版本约束（如 `^3.14.0`，与 Flutter `3.50.x` 匹配），消除“声明很低、实际插件要求 `>=3.12`”的错配。
+- [ ] `flutter_lints`：`5.0.0` → 最新 **`6.0.0`**（执行 `dart analyze` 清理新增 lint 提示；按约束本机只跑 `dart analyze`，不改无关代码风格）。
+- [ ] `flutter_riverpod`：`2.6.1` → 最新 **`3.5.0`**（当前在 `main.dart`、`echo_controller.dart`、`ui_prefs.dart` 和 10 余个页面用到 `ConsumerWidget`/`ConsumerStatefulWidget`/`ref.watch`/`ref.read` 及 `Notifier`）：
+  - [ ] 迁移 `StateNotifier`/`StateProvider`/`Notifier` 写法到 Riverpod 3.x API（检查 `ui_prefs.dart` 的 `uiPrefsProvider` 和 `echoControllerProvider` 构建方式；Riverpod 3 对旧 `StateProvider`/`StateNotifierProvider` 导出方式有调整，需确认迁移路径）。
+  - [ ] 验证 `ProviderScope`、账号目录切换时 `uiPrefsProvider` 的重绑定与 `widget_test.dart` 中 `ProviderScope` overrides 写法兼容。
+- [ ] 已是最新包在升级批次中顺手复核并微调约束到 `^` 最新：确认 `ffi 2.2.0`、`path_provider 2.1.7`、`qr_flutter 4.1.0`、`extended_image 10.1.0`、`media_kit 1.2.6`/`media_kit_video 2.0.1`/`media_kit_libs_video 1.0.7`、`record 7.2.0`、`file_selector 1.1.0`、`url_launcher 6.3.3`、`open_filex 5.0.0`、`image 4.15.1`、`crypto 3.0.8` 保持在升级执行时的最新稳定版。
+- [ ] 后续新增 `lottie` 依赖时直接锁定最新稳定版（见表情包章节）。
+
+### 批次 4：存储与邮件解析库大版本升级（需要回归测试）
+- [ ] `rusqlite`：`0.32` → 最新稳定 **`0.44`**（自带 `bundled` SQLite 随之升级，`libsqlite3-sys` 从 0.30 系列跨多代）：
+  - [ ] 适配 `rusqlite` 新版 API（`params!`、事务 borrow 检查、`OptionalExtension`、错误类型映射）；验证 `Storage::migrate()` 的 `ensure_column`、`INSERT ... ON CONFLICT` 和 FTS5 全文检索在旧数据库升级、多账号切换、备份导出/恢复下全部正常。
+  - [ ] 回归测试：`PRAGMA integrity_check`、WAL 恢复、并发锁、FTS5 中文分词/搜索、加密 `.qqebackup` 往返后消息和媒体完全一致。
+- [ ] `mail-parser`：`0.9` → 最新稳定 **`1.1.2`**：
+  - [ ] 适配 `email.rs` 中 MIME/头部/附件解析 API 变更（`Message::parse`、header 枚举、attachment body 解码）。
+  - [ ] 用含 GBK/UTF-8 中文主题、中文文件名附件、多收件人引用链、纯邮箱回信与加密正文的真实邮件样本测试（确保 QQ 邮箱兜底不受影响）。
+
+### 批次 5：密码学全家桶成套升级（高风险，必须单独一轮且做兼容向量验证）
+> 这些 crate 共享 `digest` / `crypto-common` / `rand_core` / `elliptic-curve` trait，必须作为一个集合同时升级，不能只升其中一个造成 trait 版本冲突。
+- [ ] 一次性成套升级：
+  - [ ] `k256` `0.13.4` → **`0.14.0`**（`schnorr`、`ecdh`、`arithmetic` feature 与密钥派生 API 变更检查）。
+  - [ ] `chacha20` `0.9` → **`0.10`**、`chacha20poly1305` `0.10` → **`0.11`**（P2P `XChaCha20Poly1305`、备份/Vault AEAD 加解密 API）。
+  - [ ] `sha2` `0.10` → **`0.11`**、`hmac` `0.12` → **`0.13`**、`hkdf` `0.12` → **`0.13`**（同步 `digest` 0.11 API 与输出泛型类型变化）。
+  - [ ] `rand` `0.8` → **`0.10`**（代码中 `rand::random` / `thread_rng().gen_range` 改为新版 `rng()` / `random_range` API；同步 `p2p.rs` 的 `OsRng` 用法）；`bech32` `0.11` → **`0.12`**（`npub` 编解码 API）。
+  - [ ] `base64` 统一到最新 `0.23`（清理旧的 `0.22` 引用）。
+- [ ] 升级前先在现有版本下固化“已知答案测试向量”（固定 `nsec`、固定消息与时间戳、固定会话参数生成黄金向量），升级后逐项断言**逐字节一致**：
+  - [ ] Nostr `kind 1/14/13/1059/22242` Schnorr 签名与验签、事件 `id` SHA-256 摘要、`npub` Bech32 编码。
+  - [ ] NIP-44 ECDH 会话密钥与加解密往返、已有历史备份文件可解包。
+  - [ ] 加密账号备份 `.qqebackup`（KDF 与 AEAD 路径）旧格式升级后仍能解包；`nsec` 导入导出不变。
+- [ ] 若任一底层 trait 要求 `nightly` feature，可在保持 `channel = "nightly"` 下适配；若最新稳定版已有纯稳定实现则不额外开启不稳定 feature。
+
 ## P0：P2P 直连基础
 
 ### 协议与连接
@@ -44,6 +97,23 @@
 - [x] Rust 内核增加 P2P 命令与事件，并暴露给 Flutter；确保 Windows 与 Android 共用实现。
 - [x] 增加单元测试、环回测试、校验失败测试、断线重连测试和超时回退测试。
 - [ ] 真机验证：同一局域网、家庭 NAT、移动网络、对称 NAT/失败回退、后台切换和网络切换。
+
+### P2P 与通道显示（明确结果 + 整体简约）
+
+> 原则：不新增横幅、文字标签或弹层；**顺带精简现有啰嗦文案**，保留干净图标，点开才看原因。
+
+- [ ] 气泡右下角 11.5px 小图标只区分 4 态（`lib/ui/widgets/message_bubble.dart`），旁边不塞文字：
+  - [ ] P2P 直连成功：绿色 `🔗`/交换图标（保持现有样式）。
+  - [ ] 正在尝试 P2P（`sending` 且满足直连条件）：灰色小转圈。
+  - [ ] P2P 尝试失败已降级（经 Nostr/邮箱送达）：图标改为**橙色** Nostr/邮箱图标，一眼看出“走了降级”，普通未走 P2P 仍保持默认色不误标。
+  - [ ] 完全发送失败（`failed`）：沿用现有红色感叹号。
+- [ ] 精简现有显示（`lib/ui/pages/chat_pane.dart`）：
+  - [ ] 聊天顶栏副标题（当前 `🔗P2P · ⚡Nostr · ✉️邮箱 · 自动` 过长）：**去掉常驻的 `⚡Nostr`、`✉️邮箱` 罗列和 `preferredRoute.label` 尾巴**；仅在 P2P 已直连时简短显示 `P2P 直连`，否则留空（或显示对方短 npub），不再把支持哪些通道全堆上去。
+  - [ ] 长按菜单入口名“加密与通道详情”简化为“投递详情”。
+  - [ ] “投递详情”弹窗去掉括号宣传语（`🔗 P2P 直连（零中继）` → `P2P 直连`，`⚡ Nostr 中继（主力）` → `Nostr 中继`，`✉️ 标准邮箱（兜底）` → `邮箱`）；去掉单独的“传输通道”与“路由/降级”重复解释，合并为一行 `投递：P2P 直连` 或 `投递：Nostr 中继（P2P 失败已降级）`（原因直接复用现有 `fallbackReason`）。
+  - [ ] 群资料菜单里“当前通道策略：自动优先/强制 Nostr/强制邮箱”保持一行短文案即可，不再叠加表情符号堆砌。
+- [ ] 模型最小支撑：仅需让前端区分“未尝试”与“尝试过但失败”（优先复用/微调现有 `fallback_reason` 非空判断；确有必要再加一个轻量字段），同步保证降级完成后 `MessageUpdated` 原地刷新图标颜色。
+- [ ] Widget 测试覆盖 4 种图标状态（绿直连、灰转圈、橙降级、红失败）、未尝试不误标橙色，以及顶栏不再拼 `⚡Nostr · ✉️邮箱` 长串。
 
 ## P1：账号与密钥体系
 
@@ -133,10 +203,35 @@
 - [x] 增加迁移和测试：旧 `grp:` 群、自成员重复、成员列表含自己/不含自己、重复邮箱与 npub、群主移除成员、伪造群成员发消息、混合通道群发送和跨通道去重。
 - [ ] 后续再增加群公告、入群邀请链接/二维码、转让群主和多管理员。
 
+## P1：代码解耦与复用治理（前置工程项）
+
+> 现状评估：跨语言边界（`lib.rs` 97 行纯 C ABI + JSON）和独立模块（`crypto`、`vault`、`accounts`、`p2p` Actor）边界良好；问题集中在 `engine.rs`（5847 行上帝文件、单个 `impl` 跨 294～4954 行、`dispatch` 约 1660 行 55 分支、`lock().unwrap()` 117 处）以及社交控制双入口。
+> 约束：优先做**纯搬运拆分、不改外部行为与协议格式**；本机不跑编译，每次拆一个模块后即通过 CI verify 验证，避免大规模一次性重写引入回归（参考头像内嵌、E0382 因复制粘贴多分支漏改而生）。
+
+- [ ] 先做安全网：为待搬迁的核心行为补充现有引擎级特征测试（走 `handle_command` JSON 进出 + 真实 `serde_json` 线格式，不直接内存传枚举），保证拆分前后消息去重、联系人合并、群权限、头像哈希与缓存 pin 行为不变。
+- [ ] 纯搬运拆分 `engine.rs` 为目录模块（`rust/qqectomy_core/src/engine/`）：
+  - [ ] `engine/mod.rs`：结构体、账号/密钥/存储句柄生命周期、锁粒度封装（收敛散落的 `lock().unwrap()`，保持既有锁顺序）、`poll_events`/`push_event`。
+  - [ ] `engine/commands.rs`：保留统一 `CommandRequest` 解析与薄分发；把 55 个命令的实现体按领域拆到对应 handler（账号/资料、联系人、群、路由与 Relay、存储与配额），消除 1660 行巨型 match。
+  - [ ] `engine/social_inbox.rs`：把 `handle_social_control` 从 `EchoEngine` 剥离为独立模块/服务；**P2P 与 Nostr 两个入口统一调用这一个入口**，把 P2P 消费者里单独写的 `AvatarRequest` 拦截与限流（`engine.rs:1838` 附近）移入统一入口处理，消除两套规则。
+  - [ ] `engine/avatar.rs`：头像校验、`AvatarMeta` 解析/pin/释放、按哈希拉取统一收口（为“仅哈希信令 + 分片拉取”改造打好地基）。
+  - [ ] `engine/delivery.rs`：**统一投递与降级编排函数**（如 `deliver(recipients, payload, plan)`），收口当前分散在 `send_message` 600 行函数、`send_social_control`、`build_nip17_gift_wraps_ext` 6 处手工调用和 4 处 `deliver_via_email_async` 调用里的 P2P 尝试、Ack 超时、Nostr 内嵌/清单、Email 双路与 `MessageUpdated` 状态回写；头像信令、贴纸和 `p2p_outcome` 结果展示后续均复用这一个出口。
+- [ ] 模型与字段去重（随搬迁小步做，避免一次改崩序列化）：
+  - [ ] 抽 `AvatarMeta { sha256, mime, size }` 结构体替代 `SocialControl` 6 个变体里重复的 4 件套字段及 `engine.rs` 里的 4 元组 `(Option<String>, ...)` 传递；`data_b64` 仅在显式分片/内嵌载荷里出现。
+  - [ ] 消除 `engine.rs` 中散落的 `avatar_path` 手工推导，统一由 `Storage::find_media_by_sha256` 在查询出口填充。
+  - [ ] 媒体固定由裸布尔 `pinned` 改为按所有者的引用记录（关联下方“统一内容块与缓存”，修复误释放他人头像与本机已发附件未固定问题）。
+  - [ ] 渐进拆小 `storage.rs`（1334 行，7 类表混在单文件）：按 `contacts`、`conversations/messages`、`media`、`email_threads`、`kv/relays` 拆 `storage/` 子模块，共享同一 `Connection` 所有权，不改表结构。
+- [ ] Dart 侧契约与重复收敛：
+  - [ ] 建立命令名契约测试：Rust 测试导出 `CommandRequest` 全部 `snake_case` tag 集合，与 Dart 侧统一维护的 `Cmd` 常量类（替代 `echo_controller.dart` 里散落的约 57 处手敲字符串）比对，防拼写漂移。
+  - [ ] 把 `InMemoryEchoCoreClient`（`lib/ffi/echo_core_client.dart`，手写 55 个 `case`）从“模拟第二套业务规则”改为“记录调用参数 + 可编程预置响应/事件”的测试替身；保留的最小假状态只服务 Widget 冒烟测试，并加注释标明不覆盖真实引擎规则。
+  - [ ] 瘦身 Dart 大文件（只做纯抽离不改视觉）：`echo_controller.dart`（969 行、63 方法）拆出账号/备份、媒体/头像、事件同步子管理类或扩展文件；`home_shell.dart`（1382 行）、`chat_pane.dart`（1159 行）把请求横幅、资料弹窗、成员选择列表等已独立成块的子组件拆入 `lib/ui/widgets/`。
+- [ ] 验收标准：所有上述纯搬迁不改变 SQLite 表格式、Nostr/社交协议 tag、C ABI 签名和 UI 外观；GitHub Actions `verify`（Rust 测试 + `flutter analyze` + `flutter test`）全绿后再继续叠加头像与表情包新功能。
+
 ## P1：统一内容块与缓存
 
 - [ ] 迁移 `media_blobs`：增加 `mime`、`kind`、`pinned`、来源和必要引用信息。
 - [ ] 提供统一接口：写入、按哈希查询、读取、固定、取消固定、更新最近使用时间和清理。
+- [ ] 用“按所有者维度的引用/固定表”（如 `self_avatar`、`contact:<pk>`、`group:<id>`、`sent_msg`、后续 `sticker_pack`）替代裸布尔 `pinned`：取消一个引用只删对应行，确认无任何引用后才释放；修复 `release_avatar_pin_if_unused` 未检查 `contacts` 是否引用同一哈希的问题。
+- [ ] 好友当前头像、`sent_msg`（本机已发出的图片/文件原件，当前 `send_message` 未 pin 会被 LRU 或清缓存删掉）与收藏贴纸纳入固定引用；`clear_media_cache()` 只清理无人固定/引用的缓存 Blob。
 - [ ] 区分三类内容：
   - [ ] 远程缓存：头像、图片、视频预览等，可参与 LRU 淘汰。
   - [ ] 固定内容：当前头像、用户保存的文件、本机发送原件。
@@ -145,6 +240,12 @@
 - [ ] 为 P2P 数据提供访问控制：只允许联系人或同群成员按已知哈希请求，限流并防止枚举。
 - [ ] 现有附件写入、读取和清理流程迁移到统一缓存接口。
 - [ ] 验证 LRU、配额、并发写入、重复哈希、断电残留和缓存清空行为。
+- [ ] 资源按内容寻址只存一份：本地 `sha256` 命中时同一份 Blob 可被多条消息/贴纸引用；取消收藏、删除引用或清理缓存按各自引用关系处理，不误删仍在固定或被引用的内容。
+- [ ] 发送资源采用“引用优先、命中秒传”（仅限加密通道）：
+  - [ ] 在已有加密 P2P 会话内先发轻量哈希探测，对端本地命中则直接复用并回执，发送方跳过字节传输，消息只携带 `{sha256, size, mime}` 引用。
+  - [ ] 未命中时走现有 `P2P -> Nostr 小媒体内嵌 -> Email` 降级；群聊中多个已有该哈希的在线成员可作为拉取来源，避免重复分发同一字节。
+  - [ ] 接收方不轻信发送方声明的哈希/大小，所有按需拉取统一写 `.part`、自算 `SHA-256` 并校验图片合法性后才入库展示，防止哈希投毒。
+  - [ ] 哈希探测与引用禁止放入公开 Nostr 事件或公开 tag（热门表情哈希全局相同，公开会泄露“持有某图”）；大文件分片级去重延后评估。
 
 ## P1：头像
 
@@ -154,13 +255,62 @@
 - [x] 个人头像更新在已有 P2P 直连时优先端到端直连，失败或未连接时通过 Nostr 端到端资料消息通知联系人；好友邀请/接受消息携带当前头像完成初次引导；群头像仅群主可修改，随带签名的群状态更新经 P2P 优先、Nostr 兜底广播，接收端校验群主签名与版本，邀请被拒绝/群解散/退群后释放固定。
 - [x] 有本地缓存时直接显示；未命中且已有 P2P 直连时按已知哈希向双向联系人或同群成员自动拉取，请求限流且只返回对方当前头像；加载中或图片解码失败继续显示首字占位，不阻塞聊天。
 - [x] 对方离线、校验失败或旧版本重放时保留已有/首字头像，不阻塞聊天。
-- [x] 初次建立联系时可随加密资料消息携带压缩后的小头像，作为 P2P 不可用时的引导兜底。
+- [ ] ~~初次建立联系时可随加密资料消息携带压缩后的小头像，作为 P2P 不可用时的引导兜底。~~（实测大包投递失败，改由下方“仅哈希信令 + 分片拉取”取代）
 - [x] 当前头像保持固定；更新头像后取消旧头像固定并允许 LRU 淘汰，清空媒体缓存不删除当前头像。
-- [x] 本地缓存未命中时按需向在线联系人尝试 P2P 获取；资料更新与好友引导仍随 P2P/Nostr E2E 携带小头像，作为离线兜底。
+- [ ] ~~本地缓存未命中时按需向在线联系人尝试 P2P 获取；资料更新与好友引导仍随 P2P/Nostr E2E 携带小头像，作为离线兜底。~~（内嵌方案已废弃，分片按需拉取见下）
 - [x] 群头像：会话列表、联系人页群列表、聊天顶栏与群资料面板显示本地缓存的群头像；未命中且群主在线时按已知哈希经 P2P 拉取，失败保留群图标占位；待接受邀请的头像不固定，避免恶意邀请占用缓存。
 - [ ] 补充邮箱兜底拉取与纯邮箱联系人头像（纯邮箱联系人没有 Nostr 公钥，无法验证头像来源，暂不启用）。
 - [ ] 后续支持：同群成员验签后共享已缓存头像，减少对资料所有者在线状态的依赖。
 - [x] 增加重复头像内容寻址去重、头像替换/移除、备份恢复固定、离线占位与恶意 PNG/尺寸限制测试；补充群头像设置/清除、群头像访问控制、远端签名群更新携带头像与伪造更新拒绝测试。
+
+### 头像投递失效根因与修复（高优先，取代“内嵌 base64 兜底”旧方案）
+
+> 实测现象：好友自己设置了头像，本端始终只显示首字占位。根因是内嵌 base64 把控制消息撑成几十 KB 大包，P2P 与公共 Relay 两条链路都会丢/拒收，且客户端静默失败。
+> - P2P：`send_social_control` 只要 P2P 在线就只走 P2P；40KB+ JSON 经 `send_control_frame` 塞进**单个 UDP 包**，公网 IP 分片极易丢失。普通聊天仅几百字节所以正常。
+> - Nostr：P2P 2.5s 无 Ack 超时后降级 Nostr，40KB+ 内容再经 Seal + Gift Wrap 两层 NIP-44 加密膨胀至约 60KB，超出常见公共 Relay 16KB～32KB 单事件上限；`nostr.rs` 未处理 `OK`/`NOTICE` 回执，`publish_events` 写入 WebSocket 队列即返回成功。
+> - 恶性循环：整条 `ProfileUpdate` 未送达 → 本端 `contact.avatar_sha256` 为 `null` → 前端 `echo_controller.dart` 只在 `avatarSha256` 非空时才调 `request_avatar`，因此永远不会主动去拉头像。
+
+- [ ] 信令瘦身：`ProfileUpdate`、`FriendInvite`、`FriendAccept`、`GroupInvite`/`GroupUpdate` 仅携带签名覆盖的 `avatar_sha256`（及 mime/size），**不再内嵌 `avatar_data_b64`**，将资料控制消息稳定控制在 1KB 以内；本地发送方对已 pin 头像字节保持可拉取。
+- [ ] 按哈希分片拉取（替代单 UDP 大包 `AvatarResponse`）：
+  - [ ] P2P 拉取字节走分块传输或 ≤2KB 分片帧重组（带序号、超时、总大小上限与 SHA-256 校验），禁止把 >16KB 内容塞进单个 UDP 数据报。
+  - [ ] 拉取失败/无 P2P 直连时提供受大小限制保护的兜底（压缩后分片 NIP-17 或明确提示对方暂离线），严禁未经分片将 >28KB 内容投往公共 Relay。
+- [ ] 前端拉取触发与状态联动：
+  - [ ] 收到 `ContactUpdated`/`ConversationUpdated` 时，凡 `avatarSha256` 非空而本地无对应文件即触发拉取（不再只依赖 `request_avatar` 非空哈希的旧前提，并做防抖/退避，避免循环拉取）。
+  - [ ] `AvatarResponse` 收齐分片并校验通过后立即刷新联系人/会话头像事件并触发对应 UI 重建；向他人拉群头像超时时更换备选在线群成员作为来源。
+- [ ] Nostr 发布结果回执：
+  - [ ] `nostr.rs` worker 解析 Relay 返回的 `["OK", event_id, accepted, reason]` 与 `["NOTICE", msg]`；`accepted=false` 或连接关闭时在状态与诊断信息中体现失败原因，不能静默视为已投递。
+  - [ ] 社交控制广播增加投递失败可观测性（记录成功 P2P/Nostr 目标数或失败原因日志，不记录明文头像字节），区分“对端不在线”和“消息被拒收”。
+- [ ] 同步其他断点一并收口：
+  - [ ] `broadcast_profile_update` 收件范围扩展到“双向联系人 + 已接受群的公钥成员”；非好友群成员头像存入独立轻量资料缓存（不自动转为好友），聊天气泡头像 `avatarPathForSenderId` 支持查询该缓存。
+  - [ ] `UpsertDirectChat` 补充合并 `pending_avatar_sha:{pk}`；群成员收到未加好友者发来的消息时按已知哈希尝试拉取群共享头像。
+  - [ ] 解决换设备/恢复仅 `nsec` 后 `profile_version` 从 1 重计导致旧联系人永久拒收的问题（如单调时钟/时间戳基线或允许更高 `ts` 的签名资料重置版本基线）。
+  - [ ] 好友当前有效头像纳入固定保护（默认 pin 或独立引用，不因“清空媒体缓存”丢失）；`AvatarRequest` 限流键改为 `(peer_pubkey, group_id/sha256)` 维度并放宽正常连续拉取（如 1s 内合并、每分钟上限），避免个人头像与群头像互相抢 5s 限流。
+  - [ ] 个人头像拉取允许从缓存了该哈希的在线双向联系人/同群成员获取（访问控制仍校验请求方与对方关系，应答方只返回自己已持有的哈希对应字节）。
+- [ ] 回归测试与真机验证：
+  - [ ] 单测改走“真实 `serde_json` 序列化 → P2P/ Nostr 线格式编码 → 对端解析 → `handle_social_control`”，断言信令 JSON < 2KB，不再只在内存里传枚举。
+  - [ ] 覆盖：仅哈希 ProfileUpdate 到达后触发拉取 → 分片传输（模拟乱序/丢片/重传）→ 哈希校验入库 → UI 显示头像；超大包不再走单 UDP 帧；Relay 返回 `OK=false` 能被识别；清缓存后好友头像仍在。
+  - [ ] 真机/跨网络双客户端实测：A 设置/更换/清除头像，B 在 P2P 直连与纯 Nostr 两种场景下均在数秒内看到变化；互加好友、群内未加好友成员、清缓存后重拉分别验证。
+
+## P2：表情包与贴纸
+
+- [ ] MVP 静态贴纸（不做商城、不依赖远程 URL 加载）：
+  - [ ] 随包内置一套原创企鹅静态贴纸包（PNG/透明背景，离线可用、无第三方版权风险），与品牌图标风格统一。
+  - [ ] 消息与 `ContentKind` 增加显式贴纸类型（兼容旧端：正文带 `[表情]` 占位，未知类型不崩溃）；UI 以无气泡底色、按宽高比约 120～150px 渲染贴纸，点击预览，会话摘要显示 `[表情]`。
+  - [ ] 发送路由复用现有内容分级：已有 P2P 直连走 P2P，无直连且 ≤28KB 走 NIP-17 Gift Wrap 小媒体内嵌，超限或失败再走邮箱附件，不新增平行传输协议。
+  - [ ] 输入面板提供“最近使用 / 收藏 / 内置 / 我的表情”分栏；收藏贴纸 `pinned` 不参与 LRU 清理，最近使用记录使用频率和时间。
+- [ ] 自定义贴纸与表情包：
+  - [ ] 相册选图自动缩放/压缩（首版最长边 ≤512px、目标 ≤28KB 以支持 Nostr 内嵌，保留透明通道），按哈希自动去重；用户保存到“我的表情”的贴纸固定保留。
+  - [ ] 支持 **Lottie 动效贴纸**（与静态贴纸共用同一套按哈希存储、拉取和发送链路，按 MIME 区分 `application/lottie+json`）：
+    - [ ] 新增 `lottie` Flutter 渲染依赖（纯 Dart 渲染，支持 Android/Windows/Linux，不引入额外原生解码库；引入前确认最新稳定版本与包体积）。
+    - [ ] 支持 Lottie JSON / `.lottie`（zip 压缩）导入与解析，私人收藏场景兼容 Telegram 导出的 `.tgs`（gzip 压缩 Lottie JSON）；不内置第三方版权贴纸进安装包。
+    - [ ] 单张贴纸目标 ≤20KB（预留 base64 膨胀后仍低于公共 Relay 限制，支持直接走 NIP-17 小媒体内嵌）；超过阈值走“哈希引用 + P2P 按需拉取”。
+    - [ ] 安全与性能限制：限制解压后 JSON ≤256KB、图层数 ≤100、时长 ≤3s（不执行脚本表达式），防止恶意构造复杂动画耗尽 CPU。
+    - [ ] 列表/历史性能与封面：为 Lottie 贴纸生成首帧 PNG 静态缩略图（会话列表显示缩略图或 `[动效表情]`，旧版本客户端也能看）；聊天列表仅播放屏幕内可见贴纸，滑出可视区暂停以省电降温；支持长按暂停/查看静态帧。
+  - [ ] 支持自建/编辑/删除贴纸包；整包分享通过加密 `SocialControl` 发送包名、封面哈希和有序贴纸哈希列表，接收方按需拉取，不一次性把整包塞进 Nostr。
+  - [ ] 把头像的“按已知哈希经 P2P 拉取 + 校验 + 本地缓存”抽成通用接口供贴纸/缩略图复用；旧缓存被清理且原发送者不在线时显示可重试占位，不承诺永久找回。
+  - [ ] 安全校验复用并泛化头像 PNG 检查：仅允许 PNG/WebP（动图另评估 GIF/WebP 并限制帧数、单帧尺寸和总像素），拒绝 SVG，限制解码像素与文件大小，强制校验 `sha256` 匹配。
+  - [ ] 同账号多设备同步表情包元数据（收藏、自建包清单）走 self-wrap 同步，媒体字节按 manifest 通过同账号设备间 P2P 拉取。
+  - [ ] 测试：内置包离线渲染、重复哈希去重、跨 P2P/Nostr/邮箱三通道投递、按哈希引用与秒传跳过字节、伪造哈希投毒拒绝、超像素/恶意图片拒绝、缓存清理后引用一致性与多端同步幂等。
 
 ## P1：Nostr 投递与元数据修正
 
@@ -259,5 +409,7 @@
 - 不对所有消息机械执行串行的 `P2P -> Nostr -> Email`；普通文字不等待 P2P 超时，大文件不进入 Nostr。
 - 不把明文消息、明文头像或明文附件上传到公开对象存储或公开 Relay；允许的小内容只能通过现有端到端加密信封传输。
 - 不开放整个本地缓存给 P2P 节点访问。
+- 不做常在线旧手机/专用“资源缓存节点”，不维护任何中心化媒体存储服务器；资源只在本机或对方设备间加密按需传输。
+- 不做在线表情商城或从远程 URL 自动加载贴纸，避免引入外部图床、第三方内容追踪和明文上传。
 - 不在当前阶段引入 MLS、SimpleX SMP、Tor/I2P、DHT 或区块链。
 - 不内置公共大模型账号或免费额度，不新增官方 AI 代理服务器，不默认把聊天发送给第三方模型。

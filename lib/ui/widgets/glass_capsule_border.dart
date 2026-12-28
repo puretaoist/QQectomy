@@ -22,20 +22,45 @@ Color solveSrcColor(Color bg, Color target, double alpha) {
 class GlassCapsule {
   GlassCapsule._();
 
-  static const double alpha = 0.78;
+  /// LiteMode.FLAG_LIQUID_GLASS 开启时官方用 0.85，关闭时 0.76。
+  static const double alpha = 0.76;
   static const double strokeWidth = 0.4;
-  static const double blurSigma = 20;
-  static const double shadowBlurRadius = 3.75;
+  static const double blurSigma = 24;
+  static const double shadowBlurRadius = 2.667;
   static const Offset shadowOffset = Offset(0, 0.85);
 
-  static Color fill() =>
-      solveSrcColor(TelegramColors.bgApp, TelegramColors.bgGlassPanel, alpha);
+  /// mainTabs 底栏胶囊（solveSrcColor(bg, glass_targetMainTabs, 0.76)）。
+  static Color tabFill() =>
+      solveSrcColor(TelegramColors.bgApp, TelegramColors.glassTargetTabs, alpha);
 
-  static Color strokeTop() =>
-      TelegramColors.isDark ? Colors.transparent : const Color(0x11000000);
+  /// topPanelChatActivity：基色 chat_topPanelBackground * 0.76。
+  static Color chatTopFill() =>
+      TelegramColors.chatTopPanelBg.withValues(alpha: alpha);
 
-  static Color strokeBottom() =>
-      TelegramColors.isDark ? Colors.transparent : const Color(0x20000000);
+  /// 输入岛：浅色 216/255，暗色 0.76（ChatActivity.java blurredBackgroundColorProvider）。
+  static Color inputFill() => TelegramColors.messagePanelBg.withValues(
+    alpha: TelegramColors.isDark ? alpha : 216 / 255,
+  );
+
+  static Color strokeTop() => TelegramColors.isDark
+      ? const Color(0x06FFFFFF)
+      : const Color(0x11000000);
+
+  static Color strokeBottom() => TelegramColors.isDark
+      ? const Color(0x11FFFFFF)
+      : const Color(0x20000000);
+
+  static Color chatTopStrokeTop() =>
+      TelegramColors.isDark ? const Color(0x20FFFFFF) : Colors.white;
+
+  static Color chatTopStrokeBottom() =>
+      TelegramColors.isDark ? const Color(0x14FFFFFF) : Colors.white;
+
+  static Color inputStrokeTop() =>
+      TelegramColors.isDark ? const Color(0x16FFFFFF) : Colors.white;
+
+  static Color inputStrokeBottom() =>
+      TelegramColors.isDark ? const Color(0x14FFFFFF) : Colors.white;
 
   static List<BoxShadow> shadows() => <BoxShadow>[
     BoxShadow(
@@ -44,6 +69,16 @@ class GlassCapsule {
           : const Color(0x20000000),
       blurRadius: shadowBlurRadius,
       offset: shadowOffset,
+    ),
+  ];
+
+  static List<BoxShadow> chatTopShadows() => <BoxShadow>[
+    BoxShadow(
+      color: TelegramColors.isDark
+          ? Colors.transparent
+          : const Color(0x20000000),
+      blurRadius: 2.5,
+      offset: const Offset(0, 0.85),
     ),
   ];
 }

@@ -110,8 +110,8 @@ class MyProfilePage extends ConsumerWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '⚡ Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount} 在线'
-                      '  ·  ✉️ ${ctrl.emailConfig.enabled ? ctrl.emailConfig.email : "邮箱未配置"}',
+                      'Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount} 在线'
+                      '  ·  ${ctrl.emailConfig.enabled ? ctrl.emailConfig.email : "邮箱未配置"}',
                       style: TextStyle(
                         fontSize: 13.5,
                         color: TelegramColors.textSecondary,

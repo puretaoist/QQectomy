@@ -1,4 +1,4 @@
-/// Telegram 13 统一毛玻璃表面（基于 Flutter 原生 BackdropFilter + ClipRRect）与毛玻璃底部弹层。
+/// Telegram 统一毛玻璃表面（基于 Flutter 原生 BackdropFilter + ClipRRect）与底部弹层。
 library;
 
 import 'dart:ui' as ui;
@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 
 import '../theme/telegram_theme.dart';
 import 'glass_capsule_border.dart';
+
+enum _GlassKind { custom, mainTabs, chatTop, input }
 
 class GlassSurface extends StatelessWidget {
   const GlassSurface({
@@ -19,9 +21,9 @@ class GlassSurface extends StatelessWidget {
     this.padding,
     this.shadow = false,
     this.alignment,
-  }) : capsule = false;
+  }) : _kind = _GlassKind.custom;
 
-  /// Telegram 官方玻璃胶囊档（顶部三胶囊、悬浮输入栏、跳到底部圆钮、4 槽底栏共用）。
+  /// 主界面 Tab 胶囊（mainTabs 参数）。
   const GlassSurface.capsule({
     super.key,
     required this.child,
@@ -29,7 +31,33 @@ class GlassSurface extends StatelessWidget {
     this.showBorder = true,
     this.padding,
     this.alignment,
-  }) : capsule = true,
+  }) : _kind = _GlassKind.mainTabs,
+       color = null,
+       blurSigma = GlassCapsule.blurSigma,
+       shadow = true;
+
+  /// 聊天页顶栏胶囊（topPanelChatActivity 参数）。
+  const GlassSurface.chatTop({
+    super.key,
+    required this.child,
+    this.radius = 23,
+    this.showBorder = true,
+    this.padding,
+    this.alignment,
+  }) : _kind = _GlassKind.chatTop,
+       color = null,
+       blurSigma = GlassCapsule.blurSigma,
+       shadow = true;
+
+  /// 聊天页输入岛（ChatActivity blurredBackgroundColorProvider 参数）。
+  const GlassSurface.input({
+    super.key,
+    required this.child,
+    this.radius = 22,
+    this.showBorder = true,
+    this.padding,
+    this.alignment,
+  }) : _kind = _GlassKind.input,
        color = null,
        blurSigma = GlassCapsule.blurSigma,
        shadow = true;
@@ -42,37 +70,69 @@ class GlassSurface extends StatelessWidget {
   final EdgeInsetsGeometry? padding;
   final bool shadow;
   final AlignmentGeometry? alignment;
-  final bool capsule;
+  final _GlassKind _kind;
 
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final base = capsule
-        ? GlassCapsule.fill()
-        : (color ?? TelegramColors.bgGlassPanel.withValues(alpha: 0.78));
     final br = BorderRadius.circular(radius);
+    late final Color base;
+    late final Color strokeTop;
+    late final Color strokeBottom;
+    late final List<BoxShadow> boxShadows;
+    switch (_kind) {
+      case _GlassKind.mainTabs:
+        base = GlassCapsule.tabFill();
+        strokeTop = GlassCapsule.strokeTop();
+        strokeBottom = GlassCapsule.strokeBottom();
+        boxShadows = GlassCapsule.shadows();
+        break;
+      case _GlassKind.chatTop:
+        base = GlassCapsule.chatTopFill();
+        strokeTop = GlassCapsule.chatTopStrokeTop();
+        strokeBottom = GlassCapsule.chatTopStrokeBottom();
+        boxShadows = GlassCapsule.chatTopShadows();
+        break;
+      case _GlassKind.input:
+        base = GlassCapsule.inputFill();
+        strokeTop = GlassCapsule.inputStrokeTop();
+        strokeBottom = GlassCapsule.inputStrokeBottom();
+        boxShadows = GlassCapsule.chatTopShadows();
+        break;
+      case _GlassKind.custom:
+        base = color ?? TelegramColors.bgGlassPanel.withValues(alpha: 0.78);
+        strokeTop = dark ? const Color(0x1AFFFFFF) : Colors.white;
+        strokeBottom = strokeTop;
+        boxShadows = shadow
+            ? <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.28 : 0.12),
+                  blurRadius: 12,
+                  offset: const Offset(0, 3),
+                ),
+              ]
+            : const <BoxShadow>[];
+        break;
+    }
 
     Widget content = Container(
       padding: padding,
       alignment: alignment,
       decoration: BoxDecoration(color: base, borderRadius: br),
-      foregroundDecoration: !capsule && showBorder
+      foregroundDecoration: _kind == _GlassKind.custom && showBorder
           ? BoxDecoration(
               borderRadius: br,
-              border: Border.all(
-                color: dark ? const Color(0x1AFFFFFF) : Colors.white,
-                width: 0.55,
-              ),
+              border: Border.all(color: strokeTop, width: 0.55),
             )
           : null,
       child: child,
     );
 
-    if (capsule && showBorder) {
+    if (_kind != _GlassKind.custom && showBorder) {
       content = GlassCapsuleBorder(
         radius: radius,
-        topColor: GlassCapsule.strokeTop(),
-        bottomColor: GlassCapsule.strokeBottom(),
+        topColor: strokeTop,
+        bottomColor: strokeBottom,
         strokeWidth: GlassCapsule.strokeWidth,
         child: content,
       );
@@ -88,29 +148,18 @@ class GlassSurface extends StatelessWidget {
 
     if (!shadow) return surface;
     return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: br,
-        boxShadow: capsule
-            ? GlassCapsule.shadows()
-            : <BoxShadow>[
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: dark ? 0.28 : 0.12),
-                  blurRadius: 12,
-                  offset: const Offset(0, 3),
-                ),
-              ],
-      ),
+      decoration: BoxDecoration(borderRadius: br, boxShadow: boxShadows),
       child: surface,
     );
   }
 }
 
-/// Telegram 毛玻璃底部弹层（封装 Flutter 原生 showModalBottomSheet + BackdropFilter）。
+/// 底部弹层：TG 弹层圆角 14dp，暗色不透明底色保证表单可读性。
 Future<T?> showGlassSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool isScrollControlled = false,
-  double radius = 16,
+  double radius = 14,
   Color barrierColor = const Color(0x59000000),
 }) => showModalBottomSheet<T>(
   context: context,
@@ -121,14 +170,11 @@ Future<T?> showGlassSheet<T>({
     final br = BorderRadius.vertical(top: Radius.circular(radius));
     return ClipRRect(
       borderRadius: br,
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-        child: Material(
-          color: TelegramColors.bgSidebar.withValues(alpha: 0.92),
-          clipBehavior: Clip.antiAlias,
-          shape: RoundedRectangleBorder(borderRadius: br),
-          child: SafeArea(top: false, child: builder(ctx)),
-        ),
+      child: Material(
+        color: TelegramColors.bgGlassPanel,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(borderRadius: br),
+        child: SafeArea(top: false, child: builder(ctx)),
       ),
     );
   },

@@ -448,8 +448,8 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                     topInset: topInset,
                     title: 'QQectomy',
                     subtitle:
-                        '⚡ Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
-                        '  ·  ✉️ ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
+                        'Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
+                        '  ·  ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
                     actions: <Widget>[
                       TgActionBar.iconButton(
                         icon: Icons.search_rounded,
@@ -585,9 +585,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                                       ),
                                       trailing: Text(
                                         switch (m.transport) {
-                                          TransportKind.p2p => '🔗P2P',
-                                          TransportKind.nostr => '⚡Nostr',
-                                          TransportKind.email => '✉️邮箱',
+                                          TransportKind.p2p => 'P2P',
+                                          TransportKind.nostr => 'Nostr',
+                                          TransportKind.email => '邮箱',
                                         },
                                         style: TextStyle(
                                           fontSize: 11.5,
@@ -1161,9 +1161,7 @@ class _MainTabBarState extends State<_MainTabBar>
 
   Widget _pillHighlight() => DecoratedBox(
     decoration: BoxDecoration(
-      color: TelegramColors.glassTabSelected.withValues(
-        alpha: TelegramColors.isDark ? 0.16 : 0.11,
-      ),
+      color: TelegramColors.glassTabSelected.withValues(alpha: 0.09),
       borderRadius: BorderRadius.circular(_MainTabBar.radius - 4),
     ),
   );
@@ -1200,9 +1198,10 @@ class _GlassTabButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final fg = selected
         ? TelegramColors.glassTabSelectedText
-        : TelegramColors.glassTabUnselected.withValues(
-            alpha: TelegramColors.isDark ? 0.72 : 0.78,
-          );
+        : TelegramColors.glassTabUnselected;
+    final glyphColor = selected
+        ? TelegramColors.glassTabSelected
+        : TelegramColors.glassTabUnselected;
 
     Widget glyph;
     if (index < 3) {
@@ -1222,7 +1221,7 @@ class _GlassTabButton extends StatelessWidget {
           selected ? filled : outlined,
           key: ValueKey<bool>(selected),
           size: 23,
-          color: fg,
+          color: glyphColor,
         ),
       );
     } else {
@@ -1256,7 +1255,7 @@ class _GlassTabButton extends StatelessWidget {
                 height: 16,
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF229AF0),
+                  color: TelegramColors.badge,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 alignment: Alignment.center,

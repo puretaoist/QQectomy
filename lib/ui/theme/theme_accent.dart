@@ -20,7 +20,7 @@ class AccentChoice {
 }
 
 const List<AccentChoice> accentChoices = <AccentChoice>[
-  AccentChoice(id: 'default', color: Color(0xFF61A3D7), isDefault: true),
+  AccentChoice(id: 'default', color: Color(0xFF229AF0), isDefault: true),
   AccentChoice(id: 'violet', color: Color(0xFF8774E1)),
   AccentChoice(id: 'blue', color: Color(0xFF3390EC)),
   AccentChoice(id: 'cyan', color: Color(0xFF1CA9C9)),

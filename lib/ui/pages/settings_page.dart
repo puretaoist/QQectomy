@@ -105,8 +105,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             onBack: widget.showBack ? () => Navigator.of(context).pop() : null,
             title: '设置',
             subtitle:
-                '⚡ Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
-                '  ·  ✉️ ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
+                'Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
+                '  ·  ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
           ),
           Expanded(
             child: ListView(
@@ -151,7 +151,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
 
                 // 2. 密钥保险箱与应用锁
-                const TelegramSectionHeader(text: '🔐 安全与密钥保护'),
+                const TelegramSectionHeader(text: '安全与密钥保护'),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: Container(
@@ -188,9 +188,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 ],
                               ),
                             ),
-                            FilledButton.tonal(
+                            TgButton(
+                              label: ctrl.appLockEnabled ? '关闭 PIN' : '设置 PIN',
+                              dense: true,
                               onPressed: () => _manageAppLockPin(context, ctrl),
-                              child: Text(ctrl.appLockEnabled ? '关闭 PIN' : '设置 PIN'),
                             ),
                           ],
                         ),
@@ -212,7 +213,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 // 3. Nostr 中继与代理
                 TelegramSectionHeader(
                   text:
-                      '⚡ Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
+                      'Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
                 ),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -245,30 +246,35 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               ),
                               onPressed: () => ctrl.reconnectRelays(),
                             ),
-                            TextButton.icon(
-                              icon: const Icon(Icons.add, size: 18),
-                              label: const Text('添加'),
+                            TgButton(
+                              label: '添加',
+                              icon: Icons.add_rounded,
+                              dense: true,
                               onPressed: () =>
                                   _showAddRelayDialog(context, ctrl),
                             ),
                           ],
                         ),
+                        const SizedBox(height: 6),
                         TextField(
                           controller: _proxyCtl,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            color: TelegramColors.textPrimary,
+                          ),
                           decoration: const InputDecoration(
-                            labelText:
-                                'Nostr 代理（国内直连超时时填，如 http://127.0.0.1:7890）',
-                            hintText: '留空直连，支持 http:// 与 socks5://',
-                            isDense: true,
+                            labelText: 'Nostr 代理',
+                            hintText: 'http://127.0.0.1:7890（留空直连，支持 http/socks5）',
                           ),
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 10),
                         Wrap(
                           spacing: 8,
-                          runSpacing: 6,
+                          runSpacing: 8,
                           children: <Widget>[
-                            ActionChip(
-                              label: const Text('重置为国内直连中继'),
+                            TgButton(
+                              label: '重置直连中继',
+                              dense: true,
                               onPressed: () async {
                                 final messenger = ScaffoldMessenger.of(context);
                                 await ctrl.resetDefaultRelays();
@@ -279,16 +285,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 );
                               },
                             ),
-                            ActionChip(
-                              label: const Text('填入 127.0.0.1:7890'),
+                            TgButton(
+                              label: '填入本地代理',
+                              dense: true,
                               onPressed: () =>
                                   _proxyCtl.text = 'http://127.0.0.1:7890',
                             ),
-                            ActionChip(
-                              label: const Text('清空直连'),
+                            TgButton(
+                              label: '清空',
+                              dense: true,
                               onPressed: () => _proxyCtl.clear(),
                             ),
-                            FilledButton.tonal(
+                            TgButton(
+                              label: '保存并重连',
+                              dense: true,
+                              primary: true,
                               onPressed: () async {
                                 final messenger = ScaffoldMessenger.of(context);
                                 await ctrl.setNostrProxy(_proxyCtl.text);
@@ -298,7 +309,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   ),
                                 );
                               },
-                              child: const Text('保存并重连'),
                             ),
                           ],
                         ),
@@ -365,7 +375,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
 
                 // 3. 邮箱兜底（QQ 邮箱一键预设）
-                const TelegramSectionHeader(text: '✉️ 邮箱兜底（兼容 QQ 邮箱）'),
+                const TelegramSectionHeader(text: '邮箱兜底（兼容 QQ 邮箱）'),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: Container(
@@ -409,9 +419,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 8),
-                        ActionChip(
-                          label: const Text('一键填入 QQ 邮箱参数'),
+                        const SizedBox(height: 10),
+                        TgButton(
+                          label: '一键填入 QQ 邮箱参数',
+                          dense: true,
                           onPressed: () {
                             setState(() {
                               _emailEnabled = true;
@@ -423,20 +434,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             });
                           },
                         ),
+                        const SizedBox(height: 10),
                         TextField(
                           controller: _emailCtl,
                           keyboardType: TextInputType.emailAddress,
                           decoration: const InputDecoration(
-                            labelText: '邮箱地址（如 123456@qq.com，只填 QQ 号会自动补全）',
+                            labelText: '邮箱地址',
+                            hintText: '如 123456@qq.com，只填 QQ 号自动补全',
                           ),
                         ),
+                        const SizedBox(height: 10),
                         TextField(
                           controller: _authCtl,
                           obscureText: true,
                           decoration: const InputDecoration(
-                            labelText: 'IMAP/SMTP 授权码（QQ邮箱设置→账户生成16位码）',
+                            labelText: 'IMAP/SMTP 授权码',
+                            hintText: 'QQ 邮箱设置 → 账户生成的 16 位码',
                           ),
                         ),
+                        const SizedBox(height: 10),
                         Row(
                           children: <Widget>[
                             Expanded(
@@ -460,6 +476,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 10),
                         Row(
                           children: <Widget>[
                             Expanded(
@@ -486,7 +503,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         const SizedBox(height: 12),
                         Row(
                           children: <Widget>[
-                            FilledButton(
+                            TgButton(
+                              label: '保存配置',
+                              primary: true,
+                              dense: true,
                               onPressed: () async {
                                 final messenger = ScaffoldMessenger.of(context);
                                 final cfg = EchoEmailConfig(
@@ -521,10 +541,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   );
                                 }
                               },
-                              child: const Text('保存配置'),
                             ),
                             const SizedBox(width: 8),
-                            OutlinedButton(
+                            TgButton(
+                              label: '立即拉取邮件',
+                              dense: true,
                               onPressed: _emailEnabled
                                   ? () async {
                                       final messenger = ScaffoldMessenger.of(
@@ -539,7 +560,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       }
                                     }
                                   : null,
-                              child: const Text('立即拉取邮件'),
                             ),
                           ],
                         ),
@@ -575,24 +595,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         const SizedBox(height: 10),
                         Wrap(
                           spacing: 8,
+                          runSpacing: 8,
                           children: <Widget>[
                             for (final mb in <int>[32, 64, 128, 256])
-                              ChoiceChip(
-                                label: Text('${mb}MB'),
-                                selected:
+                              TgButton(
+                                label: '${mb}MB',
+                                dense: true,
+                                primary:
                                     ctrl.storageStats.mediaQuotaBytes ==
                                     mb * 1024 * 1024,
-                                onSelected: (_) => ctrl.setMediaQuotaMb(mb),
+                                onPressed: () => ctrl.setMediaQuotaMb(mb),
                               ),
                           ],
                         ),
                         const SizedBox(height: 10),
-                        OutlinedButton.icon(
-                          icon: const Icon(
-                            Icons.cleaning_services_outlined,
-                            size: 16,
-                          ),
-                          label: const Text('清空媒体缓存（保留文字记录）'),
+                        TgButton(
+                          label: '清空媒体缓存（保留文字记录）',
+                          icon: Icons.cleaning_services_outlined,
+                          dense: true,
                           onPressed: () async {
                             final messenger = ScaffoldMessenger.of(context);
                             await ctrl.clearMediaCache();

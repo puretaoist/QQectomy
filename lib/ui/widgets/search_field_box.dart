@@ -77,6 +77,7 @@ class _SearchFieldBoxState extends State<SearchFieldBox> {
                   fontSize: 15,
                 ),
                 decoration: InputDecoration(
+                  filled: false,
                   isDense: true,
                   border: InputBorder.none,
                   contentPadding: EdgeInsets.zero,

@@ -15,9 +15,9 @@ class UiPrefs {
     this.accentId = 'default',
     this.wallpaperId = 'plain',
     this.fontScale = 1.0,
-    this.bubbleRadius = 17.0,
+    this.bubbleRadius = 16.0,
     this.avatarCorners = 30.0,
-    this.disableDividers = false,
+    this.disableDividers = true,
     this.timeWithSeconds = false,
   });
 
@@ -49,12 +49,12 @@ class UiPrefs {
   };
 
   static String wallpaperLabel(String id) => switch (id) {
-    'plain' => '纯色默认',
+    'plain' => '默认渐变',
     'dusk' => '暮色紫',
     'forest' => '深林绿',
     'ocean' => '深海蓝',
     'sunset' => '晚霞暖',
-    _ => '纯色默认',
+    _ => '默认渐变',
   };
 
   UiPrefs copyWith({
@@ -100,14 +100,14 @@ class UiPrefs {
         ? (j['bubbleRadius'] as num)
             .toDouble()
             .clamp(bubbleRadiusMin, bubbleRadiusMax)
-        : 17.0,
+        : 16.0,
     avatarCorners: (j['avatarCorners'] is num)
         ? (j['avatarCorners'] as num)
             .toDouble()
             .clamp(avatarCornersMin, avatarCornersMax)
         : 30.0,
     disableDividers:
-        j['disableDividers'] is bool ? j['disableDividers'] as bool : false,
+        j['disableDividers'] is bool ? j['disableDividers'] as bool : true,
     timeWithSeconds:
         j['timeWithSeconds'] is bool ? j['timeWithSeconds'] as bool : false,
   );

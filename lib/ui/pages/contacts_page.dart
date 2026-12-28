@@ -144,9 +144,9 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
                       title: '${c.favorite ? "★ " : ""}${c.name}',
                       subtitle: [
                         c.trustLabel,
-                        if (c.muted) '🔕已静音',
-                        if (c.hasNostr) '⚡Nostr',
-                        if (c.hasEmail) '✉️${c.email}',
+                        if (c.muted) '已静音',
+                        if (c.hasNostr) 'Nostr',
+                        if (c.hasEmail) c.email,
                       ].join(' · '),
                       trailing: PopupMenuButton<String>(
                         icon: Icon(

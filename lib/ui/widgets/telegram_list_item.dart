@@ -308,3 +308,67 @@ class TelegramTileGroup extends StatelessWidget {
     );
   }
 }
+
+/// Telegram 风格圆角按钮：`primary` 为品牌色实心，次级为低饱和品牌色底。
+class TgButton extends StatelessWidget {
+  const TgButton({
+    super.key,
+    required this.label,
+    this.icon,
+    this.onPressed,
+    this.primary = false,
+    this.dense = false,
+  });
+
+  final String label;
+  final IconData? icon;
+  final VoidCallback? onPressed;
+  final bool primary;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onPressed != null;
+    final bg = primary
+        ? TelegramColors.accent
+        : TelegramColors.accent.withValues(
+            alpha: TelegramColors.isDark ? 0.16 : 0.10,
+          );
+    final fg = primary ? Colors.white : TelegramColors.accent;
+    final radius = BorderRadius.circular(9);
+    return Opacity(
+      opacity: enabled ? 1 : 0.45,
+      child: Material(
+        color: bg,
+        borderRadius: radius,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onPressed,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: dense ? 11 : 14,
+              vertical: dense ? 7 : 9,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                if (icon != null) ...<Widget>[
+                  Icon(icon, size: dense ? 16 : 18, color: fg),
+                  const SizedBox(width: 5),
+                ],
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: dense ? 13 : 14,
+                    fontWeight: FontWeight.w600,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

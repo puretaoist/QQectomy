@@ -1,5 +1,8 @@
-/// Telegram 13 悬浮三胶囊毛玻璃聊天顶栏（返回胶囊 / 自动测宽标题胶囊 / 更多胶囊），
+/// Telegram 13 悬浮三胶囊毛玻璃聊天顶栏（返回胶囊 / 自动测宽标题胶囊 / 右侧胶囊），
 /// 搜索时中间胶囊 320ms `easeOutQuint` 原地拉宽变形为透明搜索输入，不跳页、不叠双顶栏。
+///
+/// 参数对齐 Telegram Android ActionBar.setupGlass：
+/// 可见块高 46dp、圆角 23dp、四周离屏 6dp，总高 58dp。
 library;
 
 import 'dart:math' as math;
@@ -33,9 +36,11 @@ class TgChatHeader extends StatelessWidget {
     this.searchMatchLabel,
   });
 
-  static const double totalHeight = 58.0; // s(46) + 2*p(6)
+  static const double totalHeight = 58.0; // 6 + 46 + 6
   static const double _p = 6.0;
   static const double _s = 46.0;
+  static const double _radius = 23.0;
+  static const double _avatar = 34.0;
 
   final String title;
   final String subtitle;
@@ -59,29 +64,34 @@ class TgChatHeader extends StatelessWidget {
     final titleStyle = TextStyle(
       color: TelegramColors.textPrimary,
       fontSize: 17,
-      fontWeight: FontWeight.w700,
+      height: 1.15,
+      fontWeight: FontWeight.w600,
     );
     final subStyle = TextStyle(
-      color: TelegramColors.textSecondary,
-      fontSize: 12.5,
+      color: TelegramColors.textMuted,
+      fontSize: 14,
+      height: 1.15,
     );
 
-    final hasLeft = onBack != null || searching;
-    final leftBound = hasLeft ? (_s + _p) : _p;
-    final rightBoundOffset = _s + _p;
+    final hasLeft = onBack != null || searching || onExitSearch != null;
+    final rightPodW = onStartSearch != null ? _s * 2 : _s;
 
     return SizedBox(
       height: totalHeight,
       child: LayoutBuilder(
         builder: (ctx, c) {
           final maxW = c.maxWidth;
-          final rightBound = maxW - rightBoundOffset;
+          final leftBound = hasLeft ? _p + _s + _p : _p;
+          final rightBound = math.max(leftBound, maxW - _p - rightPodW - _p);
           final availW = math.max(0.0, rightBound - leftBound);
           final textW = math.max(
             _measure(ctx, title, titleStyle),
             _measure(ctx, subtitle, subStyle),
           );
-          final compactW = math.min(availW, textW + 84.0);
+          final naturalW = math.min(
+            availW,
+            math.max(_s, _p + _avatar + 9 + textW + 16),
+          );
 
           return TweenAnimationBuilder<double>(
             tween: Tween<double>(begin: 0, end: searching ? 1 : 0),
@@ -89,13 +99,9 @@ class TgChatHeader extends StatelessWidget {
             curve: Curves.easeOutQuint,
             builder: (ctx, raw, _) {
               final t = raw.clamp(0.0, 1.0);
-              final midW = lerpDouble(compactW, availW, t)!;
-              final midLeft = math.max(
-                leftBound,
-                (rightBound + leftBound - midW) / 2,
-              );
-              final avatarAlpha = 1.0 - t;
-              final avatarScale = lerpDouble(0.95, 1.0, avatarAlpha)!;
+              final o = 1.0 - t;
+              final midW = lerpDouble(naturalW, availW, t)!;
+              final midLeft = leftBound + (availW - midW) / 2;
 
               return Stack(
                 clipBehavior: Clip.none,
@@ -106,56 +112,59 @@ class TgChatHeader extends StatelessWidget {
                       top: _p,
                       width: _s,
                       height: _s,
-                      child: GlassSurface.capsule(
-                        radius: 23,
-                        alignment: Alignment.center,
+                      child: GlassSurface.chatTop(
+                        radius: _radius,
                         padding: EdgeInsets.zero,
-                        child: IconButton(
+                        child: _PodButton(
                           tooltip: searching ? '退出搜索' : '返回',
-                          onPressed: searching ? onExitSearch : onBack,
-                          icon: Icon(
-                            Icons.arrow_back_rounded,
-                            color: TelegramColors.textSecondary,
-                            size: 22,
+                          onTap: searching ? onExitSearch : onBack,
+                          child: CustomPaint(
+                            size: const Size(24, 24),
+                            painter: _GlassIconPainter(
+                              glyph: _GlassGlyph.back,
+                              color: TelegramColors.glassIcon,
+                            ),
                           ),
                         ),
                       ),
                     ),
 
-                  // 中间自适应玻璃胶囊：常态显示头像+标题，搜索态原地拉宽变形为透明搜索框
+                  // 中间自适应玻璃胶囊：常态头像+标题，搜索态原地拉宽变形为搜索框
                   Positioned(
-                    left: midLeft + _p,
+                    left: midLeft,
                     top: _p,
-                    width: math.max(0.0, midW - 2 * _p),
+                    width: math.max(0.0, midW),
                     height: _s,
-                    child: GlassSurface.capsule(
-                      radius: 23,
+                    child: GlassSurface.chatTop(
+                      radius: _radius,
                       padding: EdgeInsets.zero,
                       child: ClipRRect(
-                        borderRadius: BorderRadius.circular(23),
+                        borderRadius: BorderRadius.circular(_radius),
                         child: Stack(
                           children: <Widget>[
-                            if (avatarAlpha > 0.01)
+                            if (o > 0.01)
                               Positioned.fill(
                                 child: IgnorePointer(
                                   ignoring: searching,
                                   child: Opacity(
-                                    opacity: avatarAlpha,
-                                    child: Transform.scale(
-                                      scale: avatarScale,
+                                    opacity: o,
+                                    child: Material(
+                                      color: Colors.transparent,
                                       child: InkWell(
                                         onTap: onShowInfo,
-                                        borderRadius: BorderRadius.circular(23),
+                                        borderRadius: BorderRadius.circular(
+                                          _radius,
+                                        ),
                                         child: Padding(
                                           padding: const EdgeInsets.only(
-                                            left: 6,
+                                            left: _p,
                                             right: 14,
                                           ),
                                           child: Row(
                                             children: <Widget>[
                                               TelegramAvatar(
                                                 name: title,
-                                                size: 34,
+                                                size: _avatar,
                                                 corners: avatarCorners,
                                                 isGroup: isGroup,
                                                 imagePath: avatarPath,
@@ -175,6 +184,7 @@ class TgChatHeader extends StatelessWidget {
                                                           TextOverflow.ellipsis,
                                                       style: titleStyle,
                                                     ),
+                                                    const SizedBox(height: 1),
                                                     Text(
                                                       subtitle,
                                                       maxLines: 1,
@@ -197,11 +207,7 @@ class TgChatHeader extends StatelessWidget {
                                 searchController != null &&
                                 searchFocus != null &&
                                 availW > 80)
-                              Positioned(
-                                left: 0,
-                                top: 0,
-                                width: math.max(0.0, availW - 2 * _p),
-                                height: _s,
+                              Positioned.fill(
                                 child: IgnorePointer(
                                   ignoring: !searching,
                                   child: Opacity(
@@ -220,6 +226,7 @@ class TgChatHeader extends StatelessWidget {
                                               fontSize: 16.5,
                                             ),
                                             decoration: InputDecoration(
+                                              filled: false,
                                               isDense: true,
                                               border: InputBorder.none,
                                               hintText: '搜索聊天记录…',
@@ -242,13 +249,14 @@ class TgChatHeader extends StatelessWidget {
                                               style: TextStyle(
                                                 fontSize: 12,
                                                 color:
-                                                    TelegramColors.textSecondary,
+                                                    TelegramColors.glassIcon,
                                               ),
                                             ),
                                           ),
                                         IconButton(
                                           tooltip: '清空',
                                           iconSize: 18,
+                                          padding: EdgeInsets.zero,
                                           constraints:
                                               const BoxConstraints.tightFor(
                                                 width: 36,
@@ -261,9 +269,11 @@ class TgChatHeader extends StatelessWidget {
                                           },
                                           icon: Icon(
                                             Icons.close_rounded,
-                                            color: TelegramColors.textMuted,
+                                            color: TelegramColors.glassIcon,
+                                            size: 20,
                                           ),
                                         ),
+                                        const SizedBox(width: 4),
                                       ],
                                     ),
                                   ),
@@ -275,71 +285,108 @@ class TgChatHeader extends StatelessWidget {
                     ),
                   ),
 
-                  // 右侧菜单胶囊（搜索态随 t 淡出）
+                  // 右侧胶囊：搜索 + 更多（搜索态随 t 淡出）
                   Positioned(
                     right: _p,
                     top: _p,
-                    width: _s,
+                    width: rightPodW,
                     height: _s,
                     child: IgnorePointer(
                       ignoring: searching,
                       child: Opacity(
-                        opacity: 1.0 - t,
-                        child: GlassSurface.capsule(
-                          radius: 23,
-                          alignment: Alignment.center,
+                        opacity: o,
+                        child: GlassSurface.chatTop(
+                          radius: _radius,
                           padding: EdgeInsets.zero,
-                          child: PopupMenuButton<String>(
-                            tooltip: '更多与通道切换',
-                            icon: Icon(
-                              Icons.more_vert_rounded,
-                              color: TelegramColors.textSecondary,
-                              size: 22,
-                            ),
-                            onSelected: (v) {
-                              switch (v) {
-                                case 'search':
-                                  onStartSearch?.call();
-                                case 'info':
-                                  onShowInfo?.call();
-                                default:
-                                  if (v.startsWith('route:')) {
-                                    onSelectRoute?.call(
-                                      RoutePreference.fromWire(v.substring(6)),
-                                    );
-                                  }
-                              }
-                            },
-                            itemBuilder: (_) => <PopupMenuEntry<String>>[
+                          child: Row(
+                            children: <Widget>[
                               if (onStartSearch != null)
-                                const PopupMenuItem<String>(
-                                  value: 'search',
-                                  child: Row(
-                                    children: <Widget>[
-                                      Icon(Icons.search_rounded, size: 19),
-                                      SizedBox(width: 10),
-                                      Text('搜索聊天记录'),
-                                    ],
+                                SizedBox(
+                                  width: _s,
+                                  height: _s,
+                                  child: _PodButton(
+                                    tooltip: '搜索聊天记录',
+                                    onTap: onStartSearch,
+                                    child: CustomPaint(
+                                      size: const Size(24, 24),
+                                      painter: _GlassIconPainter(
+                                        glyph: _GlassGlyph.search,
+                                        color: TelegramColors.glassIcon,
+                                      ),
+                                    ),
                                   ),
                                 ),
-                              if (onShowInfo != null)
-                                const PopupMenuItem<String>(
-                                  value: 'info',
-                                  child: Row(
-                                    children: <Widget>[
-                                      Icon(Icons.info_outline_rounded, size: 19),
-                                      SizedBox(width: 10),
-                                      Text('会话与加密信息'),
-                                    ],
+                              SizedBox(
+                                width: _s,
+                                height: _s,
+                                child: PopupMenuButton<String>(
+                                  tooltip: '更多与通道切换',
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints.tightFor(
+                                    width: _s,
+                                    height: _s,
                                   ),
+                                  position: PopupMenuPosition.under,
+                                  icon: Icon(
+                                    Icons.more_vert_rounded,
+                                    color: TelegramColors.glassIcon,
+                                    size: 22,
+                                  ),
+                                  onSelected: (v) {
+                                    switch (v) {
+                                      case 'search':
+                                        onStartSearch?.call();
+                                      case 'info':
+                                        onShowInfo?.call();
+                                      default:
+                                        if (v.startsWith('route:')) {
+                                          onSelectRoute?.call(
+                                            RoutePreference.fromWire(
+                                              v.substring(6),
+                                            ),
+                                          );
+                                        }
+                                    }
+                                  },
+                                  itemBuilder: (_) => <PopupMenuEntry<String>>[
+                                    if (onStartSearch != null)
+                                      const PopupMenuItem<String>(
+                                        value: 'search',
+                                        child: Row(
+                                          children: <Widget>[
+                                            Icon(
+                                              Icons.search_rounded,
+                                              size: 19,
+                                            ),
+                                            SizedBox(width: 10),
+                                            Text('搜索聊天记录'),
+                                          ],
+                                        ),
+                                      ),
+                                    if (onShowInfo != null)
+                                      const PopupMenuItem<String>(
+                                        value: 'info',
+                                        child: Row(
+                                          children: <Widget>[
+                                            Icon(
+                                              Icons.info_outline_rounded,
+                                              size: 19,
+                                            ),
+                                            SizedBox(width: 10),
+                                            Text('会话与加密信息'),
+                                          ],
+                                        ),
+                                      ),
+                                    const PopupMenuDivider(),
+                                    for (final r in RoutePreference.values)
+                                      CheckedPopupMenuItem<String>(
+                                        value: 'route:${r.wire}',
+                                        checked: r == currentRoute,
+                                        child: Text('通道：${r.label}'),
+                                      ),
+                                  ],
                                 ),
-                              const PopupMenuDivider(),
-                              for (final r in RoutePreference.values)
-                                CheckedPopupMenuItem<String>(
-                                  value: 'route:${r.wire}',
-                                  checked: r == currentRoute,
-                                  child: Text('通道：${r.label}'),
-                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -364,4 +411,68 @@ class TgChatHeader extends StatelessWidget {
     )..layout();
     return tp.width;
   }
+}
+
+class _PodButton extends StatelessWidget {
+  const _PodButton({
+    required this.tooltip,
+    required this.onTap,
+    required this.child,
+  });
+
+  final String tooltip;
+  final VoidCallback? onTap;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: tooltip,
+    child: Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const CircleBorder(),
+        child: SizedBox(
+          width: TgChatHeader._s,
+          height: TgChatHeader._s,
+          child: Center(child: child),
+        ),
+      ),
+    ),
+  );
+}
+
+enum _GlassGlyph { back, search }
+
+/// 细线圆头图标：返回箭头与放大镜，形状参考 Telegram 官方玻璃图标。
+class _GlassIconPainter extends CustomPainter {
+  const _GlassIconPainter({required this.glyph, required this.color});
+
+  final _GlassGlyph glyph;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final c = Offset(size.width / 2, size.height / 2);
+    switch (glyph) {
+      case _GlassGlyph.back:
+        // 水平线 (-6.75,0)->(8,0)，两条斜线 (-7,0)->(0,±7)
+        canvas.drawLine(c + const Offset(8, 0), c + const Offset(-6.75, 0), paint);
+        canvas.drawLine(c + const Offset(-7, 0), c + const Offset(0, -7), paint);
+        canvas.drawLine(c + const Offset(-7, 0), c + const Offset(0, 7), paint);
+      case _GlassGlyph.search:
+        canvas.drawCircle(c + const Offset(-1.5, -1.5), 6.5, paint);
+        canvas.drawLine(c + const Offset(3.4, 3.4), c + const Offset(8, 8), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_GlassIconPainter old) =>
+      old.glyph != glyph || old.color != color;
 }
