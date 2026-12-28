@@ -26,6 +26,7 @@ class MessageBubble extends StatelessWidget {
   final double avatarCorners;
   final bool timeWithSeconds;
   final String? avatarPath;
+  final VoidCallback? onLongPress;
 
   const MessageBubble({
     super.key,
@@ -37,6 +38,7 @@ class MessageBubble extends StatelessWidget {
     this.avatarCorners = 30.0,
     this.timeWithSeconds = false,
     this.avatarPath,
+    this.onLongPress,
   });
 
   static final RegExp _urlRegex = RegExp(r'https?://[^\s<>]+');
@@ -58,20 +60,39 @@ class MessageBubble extends StatelessWidget {
     );
 
     final timeStr = _fmtTime(message.createdAt, withSeconds: timeWithSeconds);
+    final showStatus = outgoing &&
+        !message.isTryingP2p &&
+        message.status != MessageStatus.failed;
     final metaWidget = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Icon(
-          switch (message.transport) {
-            TransportKind.p2p => Icons.swap_horiz_rounded,
-            TransportKind.nostr => Icons.bolt,
-            TransportKind.email => Icons.mail_outline,
-          },
-          size: 11.5,
-          color: message.transport == TransportKind.p2p
-              ? TelegramColors.online
-              : metaColor,
-        ),
+        if (message.status == MessageStatus.failed)
+          Icon(Icons.error_outline, size: 11.5, color: TelegramColors.danger,
+              semanticLabel: '发送失败')
+        else if (message.isTryingP2p)
+          const SizedBox.square(
+            dimension: 11.5,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.5,
+              color: Colors.grey,
+              semanticsLabel: '正在尝试 P2P 直连',
+            ),
+          )
+        else
+          Icon(
+            switch (message.transport) {
+              TransportKind.p2p => Icons.swap_horiz_rounded,
+              TransportKind.nostr => Icons.bolt,
+              TransportKind.email => Icons.mail_outline,
+            },
+            size: 11.5,
+            color: message.deliveredAfterP2pFailure
+                ? Colors.orangeAccent
+                : message.transport == TransportKind.p2p
+                    ? TelegramColors.online
+                    : metaColor,
+            semanticLabel: message.deliveryDescription,
+          ),
         const SizedBox(width: 2),
         Icon(
           message.encrypted ? Icons.lock : Icons.lock_open,
@@ -83,25 +104,19 @@ class MessageBubble extends StatelessWidget {
           timeStr,
           style: TextStyle(fontSize: 11.5, color: metaColor, height: 1.0),
         ),
-        if (outgoing) ...<Widget>[
+        if (showStatus) ...<Widget>[
           const SizedBox(width: 3),
           Icon(
-            switch (message.status) {
-              MessageStatus.sending => Icons.schedule,
-              MessageStatus.sent => Icons.done,
-              MessageStatus.failed => Icons.error_outline,
-            },
+            message.status == MessageStatus.sending ? Icons.schedule : Icons.done,
             size: 13,
-            color: message.status == MessageStatus.failed
-                ? TelegramColors.danger
-                : metaColor,
+            color: metaColor,
           ),
         ],
       ],
     );
 
     final metaWidth =
-        (timeWithSeconds ? 76.0 : 58.0) + (outgoing ? 18.0 : 0.0) + 26.0;
+        (timeWithSeconds ? 76.0 : 58.0) + (showStatus ? 18.0 : 0.0) + 26.0;
     final hasUrls = _urlRegex.hasMatch(message.body);
     final bodyStyle = TextStyle(
       fontSize: TelegramMetrics.fontBody,
@@ -149,7 +164,7 @@ class MessageBubble extends StatelessWidget {
             )
           else
             Align(alignment: Alignment.centerRight, child: metaWidget),
-          if (message.error != null && message.error!.isNotEmpty)
+          if (onLongPress == null && message.error != null && message.error!.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 3),
               child: Text(
@@ -162,7 +177,7 @@ class MessageBubble extends StatelessWidget {
     );
 
     final bubble = GestureDetector(
-      onLongPress: message.body.isEmpty
+      onLongPress: onLongPress ?? (message.body.isEmpty
           ? null
           : () {
               Clipboard.setData(ClipboardData(text: message.body));
@@ -172,7 +187,7 @@ class MessageBubble extends StatelessWidget {
                   duration: Duration(milliseconds: 900),
                 ),
               );
-            },
+            }),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxW),
         child: Material(

@@ -21,7 +21,7 @@ enum TransportKind {
   String get label => switch (this) {
     TransportKind.p2p => 'P2P 直连',
     TransportKind.nostr => 'Nostr 中继',
-    TransportKind.email => '邮箱兜底',
+    TransportKind.email => '邮箱',
   };
 }
 
@@ -43,9 +43,9 @@ enum RoutePreference {
   };
 
   String get label => switch (this) {
-    RoutePreference.auto => '自动（Nostr主力/邮箱兜底）',
+    RoutePreference.auto => '自动',
     RoutePreference.forceNostr => '仅 Nostr',
-    RoutePreference.forceEmail => '强制邮箱兜底',
+    RoutePreference.forceEmail => '仅邮箱',
   };
 }
 
@@ -361,6 +361,22 @@ class EchoMessage {
   final int attachmentSize;
   final String? error;
   final String? fallbackReason;
+
+  bool get isTryingP2p =>
+      outgoing && status == MessageStatus.sending && transport == TransportKind.p2p;
+
+  bool get deliveredAfterP2pFailure {
+    if (!outgoing || status != MessageStatus.sent || transport == TransportKind.p2p) {
+      return false;
+    }
+    final reason = fallbackReason?.trimLeft() ?? '';
+    return reason.startsWith('P2P 直连失败') || reason.startsWith('P2P 会话断开');
+  }
+
+  String get deliveryDescription {
+    final reason = fallbackReason?.trim() ?? '';
+    return reason.isEmpty ? transport.label : '${transport.label}（$reason）';
+  }
 
   const EchoMessage({
     required this.id,

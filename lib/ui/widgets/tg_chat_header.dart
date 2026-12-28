@@ -184,14 +184,15 @@ class TgChatHeader extends StatelessWidget {
                                                           TextOverflow.ellipsis,
                                                       style: titleStyle,
                                                     ),
-                                                    const SizedBox(height: 1),
-                                                    Text(
-                                                      subtitle,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: subStyle,
-                                                    ),
+                                                    if (subtitle.isNotEmpty) ...[
+                                                      const SizedBox(height: 1),
+                                                      Text(
+                                                        subtitle,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: subStyle,
+                                                      ),
+                                                    ],
                                                   ],
                                                 ),
                                               ),

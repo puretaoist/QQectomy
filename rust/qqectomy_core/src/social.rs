@@ -177,6 +177,7 @@ pub enum SocialControl {
         #[serde(default)]
         avatar_size: Option<u64>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
         ts: i64,
     },
@@ -190,6 +191,7 @@ pub enum SocialControl {
         #[serde(default)]
         avatar_size: Option<u64>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
         ts: i64,
     },
@@ -203,15 +205,26 @@ pub enum SocialControl {
         #[serde(default)]
         avatar_size: Option<u64>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
         ts: i64,
         sig_hex: String,
+    },
+    ProfileRequest {
+        ts: i64,
     },
     AvatarRequest {
         sha256: String,
         #[serde(default)]
         group_id: Option<String>,
         ts: i64,
+    },
+    AvatarChunk {
+        sha256: String,
+        group_id: Option<String>,
+        size: usize,
+        index: usize,
+        data: String,
     },
     AvatarResponse {
         sha256: String,
@@ -235,6 +248,7 @@ pub enum SocialControl {
         #[serde(default)]
         avatar_size: Option<u64>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
         ts: i64,
         sig_hex: String,
@@ -253,6 +267,7 @@ pub enum SocialControl {
         #[serde(default)]
         avatar_size: Option<u64>,
         #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
         ts: i64,
         sig_hex: String,

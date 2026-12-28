@@ -71,6 +71,9 @@ class EchoController extends ChangeNotifier {
   final Map<String, List<EchoMessage>> _messages =
       <String, List<EchoMessage>>{};
   Timer? _pollTimer;
+  Timer? _avatarRetry;
+  bool _disposed = false;
+  final _avatarAttempts = <String, ({int count, DateTime retryAt})>{};
   AudioRecorder? _recorder;
   String? _recordingPath;
   bool isRecordingVoice = false;
@@ -207,47 +210,67 @@ class EchoController extends ChangeNotifier {
   }
 
   Future<void> _requestMissingAvatars() async {
-    if (!p2pStatus.activePeers.any((p) => p.connected)) return;
-    for (final contact in contacts) {
-      final pk = contact.pubkeyHex?.trim() ?? '';
-      final sha = contact.avatarSha256?.trim() ?? '';
-      if (pk.isEmpty || sha.isEmpty || contact.avatarPath != null) continue;
-      try {
-        await client.command('request_avatar', <String, dynamic>{
-          'peer_pubkey': pk,
-        });
-      } on Object {
+    if (_disposed) return;
+    final account = identity?.pubkeyHex;
+    if (account == null) return;
+    final pending = <String>{};
+    final now = DateTime.now();
+    final targets = [
+      for (final contact in contacts)
+        if (contact.trustState == 'mutual' && contact.avatarPath == null)
+          (peer: contact.pubkeyHex, hash: contact.avatarSha256, group: null),
+      for (final conv in conversations)
+        if (conv.kind == ConversationKind.group &&
+            !conv.leftOrRemoved &&
+            conv.requestState == 'accepted' &&
+            conv.id.startsWith('grp:') &&
+            conv.avatarPath == null)
+          (peer: conv.groupOwner, hash: conv.avatarSha256, group: conv.id.substring(4)),
+    ];
+    for (final target in targets) {
+      final peer = target.peer;
+      final hash = target.hash;
+      if (peer == null || peer.isEmpty || peer == account ||
+          hash == null || hash.isEmpty) {
         continue;
       }
+      final key = '$account:$peer:${target.group ?? ''}:$hash';
+      final direct = p2pStatus.isPeerConnected(peer);
+      if (!direct && connectedRelayCount == 0) continue;
+      pending.add(key);
+      final previous = _avatarAttempts[key];
+      if (previous != null && now.isBefore(previous.retryAt)) continue;
+      final count = previous?.count ?? 0;
+      final relayOnly = connectedRelayCount > 0 && (!direct || count.isOdd);
+      final delay = switch (count) {
+        0 => 15,
+        1 => 45,
+        2 => 120,
+        _ => 600,
+      };
+      _avatarAttempts[key] = (
+        count: count + 1,
+        retryAt: now.add(Duration(seconds: delay)),
+      );
+      try {
+        await client.command('request_avatar', <String, dynamic>{
+          'peer_pubkey': peer,
+          'group_id': target.group,
+          'relay_only': relayOnly,
+        });
+      } on Object {
+        if (_disposed || identity?.pubkeyHex != account) return;
+        continue;
+      }
+      if (_disposed || identity?.pubkeyHex != account) return;
     }
-    for (final conv in conversations) {
-      await _requestGroupAvatarIfMissing(conv);
-    }
-  }
-
-  /// 群资料更新可能只带哈希不带字节，收到后立即按需向在线的群主拉取群头像。
-  Future<void> _requestGroupAvatarIfMissing(EchoConversation conv) async {
-    if (conv.kind != ConversationKind.group ||
-        conv.leftOrRemoved ||
-        conv.requestState != 'accepted' ||
-        !conv.id.startsWith('grp:')) {
-      return;
-    }
-    final owner = conv.groupOwner?.trim() ?? '';
-    final sha = conv.avatarSha256?.trim() ?? '';
-    if (owner.isEmpty ||
-        sha.isEmpty ||
-        conv.avatarPath != null ||
-        !p2pStatus.isPeerConnected(owner)) {
-      return;
-    }
-    try {
-      await client.command('request_avatar', <String, dynamic>{
-        'peer_pubkey': owner,
-        'group_id': conv.id.substring(4),
-      });
-    } on Object {
-      return;
+    _avatarAttempts.removeWhere((key, _) => !pending.contains(key));
+    _avatarRetry?.cancel();
+    if (_avatarAttempts.isNotEmpty && !_disposed) {
+      final next = _avatarAttempts.values
+          .map((attempt) => attempt.retryAt)
+          .reduce((first, second) => first.isBefore(second) ? first : second);
+      _avatarRetry = Timer(next.difference(DateTime.now()), _requestMissingAvatars);
     }
   }
 
@@ -274,7 +297,7 @@ class EchoController extends ChangeNotifier {
             ev['conversation'] as Map<String, dynamic>,
           );
           _upsertConversationInMemory(conv);
-          await _requestGroupAvatarIfMissing(conv);
+          await _requestMissingAvatars();
           dirty = true;
         case 'contact_updated':
           await _reloadCoreState();
@@ -284,6 +307,7 @@ class EchoController extends ChangeNotifier {
           relays = raw
               .map((e) => EchoRelayStatus.fromJson(e as Map<String, dynamic>))
               .toList(growable: false);
+          await _requestMissingAvatars();
           dirty = true;
         case 'email_status_changed':
           emailConnected = (ev['connected'] as bool?) ?? false;
@@ -365,6 +389,18 @@ class EchoController extends ChangeNotifier {
         .map((c) => c.id == conversationId ? c.copyWith(unreadCount: 0) : c)
         .toList(growable: false);
     notifyListeners();
+    for (final contact in contacts) {
+      if (contact.id != conversationId || contact.trustState != 'mutual' ||
+          contact.avatarSha256 != null || !contact.hasNostr) {
+        continue;
+      }
+      try {
+        await client.command('request_avatar', {'peer_pubkey': contact.pubkeyHex});
+      } on Object {
+        return;
+      }
+      break;
+    }
   }
 
   Future<bool> loadOlderMessages(String conversationId) async {
@@ -961,6 +997,8 @@ class EchoController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _avatarRetry?.cancel();
     _pollTimer?.cancel();
     _recorder?.dispose();
     client.shutdown();

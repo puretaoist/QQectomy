@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
+mod avatar;
+
 /// 内容类型感知的路由计划（供单测与执行器共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePlan {
@@ -591,50 +593,16 @@ impl EchoEngine {
     }
 
     /// 读取本账号当前头像元数据与压缩字节，供新联系人引导和头像更新使用。
-    fn own_avatar_payload(&self) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
-        let st = self.storage.lock().unwrap();
-        Self::own_avatar_payload_from_storage(&st)
+    fn own_avatar_metadata(&self) -> (Option<String>, Option<String>, Option<u64>) {
+        let storage = self.storage.lock().unwrap();
+        let hash = storage.get_meta("avatar_sha256").ok().flatten()
+            .filter(|hash| valid_avatar_sha256(hash));
+        let mime = hash.as_ref().map(|_| AVATAR_MIME_PNG.to_owned());
+        let size = hash.as_ref().and_then(|_| storage.get_meta("avatar_size").ok().flatten())
+            .and_then(|raw| raw.parse().ok());
+        (hash, mime, size)
     }
 
-    fn own_avatar_payload_from_storage(
-        storage: &Storage,
-    ) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
-        let Some(sha) = storage
-            .get_meta("avatar_sha256")
-            .ok()
-            .flatten()
-            .filter(|s| valid_avatar_sha256(s))
-        else {
-            return (None, None, None, None);
-        };
-        let bytes = storage
-            .find_media_by_sha256(&sha)
-            .ok()
-            .flatten()
-            .and_then(|p| fs::read(p).ok())
-            .filter(|bytes| {
-                sha256_hex(bytes).as_str() == sha.as_str()
-                    && validate_avatar_png(bytes).is_ok()
-            });
-        let size = bytes
-            .as_ref()
-            .map(|b| b.len() as u64)
-            .or_else(|| {
-                storage
-                    .get_meta("avatar_size")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.parse::<u64>().ok())
-            });
-        (
-            Some(sha),
-            Some(AVATAR_MIME_PNG.to_string()),
-            size,
-            bytes.map(|b| B64.encode(b)),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn broadcast_profile_update(
         &self,
         kp: &EchoKeyPair,
@@ -643,7 +611,6 @@ impl EchoEngine {
         avatar_sha256: Option<String>,
         avatar_mime: Option<String>,
         avatar_size: Option<u64>,
-        avatar_data_b64: Option<String>,
     ) {
         let targets: Vec<String> = self
             .storage
@@ -662,7 +629,7 @@ impl EchoEngine {
             avatar_sha256,
             avatar_mime,
             avatar_size,
-            avatar_data_b64,
+            None,
             now_unix_secs(),
         ) {
             self.send_social_control(&targets, &ctrl);
@@ -687,7 +654,9 @@ impl EchoEngine {
         let keys = self.keys.clone();
         let events = self.events.clone();
         let p2p_node = self.p2p_node.clone();
+        let pool = self.nostr_pool.clone();
         self.rt.spawn(async move {
+            let mut avatars = avatar::Inbox::default();
             while let Some(wrap) = rx.recv().await {
                 let kp = keys.lock().unwrap().clone();
                 let Ok(dec) = unwrap_nip17_gift_wrap(&kp, &wrap) else {
@@ -713,12 +682,9 @@ impl EchoEngine {
                 if let Some(raw_ctrl) = dec.content.strip_prefix(SOCIAL_CTRL_PREFIX) {
                     if !outgoing {
                         if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
-                            Self::handle_social_control(
-                                &storage,
-                                &events,
-                                &my_pk,
-                                &dec.sender_pubkey,
-                                ctrl,
+                            avatars.receive(
+                                &storage, &events, &kp, &dec.sender_pubkey, ctrl,
+                                avatar::Channel::Relay(pool.clone()),
                             );
                         }
                     }
@@ -985,7 +951,6 @@ impl EchoEngine {
         }
     }
 
-    /// 头像按需拉取只使用已有 P2P 直连，不向 Relay 或邮箱扩散。
     fn send_p2p_social_control(&self, peer_pk: &str, ctrl: &SocialControl) -> bool {
         let Ok(js) = serde_json::to_string(ctrl) else {
             return false;
@@ -999,8 +964,12 @@ impl EchoEngine {
         let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
         let peer = peer_pk.to_string();
         let chat = Self::p2p_social_chat(&peer, &content);
+        let keys = self.keys.lock().unwrap().clone();
+        let pool = self.nostr_pool.clone();
         self.rt.spawn(async move {
-            let _ = node.send_text(peer, chat).await;
+            if node.send_text(peer.clone(), chat).await.is_err() {
+                avatar::publish(&pool, &keys, &peer, &content);
+            }
         });
         true
     }
@@ -1172,7 +1141,7 @@ impl EchoEngine {
         if !valid_avatar_sha256(requested_sha256)
             || storage
                 .is_blocked_sender(Some(requester_pk), None)
-                .unwrap_or(false)
+                .unwrap_or(true)
         {
             return None;
         }
@@ -1210,36 +1179,23 @@ impl EchoEngine {
             {
                 return None;
             }
-            let path = storage
-                .find_media_by_sha256(requested_sha256)
-                .ok()
-                .flatten()?;
-            let bytes = fs::read(path).ok()?;
-            if sha256_hex(&bytes).as_str() != requested_sha256
-                || validate_avatar_png(&bytes).is_err()
-            {
-                return None;
-            }
-            return Some(SocialControl::AvatarResponse {
-                sha256: requested_sha256.to_string(),
-                avatar_mime: AVATAR_MIME_PNG.to_string(),
-                avatar_size: bytes.len() as u64,
-                avatar_data_b64: B64.encode(&bytes),
-                group_id: Some(gid.to_string()),
-                ts: now_unix_secs(),
-            });
+        } else if storage.get_meta("avatar_sha256").ok().flatten().as_deref() != Some(requested_sha256) {
+            return None;
         }
-        let (own_sha256, avatar_mime, avatar_size, avatar_data_b64) =
-            Self::own_avatar_payload_from_storage(storage);
-        if own_sha256.as_deref() != Some(requested_sha256) {
+        let path = storage.find_media_by_sha256(requested_sha256).ok().flatten()?;
+        if fs::metadata(&path).ok()?.len() > AVATAR_MAX_BYTES as u64 {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        if sha256_hex(&bytes) != requested_sha256 || validate_avatar_png(&bytes).is_err() {
             return None;
         }
         Some(SocialControl::AvatarResponse {
-            sha256: requested_sha256.to_string(),
-            avatar_mime: avatar_mime?,
-            avatar_size: avatar_size?,
-            avatar_data_b64: avatar_data_b64?,
-            group_id: None,
+            sha256: requested_sha256.to_owned(),
+            avatar_mime: AVATAR_MIME_PNG.to_owned(),
+            avatar_size: bytes.len() as u64,
+            avatar_data_b64: B64.encode(bytes),
+            group_id: group_id.map(str::to_owned),
             ts: now_unix_secs(),
         })
     }
@@ -1475,9 +1431,9 @@ impl EchoEngine {
                     }
                 }
             }
-            SocialControl::AvatarRequest { .. } => {
-                // 请求只能经本端 P2P 消费者按访问控制规则应答，Nostr/邮箱路径直接忽略。
-            }
+            SocialControl::ProfileRequest { .. }
+            | SocialControl::AvatarRequest { .. }
+            | SocialControl::AvatarChunk { .. } => {}
             SocialControl::AvatarResponse {
                 sha256,
                 avatar_mime,
@@ -1827,8 +1783,7 @@ impl EchoEngine {
         let keys = self.keys.clone();
         let p2p_node = self.p2p_node.clone();
         self.rt.spawn(async move {
-            let mut last_avatar_request =
-                std::collections::HashMap::<String, Instant>::new();
+            let mut avatars = avatar::Inbox::default();
             while let Some(ev) = rx.recv().await {
                 let ev = match ev {
                     P2pIncomingEvent::TextMessage {
@@ -1837,71 +1792,13 @@ impl EchoEngine {
                     } => {
                         if let Some(raw_ctrl) = pm.body.strip_prefix(SOCIAL_CTRL_PREFIX) {
                             if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
-                                let my_pk = keys.lock().unwrap().pubkey_hex();
-                                match ctrl {
-                                    SocialControl::AvatarRequest {
-                                        sha256, group_id, ..
-                                    } => {
-                                        let now = Instant::now();
-                                        let too_soon = last_avatar_request
-                                            .get(&peer_pubkey)
-                                            .is_some_and(|last| {
-                                                now.duration_since(*last)
-                                                    < Duration::from_secs(5)
-                                            });
-                                        if !too_soon {
-                                            let response = {
-                                                let st = storage.lock().unwrap();
-                                                Self::avatar_response_for_request(
-                                                    &st,
-                                                    &my_pk,
-                                                    &peer_pubkey,
-                                                    &sha256,
-                                                    group_id.as_deref(),
-                                                )
-                                            };
-                                            if let Some(response) = response {
-                                                last_avatar_request
-                                                    .insert(peer_pubkey.clone(), now);
-                                                if last_avatar_request.len() > 256 {
-                                                    last_avatar_request.retain(|_, last| {
-                                                        now.duration_since(*last)
-                                                            < Duration::from_secs(3600)
-                                                    });
-                                                }
-                                                if let Ok(js) =
-                                                    serde_json::to_string(&response)
-                                                {
-                                                    if let Some(node) = p2p_node
-                                                        .lock()
-                                                        .unwrap()
-                                                        .clone()
-                                                    {
-                                                        let content = format!(
-                                                            "{SOCIAL_CTRL_PREFIX}{js}"
-                                                        );
-                                                        let peer = peer_pubkey.clone();
-                                                        let chat = Self::p2p_social_chat(
-                                                            &peer,
-                                                            &content,
-                                                        );
-                                                        tokio::spawn(async move {
-                                                            let _ = node
-                                                                .send_text(peer, chat)
-                                                                .await;
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    other => Self::handle_social_control(
-                                        &storage,
-                                        &events,
-                                        &my_pk,
-                                        &peer_pubkey,
-                                        other,
-                                    ),
+                                let node = p2p_node.lock().unwrap().clone();
+                                if let Some(node) = node {
+                                    let keypair = keys.lock().unwrap().clone();
+                                    avatars.receive(
+                                        &storage, &events, &keypair, &peer_pubkey, ctrl,
+                                        avatar::Channel::Direct(node),
+                                    );
                                 }
                             }
                             continue;
@@ -2811,15 +2708,7 @@ impl EchoEngine {
                 let next_ver = {
                     let st = self.storage.lock().unwrap();
                     st.set_meta("display_name", n).map_err(|e| e.to_string())?;
-                    let cur: i64 = st
-                        .get_meta("profile_version")
-                        .ok()
-                        .flatten()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                    let nv = cur + 1;
-                    let _ = st.set_meta("profile_version", &nv.to_string());
-                    nv
+                    avatar::next_profile_version(&st)?
                 };
                 let kp = self.keys.lock().unwrap().clone();
                 let pk = kp.pubkey_hex();
@@ -2831,8 +2720,8 @@ impl EchoEngine {
                     let _ = save_registry(&self.root_dir, &reg);
                 }
                 // 向已绑定公钥的联系人广播带签名和版本号的公开资料更新（不覆盖对方本地备注）
-                let (avatar_sha, avatar_mime, avatar_size, avatar_data_b64) =
-                    self.own_avatar_payload();
+                let (avatar_sha, avatar_mime, avatar_size) =
+                    self.own_avatar_metadata();
                 self.broadcast_profile_update(
                     &kp,
                     next_ver,
@@ -2840,7 +2729,6 @@ impl EchoEngine {
                     avatar_sha,
                     avatar_mime,
                     avatar_size,
-                    avatar_data_b64,
                 );
                 Ok(json!({ "display_name": n, "profile_version": next_ver }))
             }
@@ -2868,14 +2756,7 @@ impl EchoEngine {
                         .map_err(|e| e.to_string())?;
                     st.set_meta("avatar_size", &bytes.len().to_string())
                         .map_err(|e| e.to_string())?;
-                    let cur: i64 = st
-                        .get_meta("profile_version")
-                        .ok()
-                        .flatten()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                    let nv = cur + 1;
-                    let _ = st.set_meta("profile_version", &nv.to_string());
+                    let nv = avatar::next_profile_version(&st)?;
                     let _ = st.prune_media_to_quota();
                     nv
                 };
@@ -2887,7 +2768,6 @@ impl EchoEngine {
                     Some(sha.clone()),
                     Some(AVATAR_MIME_PNG.to_string()),
                     Some(bytes.len() as u64),
-                    Some(B64.encode(&bytes)),
                 );
                 let id = self.current_public_identity();
                 Ok(json!({
@@ -2910,15 +2790,7 @@ impl EchoEngine {
                     if let Some(old) = old_sha.as_deref() {
                         Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
                     }
-                    let cur: i64 = st
-                        .get_meta("profile_version")
-                        .ok()
-                        .flatten()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0);
-                    let nv = cur + 1;
-                    let _ = st.set_meta("profile_version", &nv.to_string());
-                    nv
+                    avatar::next_profile_version(&st)?
                 };
                 let display_name = self.current_public_identity().display_name;
                 self.broadcast_profile_update(
@@ -2926,7 +2798,6 @@ impl EchoEngine {
                     next_ver,
                     display_name,
                     Some(String::new()),
-                    None,
                     None,
                     None,
                 );
@@ -2993,7 +2864,7 @@ impl EchoEngine {
                     Some(sha.clone()),
                     Some(AVATAR_MIME_PNG.to_string()),
                     Some(bytes.len() as u64),
-                    Some(B64.encode(&bytes)),
+                    None,
                     now,
                 ) {
                     self.send_social_control(&targets, &ctrl);
@@ -3073,6 +2944,7 @@ impl EchoEngine {
             CommandRequest::RequestAvatar {
                 peer_pubkey,
                 group_id,
+                relay_only,
             } => {
                 let peer_pk = hex::encode(
                     parse_pubkey(peer_pubkey.trim()).map_err(|e| e.to_string())?,
@@ -3097,22 +2969,45 @@ impl EchoEngine {
                     } else {
                         st.find_contact_by_pubkey(&peer_pk)
                             .map_err(|e| e.to_string())?
+                            .filter(|contact| contact.trust_state == "mutual")
                             .and_then(|c| c.avatar_sha256)
                             .filter(|sha| valid_avatar_sha256(sha))
                     }
                 };
-                let Some(avatar_sha256) = avatar_sha256 else {
+                let now = now_unix_secs();
+                let sync_key = format!("profile_requested:{peer_pk}");
+                let request = if let Some(sha256) = avatar_sha256 {
+                    SocialControl::AvatarRequest {
+                        sha256,
+                        group_id: normalized_group_id,
+                        ts: now,
+                    }
+                } else if normalized_group_id.is_none() {
+                    let storage = self.storage.lock().unwrap();
+                    let mutual = storage.find_contact_by_pubkey(&peer_pk)
+                        .map_err(|err| err.to_string())?
+                        .is_some_and(|contact| contact.trust_state == "mutual");
+                    let previous = storage.get_meta(&sync_key).ok().flatten()
+                        .and_then(|value| value.parse::<i64>().ok()).unwrap_or_default();
+                    if !mutual || now.abs_diff(previous) < 3600 {
+                        return Ok(json!({ "requested": false }));
+                    }
+                    SocialControl::ProfileRequest { ts: now }
+                } else {
                     return Ok(json!({ "requested": false, "peer_pubkey": peer_pk }));
                 };
-                let requested = self.send_p2p_social_control(
-                    &peer_pk,
-                    &SocialControl::AvatarRequest {
-                        sha256: avatar_sha256,
-                        group_id: normalized_group_id,
-                        ts: now_unix_secs(),
-                    },
-                );
-                Ok(json!({ "requested": requested, "peer_pubkey": peer_pk }))
+                let direct = !relay_only && self.send_p2p_social_control(&peer_pk, &request);
+                let requested = if direct {
+                    true
+                } else {
+                    let json = serde_json::to_string(&request).map_err(|err| err.to_string())?;
+                    let keys = self.keys.lock().unwrap().clone();
+                    avatar::publish(&self.nostr_pool, &keys, &peer_pk, &format!("{SOCIAL_CTRL_PREFIX}{json}"))
+                };
+                if requested && matches!(request, SocialControl::ProfileRequest { .. }) {
+                    let _ = self.storage.lock().unwrap().set_meta(&sync_key, &now.to_string());
+                }
+                Ok(json!({ "requested": requested, "peer_pubkey": peer_pk, "direct": direct }))
             }
             CommandRequest::ListContacts => {
                 let list = self
@@ -3354,8 +3249,8 @@ impl EchoEngine {
                         .ok()
                         .filter(|e| e.enabled && !e.email.is_empty())
                         .map(|e| e.email);
-                    let (avatar_sha256, avatar_mime, avatar_size, avatar_data_b64) =
-                        self.own_avatar_payload();
+                    let (avatar_sha256, avatar_mime, avatar_size) =
+                        self.own_avatar_metadata();
                     self.send_social_control(
                         &[peer_pk],
                         &SocialControl::FriendAccept {
@@ -3364,7 +3259,7 @@ impl EchoEngine {
                             avatar_sha256,
                             avatar_mime,
                             avatar_size,
-                            avatar_data_b64,
+                            avatar_data_b64: None,
                             ts: now,
                         },
                     );
@@ -3765,6 +3660,10 @@ impl EchoEngine {
                     let merged_email = clean_email
                         .clone()
                         .or_else(|| existing_contact.as_ref().and_then(|c| c.email.clone()));
+                    let pending_key = merged_pk.as_ref().map(|pk| format!("pending_avatar_sha:{pk}"));
+                    let pending_avatar = pending_key.as_deref()
+                        .and_then(|key| st.get_meta(key).ok().flatten())
+                        .filter(|hash| valid_avatar_sha256(hash));
 
                     st.upsert_contact(&Contact {
                         id: conv_id.clone(),
@@ -3790,11 +3689,15 @@ impl EchoEngine {
                             .unwrap_or(0),
                         avatar_sha256: existing_contact
                             .as_ref()
-                            .and_then(|c| c.avatar_sha256.clone()),
+                            .and_then(|c| c.avatar_sha256.clone())
+                            .or(pending_avatar),
                         avatar_path: None,
                         updated_at: now,
                     })
                     .map_err(|e| e.to_string())?;
+                    if let Some(key) = pending_key {
+                        let _ = st.delete_meta(&key);
+                    }
 
                     let conv = Conversation {
                         id: conv_id.clone(),
@@ -3858,8 +3761,8 @@ impl EchoEngine {
                     if !blocked {
                         let my_identity = self.current_public_identity();
                         let my_name = my_identity.display_name;
-                        let (avatar_sha256, avatar_mime, avatar_size, avatar_data_b64) =
-                            self.own_avatar_payload();
+                        let (avatar_sha256, avatar_mime, avatar_size) =
+                            self.own_avatar_metadata();
                         self.send_social_control(
                             &[peer_pk],
                             &SocialControl::FriendInvite {
@@ -3868,7 +3771,7 @@ impl EchoEngine {
                                 avatar_sha256,
                                 avatar_mime,
                                 avatar_size,
-                                avatar_data_b64,
+                                avatar_data_b64: None,
                                 ts: now,
                             },
                         );
@@ -5024,6 +4927,8 @@ enum CommandRequest {
     RequestAvatar {
         peer_pubkey: String,
         group_id: Option<String>,
+        #[serde(default)]
+        relay_only: bool,
     },
     ListConversations,
     ListContacts,
@@ -5573,13 +5478,27 @@ mod tests {
             1700000228,
         )
         .unwrap();
-        EchoEngine::handle_social_control(
-            &eng.storage,
-            &eng.events,
-            &my_pk_hex,
-            &peer_kp.pubkey_hex(),
-            metadata_only_upd,
-        );
+        let receiver = eng.keys.lock().unwrap().clone();
+        let mut inbox = avatar::Inbox::default();
+        let mut deliver = |control: SocialControl| {
+            let json = serde_json::to_string(&control).unwrap();
+            assert!(json.len() < 2048);
+            assert!(!json.contains("avatar_data_b64"));
+            let (_, wraps) = build_nip17_gift_wraps_ext(
+                &peer_kp, std::slice::from_ref(&my_pk_hex),
+                &format!("{SOCIAL_CTRL_PREFIX}{json}"), None, None, None, false,
+            ).unwrap();
+            let envelope = serde_json::to_vec(&wraps[0]).unwrap();
+            let decoded = unwrap_nip17_gift_wrap(
+                &receiver, &serde_json::from_slice(&envelope).unwrap(),
+            ).unwrap();
+            inbox.receive(
+                &eng.storage, &eng.events, &receiver, &decoded.sender_pubkey,
+                serde_json::from_str(decoded.content.strip_prefix(SOCIAL_CTRL_PREFIX).unwrap()).unwrap(),
+                avatar::Channel::Relay(eng.nostr_pool.clone()),
+            );
+        };
+        deliver(metadata_only_upd);
         let after_metadata_only = eng
             .storage
             .lock()
@@ -5592,6 +5511,19 @@ mod tests {
             Some(metadata_only_sha.as_str())
         );
         assert!(after_metadata_only.avatar_path.is_none());
+        deliver(SocialControl::AvatarChunk {
+            sha256: metadata_only_sha.clone(),
+            group_id: None,
+            size: metadata_only_png.len(),
+            index: 0,
+            data: B64.encode(&metadata_only_png),
+        });
+        {
+            let storage = eng.storage.lock().unwrap();
+            storage.clear_media_cache().unwrap();
+            let contact = storage.find_contact_by_pubkey(&peer_kp.pubkey_hex()).unwrap().unwrap();
+            assert_eq!(fs::read(contact.avatar_path.unwrap()).unwrap(), metadata_only_png);
+        }
 
         let cleared_remote = sign_profile_update(
             &peer_kp,

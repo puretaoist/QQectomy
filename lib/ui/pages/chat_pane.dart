@@ -251,8 +251,15 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         ),
       TgPopupAction(
         icon: Icons.shield_outlined,
-        label: '加密与通道详情',
-        onTap: () => _showMessageInfoSheet(msg),
+        label: '投递详情',
+        onTap: () {
+          if (!mounted) return;
+          final latest = ctrl.messagesOf(msg.conversationId).firstWhere(
+            (item) => item.id == msg.id,
+            orElse: () => msg,
+          );
+          _showMessageInfoSheet(latest);
+        },
       ),
     ];
 
@@ -268,14 +275,14 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final dt = DateTime.fromMillisecondsSinceEpoch(m.createdAt * 1000);
     showGlassSheet<void>(
       context: context,
-      builder: (_) => Padding(
+      builder: (_) => SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Text(
-              '消息安全与路由详情',
+              '投递详情',
               style: TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w700,
@@ -283,19 +290,10 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               ),
             ),
             const SizedBox(height: 12),
-            _infoLine(
-              '传输通道',
-              switch (m.transport) {
-                TransportKind.p2p => '🔗 P2P 直连（零中继）',
-                TransportKind.nostr => '⚡ Nostr 中继（主力）',
-                TransportKind.email => '✉️ 标准邮箱（兜底）',
-              },
-            ),
-            if (m.fallbackReason != null && m.fallbackReason!.isNotEmpty)
-              _infoLine('路由/降级', m.fallbackReason!),
+            _infoLine('投递', m.deliveryDescription),
             _infoLine(
               '加密状态',
-              m.encrypted ? '🔒 端到端加密（secp256k1 / NIP-44）' : '明文兼容邮件',
+              m.encrypted ? '端到端加密' : '明文兼容邮件',
             ),
             _infoLine('发送时间', dt.toString().substring(0, 19)),
             _infoLine('消息 ID', m.id),
@@ -343,7 +341,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        '当前通道策略：${conv.preferredRoute.label}',
+                        '通道：${conv.preferredRoute.label}',
                         style: TextStyle(
                           fontSize: 13,
                           color: TelegramColors.textSecondary,
@@ -783,14 +781,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
     final p2pConnected = ctrl.p2pStatus.isPeerConnected(conv?.peerPubkey);
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
-    final subtitle = conv == null
-        ? ''
-        : <String>[
-            if (p2pConnected) '🔗P2P',
-            if (conv.hasNostr) '⚡Nostr',
-            if (conv.hasEmail) '✉️邮箱',
-            conv.preferredRoute.label,
-          ].join(' · ');
+    final subtitle = p2pConnected ? 'P2P 直连' : '';
 
     return ColoredBox(
       color: TelegramColors.bgChat,
@@ -883,6 +874,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                                 onTap: () => _openBubbleMenu(bCtx, cur, ctrl),
                                 child: MessageBubble(
                                   message: cur,
+                                  onLongPress: () => _openBubbleMenu(bCtx, cur, ctrl),
                                   showSender:
                                       conv?.kind == ConversationKind.group,
                                   isFirst: isFirst,

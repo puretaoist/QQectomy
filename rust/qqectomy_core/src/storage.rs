@@ -1038,7 +1038,9 @@ impl Storage {
         }
         let mut stmt = self.conn.prepare(
             "SELECT sha256, file_name, size_bytes FROM media_blobs
-             WHERE pinned = 0 ORDER BY last_used_at ASC",
+             WHERE pinned = 0 AND sha256 NOT IN
+               (SELECT avatar_sha256 FROM contacts WHERE trust_state = 'mutual' AND avatar_sha256 IS NOT NULL)
+             ORDER BY last_used_at ASC",
         )?;
         let rows: Vec<(String, String, u64)> = stmt
             .query_map([], |r| {
@@ -1065,7 +1067,8 @@ impl Storage {
     pub fn clear_media_cache(&self) -> Result<(), StorageError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT file_name FROM media_blobs WHERE pinned = 0")?;
+            .prepare("SELECT file_name FROM media_blobs WHERE pinned = 0 AND sha256 NOT IN
+                (SELECT avatar_sha256 FROM contacts WHERE trust_state = 'mutual' AND avatar_sha256 IS NOT NULL)")?;
         let names: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
@@ -1073,7 +1076,8 @@ impl Storage {
             let _ = fs::remove_file(self.media_dir.join(&fname));
         }
         self.conn
-            .execute("DELETE FROM media_blobs WHERE pinned = 0", [])?;
+            .execute("DELETE FROM media_blobs WHERE pinned = 0 AND sha256 NOT IN
+                (SELECT avatar_sha256 FROM contacts WHERE trust_state = 'mutual' AND avatar_sha256 IS NOT NULL)", [])?;
         Ok(())
     }
 
