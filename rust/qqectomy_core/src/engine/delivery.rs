@@ -610,6 +610,24 @@ impl SendContext {
     }
 }
 
+const NO_RELAY_BEFORE_SEND: &str = "Nostr 发布前无可用中继";
+
+fn can_retry_by_email(error: &str) -> bool {
+    error == NO_RELAY_BEFORE_SEND
+        || (error.starts_with("部分接收者的中继投递未确认：中继拒收")
+            && !error.contains("rate-limited")
+            && !error.contains("error:"))
+}
+
+#[test]
+fn email_fallback_requires_definite_non_delivery() {
+    assert!(can_retry_by_email(NO_RELAY_BEFORE_SEND));
+    assert!(can_retry_by_email("部分接收者的中继投递未确认：中继拒收 — blocked"));
+    assert!(!can_retry_by_email("部分接收者的中继投递未确认：中继拒收 — rate-limited"));
+    assert!(!can_retry_by_email("中继确认超时，消息可能已送达"));
+    assert!(!can_retry_by_email("Nostr 发布任务中断"));
+}
+
 impl Delivery {
     fn start(
         self,
@@ -666,7 +684,7 @@ impl Delivery {
                 let node = node.ok_or_else(|| "P2P 模块未就绪".to_string())?;
                 message.fallback_reason = None;
                 self.insert(&message, retry)?;
-                runtime.spawn(self.send_direct(node));
+                runtime.spawn(self.send_direct(node, email_enabled));
             }
             TransportKind::Nostr => {
                 self.insert(&message, retry)?;
@@ -704,10 +722,8 @@ impl Delivery {
             Ok(()) => self.finish(TransportKind::Nostr, Ok(()), reason.as_deref()),
             Err(error) => {
                 // 连接池停止、超时或重试后无回执都属于“可能已送达”，不能自动补邮箱造成重复。
-                // 仅“明确被 Relay OK=false 拒收且重试后仍失败”走确定性降级。
-                let definitive = error.starts_with("部分接收者的中继投递未确认：中继拒收")
-                    && !error.contains("rate-limited")
-                    && !error.contains("error:");
+                // 发布前就没有中继或明确被拒收时才允许自动补发。
+                let definitive = can_retry_by_email(&error);
                 if !definitive {
                     let status = if error.contains("超时") || error.contains("未收到") {
                         MessageStatus::Unconfirmed
@@ -766,7 +782,10 @@ impl Delivery {
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let guard = self.nostr_pool.guard();
-            let pool = guard.as_ref().ok_or_else(|| "Nostr 未就绪".to_owned())?;
+            let pool = guard
+                .as_ref()
+                .filter(|pool| pool.connected_count() > 0)
+                .ok_or_else(|| NO_RELAY_BEFORE_SEND.to_owned())?;
             pool.publish_message_events(
                 &wraps,
                 Box::new(move |result| {
@@ -982,7 +1001,7 @@ impl Delivery {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn send_direct(self, node: Arc<P2pNode>) {
+    async fn send_direct(self, node: Arc<P2pNode>, email_enabled: bool) {
         let Err(error) = self.send_to_peers(&node).await else {
             self.finish(TransportKind::P2p, Ok(()), None);
             return;
@@ -1011,7 +1030,14 @@ impl Delivery {
                     };
                     EchoEngine::push_event(&self.events, CoreEvent::MessageUpdated { message });
                 }
-                self.queue_nostr(self.completion(TransportKind::Nostr, Some(&reason)));
+                if email_enabled
+                    && self.conversation.kind == ConversationKind::Direct
+                    && !self.email_recipients.is_empty()
+                {
+                    self.send_nostr_with_email_fallback(Some(reason)).await;
+                } else {
+                    self.queue_nostr(self.completion(TransportKind::Nostr, Some(&reason)));
+                }
             }
             Some(TransportKind::Email) if !self.email_recipients.is_empty() => {
                 let manifest = has_file && self.plan.send_nostr_manifest_on_email;
@@ -1085,14 +1111,22 @@ impl Delivery {
             if store.media_dir() != self.account_media.as_path() {
                 return;
             }
-            if completion.is_none() && self.plan.primary == TransportKind::P2p {
-                match store.awaiting_p2p_fallback(unified_mid) {
+            if completion.is_none() && self.plan.primary != TransportKind::Email {
+                // 经 Nostr 降级时消息已切到邮箱，直接从 P2P 降级时仍为 P2P。
+                let expected = if self.plan.fallback == Some(TransportKind::Nostr)
+                    || self.plan.primary == TransportKind::Nostr
+                {
+                    TransportKind::Email
+                } else {
+                    TransportKind::P2p
+                };
+                match store.awaiting_fallback(unified_mid, expected) {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => {
                         drop(store);
                         self.finish(
-                            TransportKind::P2p,
+                            expected,
                             Err(error.to_string()),
                             reason.as_deref(),
                         );

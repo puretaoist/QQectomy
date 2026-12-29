@@ -590,13 +590,14 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
             ..outgoing.clone()
         };
         assert!(storage.insert_message(&direct).unwrap());
-        assert!(storage.awaiting_p2p_fallback(&direct_id).unwrap());
-        assert!(!storage.awaiting_p2p_fallback(&delivery_id).unwrap());
+        assert!(storage.awaiting_fallback(&direct_id, TransportKind::P2p).unwrap());
+        assert!(!storage.awaiting_fallback(&delivery_id, TransportKind::P2p).unwrap());
+        assert!(!storage.awaiting_fallback(&direct_id, TransportKind::Email).unwrap());
         storage
             .confirm_direct_delivery(&direct_id, &my_pk_hex, &peer_kp.pubkey_hex())
             .unwrap()
             .unwrap();
-        assert!(!storage.awaiting_p2p_fallback(&direct_id).unwrap());
+        assert!(!storage.awaiting_fallback(&direct_id, TransportKind::P2p).unwrap());
         storage.recover_interrupted_messages().unwrap();
         assert!(storage
             .confirm_direct_delivery(

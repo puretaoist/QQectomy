@@ -238,13 +238,13 @@ impl Storage {
         )?)
     }
 
-    pub fn awaiting_p2p_fallback(&self, id: &str) -> Result<bool, StorageError> {
+    pub fn awaiting_fallback(&self, id: &str, transport: TransportKind) -> Result<bool, StorageError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM messages WHERE id = ?1 AND outgoing = 1
-                    AND transport = 'p2p' AND status = 'sending'
+                    AND transport = ?2 AND status = 'sending'
             )",
-            params![id],
+            params![id, transport_to_str(transport)],
             |row| row.get(0),
         )?)
     }

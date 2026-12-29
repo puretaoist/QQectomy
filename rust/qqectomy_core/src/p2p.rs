@@ -37,11 +37,29 @@ use tokio::sync::{mpsc, oneshot};
 
 pub const P2P_PROTOCOL_VERSION: u8 = 1;
 pub const P2P_MAGIC: [u8; 4] = *b"QQP2";
-/// IPv4 单块大小（1340B + 帧头 + 30B 包头 + 16B AEAD 标签 <= 1472B，零 IPv4 分片）。
-pub const P2P_CHUNK_SIZE: usize = 1340;
-/// IPv6 单块大小（1120B + 帧头 + 30B 包头 + 16B AEAD 标签 <= 1232B，兼容最小 1280 MTU）。
-const P2P_CHUNK_SIZE_V6: usize = 1120;
-/// 默认慢启动阈值 / 标称窗口块数（动态 cwnd 可扩至 1024 块 ≈ 1.37MB 在途）。
+/// 给移动网络和隧道预留封装空间，限制加密后 UDP 载荷为 1200 字节。
+pub const P2P_CHUNK_SIZE: usize = 1200 - 30 - 16 - 10;
+
+fn file_chunk_size(transfer_id: &str) -> usize {
+    P2P_CHUNK_SIZE - transfer_id.len().min(255)
+}
+
+struct VerifiedTransfer {
+    peer: String,
+    id: String,
+    sha: String,
+    at: Instant,
+}
+
+impl VerifiedTransfer {
+    fn matches(&self, peer: &str, id: &str, sha: &str) -> bool {
+        self.peer == peer
+            && self.id == id
+            && self.sha == sha
+            && self.at.elapsed() < Duration::from_secs(30)
+    }
+}
+/// 默认慢启动阈值 / 标称窗口块数（动态 cwnd 可扩至 1024 块）。
 pub const P2P_WINDOW_CHUNKS: usize = 512;
 const P2P_INITIAL_CWND: usize = 32;
 const P2P_MIN_CWND: usize = 16;
@@ -1344,6 +1362,7 @@ impl P2pNode {
                 outgoing_transfers: HashMap::new(),
                 incoming_transfers: HashMap::new(),
                 in_flight_hashes: HashSet::new(),
+                verified_transfers: VecDeque::new(),
                 pending_text_acks: HashMap::new(),
                 outbound_signal_tx,
                 incoming_tx,
@@ -1496,6 +1515,7 @@ struct P2pActor {
     outgoing_transfers: HashMap<String, OutgoingTransfer>,
     incoming_transfers: HashMap<String, IncomingTransfer>,
     in_flight_hashes: HashSet<String>,
+    verified_transfers: VecDeque<VerifiedTransfer>,
     pending_text_acks: HashMap<(String, String), oneshot::Sender<Result<(), P2pError>>>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     incoming_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
@@ -2686,16 +2706,7 @@ impl P2pActor {
                 return;
             }
         };
-        let chunk_size = if self
-            .sessions_by_peer
-            .get(&peer_pubkey)
-            .and_then(|s| s.remote_addr)
-            .is_some_and(|a| a.is_ipv6())
-        {
-            P2P_CHUNK_SIZE_V6
-        } else {
-            P2P_CHUNK_SIZE
-        };
+        let chunk_size = file_chunk_size(&tid);
         let now = Instant::now();
         self.outgoing_transfers.insert(
             tid.clone(),
@@ -2862,22 +2873,12 @@ impl P2pActor {
                 transfer_id,
                 resume_offset,
             } => {
-                let is_ipv6_path = self
-                    .sessions_by_peer
-                    .get(peer_pubkey)
-                    .and_then(|s| s.remote_addr)
-                    .is_some_and(|a| a.is_ipv6());
                 let mut matched = false;
                 let now = Instant::now();
                 if let Some(t) = self.outgoing_transfers.get_mut(&transfer_id) {
-                    if t.peer_pubkey == peer_pubkey {
+                    if t.peer_pubkey == peer_pubkey && !t.accepted {
                         let start = resume_offset.min(t.offer.descriptor.size);
                         t.accepted = true;
-                        t.chunk_size = if is_ipv6_path {
-                            P2P_CHUNK_SIZE_V6
-                        } else {
-                            P2P_CHUNK_SIZE
-                        };
                         t.acked_offset = start;
                         t.frontier_offset = start;
                         t.inflight.clear();
@@ -3149,6 +3150,19 @@ impl P2pActor {
     }
 
     async fn on_file_done(&mut self, peer_pubkey: &str, transfer_id: &str, expected_sha: &str) {
+        // 最终确认可能丢包。只向原发送者重发确认，不重复入库或通知。
+        if !self.incoming_transfers.contains_key(transfer_id)
+            && self.verified_transfers.iter().any(|entry| {
+                entry.matches(peer_pubkey, transfer_id, expected_sha)
+            })
+        {
+            let _ = self.send_control_frame(peer_pubkey, &ControlFrame::FileVerified {
+                transfer_id: transfer_id.to_owned(),
+                ok: true,
+                error: None,
+            }).await;
+            return;
+        }
         if !self
             .incoming_transfers
             .get(transfer_id)
@@ -3159,7 +3173,7 @@ impl P2pActor {
         let Some(mut inc) = self.incoming_transfers.remove(transfer_id) else {
             return;
         };
-        let _ = inc.writer.flush();
+        let flushed = inc.writer.flush();
         let streamed_hash = if inc.received_offset == inc.offer.descriptor.size {
             inc.hasher.take().map(|h| hex::encode(h.finalize()))
         } else {
@@ -3168,15 +3182,24 @@ impl P2pActor {
         drop(inc.writer);
         self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
 
-        let verify_res = match streamed_hash {
+        let verify_res = flushed.and_then(|_| match streamed_hash {
             Some(h) => Ok(h),
             None => compute_file_sha256(&inc.part_path),
-        };
+        });
         match verify_res {
             Ok(actual) if actual == expected_sha && actual == inc.offer.descriptor.sha256 => {
                 let stored_name = safe_media_filename(&actual, &inc.offer.descriptor.file_name);
                 let final_path = self.media_dir.join(&stored_name);
                 if fs::rename(&inc.part_path, &final_path).is_ok() {
+                    if self.verified_transfers.len() >= 128 {
+                        self.verified_transfers.pop_front();
+                    }
+                    self.verified_transfers.push_back(VerifiedTransfer {
+                        peer: peer_pubkey.to_owned(),
+                        id: transfer_id.to_owned(),
+                        sha: actual.clone(),
+                        at: Instant::now(),
+                    });
                     let _ = self.incoming_tx.send(P2pIncomingEvent::FileReceived {
                         peer_pubkey: peer_pubkey.to_string(),
                         offer: inc.offer.clone(),
@@ -4500,6 +4523,33 @@ mod tests {
         assert_eq!(tid2, "tx-2");
         assert_eq!(off2, 10_000);
         assert_eq!(ranges2, sack);
+    }
+
+    #[test]
+    fn verified_retry_requires_same_peer_transfer_and_hash() {
+        let entry = VerifiedTransfer {
+            peer: "alice".into(),
+            id: "tx".into(),
+            sha: "hash".into(),
+            at: Instant::now(),
+        };
+        assert!(entry.matches("alice", "tx", "hash"));
+        assert!(!entry.matches("bob", "tx", "hash"));
+        assert!(!entry.matches("alice", "other", "hash"));
+        assert!(!entry.matches("alice", "tx", "other"));
+    }
+
+    #[test]
+    fn file_chunks_fit_udp_budget_with_variable_transfer_ids() {
+        for len in [1, 37, 255] {
+            let id = "x".repeat(len);
+            let data = vec![42; file_chunk_size(&id)];
+            let frame = encode_chunk_frame(&id, 0, &data);
+            assert!(frame.len() + 30 + 16 <= 1200);
+            let (decoded, _, bytes) = decode_chunk_frame(&frame).unwrap();
+            assert_eq!(decoded, id);
+            assert_eq!(bytes, data.as_slice());
+        }
     }
 
     #[test]
