@@ -1,4 +1,4 @@
-use super::{classify_content_kind, plan_route, EchoEngine, EngineLock, RoutePlan};
+use super::{classify_content_kind, connections, plan_route, EchoEngine, EngineLock, RoutePlan};
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::email::{send_email, OutgoingEmail};
 use crate::models::{
@@ -285,6 +285,7 @@ impl EchoEngine {
             last_smtp: self.last_smtp_sent.clone(),
             nostr_pool: self.nostr_pool.clone(),
             p2p_node: self.p2p_node.clone(),
+            p2p_prewarm_cooldown: self.p2p_prewarm_cooldown.clone(),
             secrets: self.secrets.clone(),
             keys: self.keys.clone(),
         }
@@ -298,6 +299,7 @@ pub(super) struct SendContext {
     pub last_smtp: Arc<Mutex<Option<Instant>>>,
     pub nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     pub p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
+    pub p2p_prewarm_cooldown: Arc<Mutex<std::collections::HashMap<String, Instant>>>,
     pub secrets: Arc<Mutex<crate::vault::AccountSecrets>>,
     pub keys: Arc<Mutex<EchoKeyPair>>,
 }
@@ -583,6 +585,20 @@ impl SendContext {
             now,
             plan,
         };
+        // 若经 Nostr 发出私聊文字消息且当前尚无热 P2P 隧道，立即在后台静默预热 P2P，为后续发图做好准备
+        if delivery.plan.primary == TransportKind::Nostr
+            && delivery.conversation.kind == ConversationKind::Direct
+            && delivery.attachment.is_none()
+        {
+            if let Some(peer_pk) = delivery.nostr_recipients.first() {
+                connections::try_prewarm_p2p_with(
+                    &self.runtime,
+                    &self.p2p_node,
+                    &self.p2p_prewarm_cooldown,
+                    peer_pk,
+                );
+            }
+        }
         delivery.start(
             &self.runtime,
             display_name,
@@ -664,9 +680,11 @@ impl Delivery {
                     );
                     return Ok(serde_json::to_value(message).unwrap());
                 }
-                let completion =
-                    self.completion(TransportKind::Nostr, message.fallback_reason.as_deref());
-                self.queue_nostr(completion);
+                let reason = message.fallback_reason.clone();
+                runtime.spawn(async move {
+                    let completion = self.completion(TransportKind::Nostr, reason.as_deref());
+                    self.queue_nostr(completion);
+                });
             }
             TransportKind::Email => {
                 self.insert(&message, retry)?;
@@ -757,7 +775,7 @@ impl Delivery {
             )
             .map_err(|err| err.to_string())?;
         }
-        tokio::time::timeout(Duration::from_secs(125), rx)
+        tokio::time::timeout(Duration::from_secs(35), rx)
             .await
             .map_err(|_| "中继确认超时".to_owned())?
             .map_err(|_| "Nostr 发布任务中断".to_owned())?
@@ -939,7 +957,7 @@ impl Delivery {
                     created_at: self.now,
                     descriptor: descriptor.clone(),
                 };
-                node.send_file(peer.clone(), offer, path.clone(), Duration::from_secs(4))
+                node.send_file(peer.clone(), offer, path.clone(), Duration::from_secs(10))
                     .await
                     .map(|_| ())
                     .map_err(|err| err.to_string())

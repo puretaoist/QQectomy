@@ -338,14 +338,35 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: <Widget>[
-                                      Text(
-                                        r.url,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 13.5,
-                                          color: TelegramColors.textPrimary,
-                                        ),
+                                      Row(
+                                        children: <Widget>[
+                                          Expanded(
+                                            child: Text(
+                                              r.url,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 13.5,
+                                                color:
+                                                    TelegramColors.textPrimary,
+                                              ),
+                                            ),
+                                          ),
+                                          if (r.connected && r.rttMs != null)
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                left: 6,
+                                              ),
+                                              child: Text(
+                                                '${r.rttMs}ms',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: TelegramColors.online,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                       if (r.lastError != null)
                                         Text(
@@ -376,6 +397,79 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               ],
                             ),
                           ),
+                      ],
+                    ),
+                  ),
+                ),
+
+                // 3.5 P2P 直连与穿透状态
+                const TelegramSectionHeader(text: 'P2P 直连与穿透（图片/大文件加速）'),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          ctrl.p2pStatus.blockedByProxy
+                              ? (ctrl.p2pStatus.blockReason ??
+                                  '已开启代理严格隐私模式，当前禁止 UDP P2P')
+                              : 'NAT 类型：${ctrl.p2pStatus.natTypeLabel}  ·  '
+                                'IPv6：${ctrl.p2pStatus.ipv6Candidates.isNotEmpty ? "已就绪 (${ctrl.p2pStatus.ipv6Candidates.length})" : "未检测到"}\n'
+                                '公网映射：${ctrl.p2pStatus.publicCandidate ?? "探测中 / 仅内网"}  ·  '
+                                '已直连好友：${ctrl.p2pStatus.activePeers.where((p) => p.connected).length} 人',
+                          style: TextStyle(
+                            fontSize: 13,
+                            height: 1.5,
+                            color: TelegramColors.textPrimary,
+                          ),
+                        ),
+                        Divider(height: 18, color: TelegramColors.divider),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    '配置代理时严格禁止 UDP P2P',
+                                    style: TextStyle(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: TelegramColors.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '默认关闭：即使填写了 Nostr 代理也允许 UDP P2P 传图；开启后可在代理模式下防止真实 IP 暴露给好友',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: TelegramColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Switch(
+                              value: ctrl.p2pStatus.strictProxyPrivacy,
+                              onChanged: (v) async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                try {
+                                  await ctrl.setP2pStrictPrivacy(v);
+                                } on Object catch (e) {
+                                  messenger.showSnackBar(
+                                    SnackBar(content: Text('$e')),
+                                  );
+                                }
+                              },
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ),

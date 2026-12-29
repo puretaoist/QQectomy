@@ -11,11 +11,16 @@ impl EchoEngine {
         let storage = self.storage.clone();
         let events = self.events.clone();
         let active_dir = self.active_account_dir.clone();
+        let wakeup = self.outbox_wakeup.clone();
         let sender = self.send_context();
         self.rt.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = wakeup.notified() => {}
+                }
                 let now = now_unix_secs();
                 let expected_media = active_dir.guard().join("media");
                 if storage.guard().media_dir() != expected_media.as_path() {
@@ -93,8 +98,8 @@ impl EchoEngine {
                     }
                     match retry {
                         Ok(_) => {
-                            // 已重新进入在途投递：成功回执会删任务；无回执时 180s 兜底再试。
-                            let _ = store.finish_outbox_task(&task.message_id, None, Some(180));
+                            // 已重新进入在途投递：成功回执会删任务；无回执时 45s 兜底再试（与 30s Batch 超时匹配）。
+                            let _ = store.finish_outbox_task(&task.message_id, None, Some(45));
                         }
                         Err(error) => {
                             // 手动重试可能已抢先取得发送权，不能把它的状态改回失败。
@@ -105,9 +110,9 @@ impl EchoEngine {
                             }
                             let status = MessageStatus::Failed;
                             let delay = Some(match task.attempts + 1 {
-                                1 => 30,
-                                2 => 120,
-                                _ => 600,
+                                1 => 10,
+                                2 => 30,
+                                _ => 120,
                             });
                             if let Ok(Some(updated)) = store.update_message_status(
                                 &msg.id,

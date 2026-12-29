@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,12 +26,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
-/// 经国内零代理直连实测可达的默认公共中继（支持 NIP-17 kind 1059 与 NIP-42 认证）。
+/// 经国内零代理直连实测可达且支持 NIP-17/NIP-59 的低延迟默认公共中继（按实测延迟排序）。
 pub const DEFAULT_RELAYS: &[&str] = &[
-    "wss://asia.vectorapp.io/nostr",
-    "wss://relay.nostr.wirednet.jp",
     "wss://yabu.me",
+    "wss://nostr.compile-error.net",
     "wss://relay.noderunners.network",
+    "wss://relay.nostr.wirednet.jp",
     "wss://nostr.lopp.social",
 ];
 
@@ -417,7 +417,7 @@ impl NostrPool {
             tokio::select! {
                 _ = pending.finished() => {},
                 _ = stop.recv() => pending.cancel("连接池已停止，消息投递未确认"),
-                _ = tokio::time::sleep(Duration::from_secs(120)) => pending.cancel("中继确认超时，消息可能已送达"),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => pending.cancel("中继确认超时，消息可能已送达"),
             }
         });
         for (id, wire) in publications {
@@ -459,10 +459,12 @@ fn spawn_relay_worker(
     rt.spawn(async move {
         let mut backoff = RelayBackoff::new();
         let mut receipts = Receipts::default();
+        let mut did_initial_sync = false;
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
             }
+            let dial_started = tokio::time::Instant::now();
             let conn = tokio::select! {
                 _ = stop_rx.recv() => break,
                 res = tokio::time::timeout(
@@ -473,27 +475,46 @@ fn spawn_relay_worker(
 
             match conn {
                 Ok(Ok(ws_stream)) => {
-                    update_relay_status(&statuses, &url, true, None, &on_status);
+                    let handshake_rtt = dial_started.elapsed().as_millis().max(1) as u64;
+                    update_relay_status(&statuses, &url, true, None, Some(Some(handshake_rtt)), &on_status);
                     let (mut write, mut read) = ws_stream.split();
                     let connected_at = tokio::time::Instant::now();
                     let mut last_rx = connected_at;
+                    let mut ping_sent_at: Option<tokio::time::Instant> = None;
 
-                    // 订阅过去 7 天内的 Gift Wrap（NIP-59 随机时间偏移最多 2 天，留 5 天冗余）
-                    let build_req = || {
-                        let since = now_unix_secs().saturating_sub(7 * 86_400);
+                    // 实时订阅（覆盖 NIP-59 48h 随机时间戳偏移 + 实时推送，重连时不重复拉取 7 天历史）
+                    let build_live_req = || {
+                        let since = now_unix_secs().saturating_sub(172_800);
                         json!([
                             "REQ",
-                            "echo_gw",
-                            { "kinds": [1059], "#p": [my_pubkey], "since": since }
+                            "echo_live",
+                            { "kinds": [1059], "#p": [my_pubkey], "since": since, "limit": 100 }
                         ])
                         .to_string()
                     };
-                    if write.send(WsMsg::Text(build_req().into())).await.is_err() {
+                    // 仅首次连接补拉 2~7 天历史，EOSE 后立刻 CLOSE，避免每次重连洪泛旧事件堵塞实时文字
+                    let build_hist_req = || {
+                        let now = now_unix_secs();
+                        let since = now.saturating_sub(7 * 86_400);
+                        let until = now.saturating_sub(172_800);
+                        json!([
+                            "REQ",
+                            "echo_hist",
+                            { "kinds": [1059], "#p": [my_pubkey], "since": since, "until": until, "limit": 300 }
+                        ])
+                        .to_string()
+                    };
+                    let mut sub_ok = write.send(WsMsg::Text(build_live_req().into())).await.is_ok();
+                    if sub_ok && !did_initial_sync {
+                        sub_ok = write.send(WsMsg::Text(build_hist_req().into())).await.is_ok();
+                    }
+                    if !sub_ok {
                         update_relay_status(
                             &statuses,
                             &url,
                             false,
                             Some("订阅发送失败".to_string()),
+                            Some(None),
                             &on_status,
                         );
                     } else {
@@ -511,11 +532,15 @@ fn spawn_relay_worker(
                             tokio::select! {
                                 _ = stop_rx.recv() => {
                                     let _ = write.close().await;
-                                    update_relay_status(&statuses, &url, false, None, &on_status);
+                                    update_relay_status(&statuses, &url, false, None, Some(None), &on_status);
                                     return;
                                 }
                                 _ = health_iv.tick() => {
-                                    // 半开连接可能长时间不报错也不来任何帧，超时后主动重连
+                                    // 半开僵尸连接检测：无任何帧超 35s，或主动 Ping 超过 12s 无 Pong 即立刻断开重连
+                                    if ping_sent_at.is_some_and(|t| t.elapsed() > RELAY_PONG_TIMEOUT) {
+                                        disconnect = "中继心跳无响应".to_owned();
+                                        break;
+                                    }
                                     if last_rx.elapsed() > RELAY_STALE_TIMEOUT {
                                         disconnect = "中继响应超时".to_owned();
                                         break;
@@ -525,39 +550,81 @@ fn spawn_relay_worker(
                                     if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
                                         break;
                                     }
+                                    if ping_sent_at.is_none() {
+                                        ping_sent_at = Some(tokio::time::Instant::now());
+                                    }
                                 }
                                 _ = retry_iv.tick() => {
-                                    let (retries, expired) = receipts.poll(tokio::time::Instant::now(), &url);
-                                    if expired > 0 {
-                                        update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), &on_status);
-                                    }
-                                    let mut failed = false;
-                                    for event in retries {
-                                        if write.send(WsMsg::Text(event.wire.to_string().into())).await.is_err() {
-                                            failed = true;
+                                    let now = tokio::time::Instant::now();
+                                    // 若有事件发出超过 5s 仍无 OK，立刻发一次主动 Ping 检测是否已是僵尸连接
+                                    if ping_sent_at.is_none() && receipts.has_overdue_unacked(now, Duration::from_secs(5)) {
+                                        if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                            disconnect = "探活写入失败".to_owned();
                                             break;
                                         }
-                                        receipts.mark_retried(&event.id, tokio::time::Instant::now());
+                                        ping_sent_at = Some(now);
                                     }
-                                    if failed {
-                                        disconnect = "重试写入失败".to_owned();
-                                        break;
+                                    let (retries, expired) = receipts.poll(now, &url);
+                                    if expired > 0 {
+                                        update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), None, &on_status);
+                                    }
+                                    if !retries.is_empty() {
+                                        let mut failed = false;
+                                        for event in &retries {
+                                            if write.feed(WsMsg::Text(event.wire.to_string().into())).await.is_err() {
+                                                failed = true;
+                                                break;
+                                            }
+                                        }
+                                        if !failed && write.flush().await.is_err() {
+                                            failed = true;
+                                        }
+                                        if failed {
+                                            disconnect = "重试写入失败".to_owned();
+                                            break;
+                                        }
+                                        let retried_at = tokio::time::Instant::now();
+                                        for event in retries {
+                                            receipts.mark_retried(&event.id, retried_at);
+                                        }
                                     }
                                 }
                                 pub_res = publish_rx.recv() => {
                                     match pub_res {
-                                        Ok(event) => {
-                                            let wire = event.wire.to_string();
-                                            if !receipts.track(event, tokio::time::Instant::now(), &url) {
-                                                update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), &on_status);
+                                        Ok(first) => {
+                                            // 批量排空就绪的发布事件后一次 flush，消除多接收人/群聊的串行 TCP 延迟
+                                            let mut batch = vec![first];
+                                            while batch.len() < 16 {
+                                                match publish_rx.try_recv() {
+                                                    Ok(next) => batch.push(next),
+                                                    Err(broadcast::error::TryRecvError::Lagged(count)) => {
+                                                        update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), None, &on_status);
+                                                    }
+                                                    Err(_) => break,
+                                                }
                                             }
-                                            if write.send(WsMsg::Text(wire.into())).await.is_err() {
+                                            let now = tokio::time::Instant::now();
+                                            let mut failed = false;
+                                            for event in batch {
+                                                let wire = event.wire.to_string();
+                                                if !receipts.track(event, now, &url) {
+                                                    update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), None, &on_status);
+                                                }
+                                                if write.feed(WsMsg::Text(wire.into())).await.is_err() {
+                                                    failed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if !failed && write.flush().await.is_err() {
+                                                failed = true;
+                                            }
+                                            if failed {
                                                 disconnect = "发布写入失败".to_owned();
                                                 break;
                                             }
                                         }
                                         Err(broadcast::error::RecvError::Lagged(count)) => {
-                                            update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), &on_status);
+                                            update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), None, &on_status);
                                             // 慢消费者丢弃过期事件，后续新事件仍继续投递
                                         }
                                         Err(broadcast::error::RecvError::Closed) => break,
@@ -570,7 +637,7 @@ fn spawn_relay_worker(
                                             match msg {
                                                 WsMsg::Text(text) => {
                                                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-                                                        // NIP-42 AUTH OK 回执：认证通过后立刻重发订阅，避免 auth-required CLOSED 导致永久失联
+                                                        // NIP-42 AUTH OK 回执：认证通过后立刻重发订阅并刷新所有 auth-required 挂起事件
                                                         if arr.len() >= 3
                                                             && arr[0] == "OK"
                                                             && pending_auth_id
@@ -580,16 +647,39 @@ fn spawn_relay_worker(
                                                             pending_auth_id = None;
                                                             if arr[2].as_bool() == Some(true) {
                                                                 auth_req_pending = false;
-                                                                let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                                                let mut auth_failed = write.feed(WsMsg::Text(build_live_req().into())).await.is_err();
+                                                                if !auth_failed && !did_initial_sync {
+                                                                    auth_failed = write.feed(WsMsg::Text(build_hist_req().into())).await.is_err();
+                                                                }
+                                                                for ev in receipts.take_auth_retries(last_rx) {
+                                                                    if auth_failed {
+                                                                        break;
+                                                                    }
+                                                                    if write.feed(WsMsg::Text(ev.wire.to_string().into())).await.is_err() {
+                                                                        auth_failed = true;
+                                                                    }
+                                                                }
+                                                                if !auth_failed && write.flush().await.is_err() {
+                                                                    auth_failed = true;
+                                                                }
+                                                                if auth_failed {
+                                                                    disconnect = "认证后重发失败".to_owned();
+                                                                    break;
+                                                                }
                                                             } else {
                                                                 let reason = arr.get(3).and_then(Value::as_str).unwrap_or("");
                                                                 disconnect = relay_detail("中继认证失败", reason);
                                                                 break;
                                                             }
+                                                        } else if arr.len() >= 2 && arr[0] == "EOSE" {
+                                                            if arr[1].as_str() == Some("echo_hist") {
+                                                                did_initial_sync = true;
+                                                                let _ = write.send(WsMsg::Text(json!(["CLOSE", "echo_hist"]).to_string().into())).await;
+                                                            }
                                                         } else if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
                                                             if last_notice.as_ref() != Some(&issue) {
                                                                 last_notice = Some(issue.clone());
-                                                                update_relay_status(&statuses, &url, true, Some(issue), &on_status);
+                                                                update_relay_status(&statuses, &url, true, Some(issue), None, &on_status);
                                                             }
                                                         } else if arr.len() >= 3 && arr[0] == "EVENT" {
                                                             if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
@@ -613,7 +703,7 @@ fn spawn_relay_worker(
                                                         } else if arr.len() >= 2 && arr[0] == "CLOSED" {
                                                             let sub = arr[1].as_str().unwrap_or("");
                                                             let reason = arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
-                                                            if sub == "echo_gw" {
+                                                            if sub == "echo_live" {
                                                                 if reason.to_ascii_lowercase().contains("auth") {
                                                                     // 若此时无认证在途，说明认证流程未完成或失败，主动重连触发新 challenge
                                                                     if pending_auth_id.is_none() && auth_req_pending {
@@ -634,7 +724,12 @@ fn spawn_relay_worker(
                                                         break;
                                                     }
                                                 }
-                                                WsMsg::Pong(_) => {}
+                                                WsMsg::Pong(_) => {
+                                                    if let Some(sent) = ping_sent_at.take() {
+                                                        let rtt = sent.elapsed().as_millis().max(1) as u64;
+                                                        update_relay_rtt(&statuses, &url, rtt, &on_status);
+                                                    }
+                                                }
                                                 WsMsg::Close(frame) => {
                                                     disconnect = frame.map_or_else(
                                                         || "中继关闭连接".to_owned(),
@@ -656,6 +751,7 @@ fn spawn_relay_worker(
                             &url,
                             false,
                             Some(format!("{disconnect}，准备重连")),
+                            Some(None),
                             &on_status,
                         );
                         if connected_at.elapsed() >= RELAY_STABLE_RESET {
@@ -664,7 +760,7 @@ fn spawn_relay_worker(
                     }
                 }
                 Ok(Err(e)) => {
-                    update_relay_status(&statuses, &url, false, Some(e.to_string()), &on_status);
+                    update_relay_status(&statuses, &url, false, Some(e.to_string()), Some(None), &on_status);
                 }
                 Err(_) => {
                     let hint = if proxy_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -673,7 +769,7 @@ fn spawn_relay_worker(
                     } else {
                         "经代理连接超时（请确认代理端口已开启）".to_string()
                     };
-                    update_relay_status(&statuses, &url, false, Some(hint), &on_status);
+                    update_relay_status(&statuses, &url, false, Some(hint), Some(None), &on_status);
                 }
             }
 
@@ -685,10 +781,11 @@ fn spawn_relay_worker(
     });
 }
 
-const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const RELAY_PING_INTERVAL: Duration = Duration::from_secs(45);
-const RELAY_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
-const RELAY_STALE_TIMEOUT: Duration = Duration::from_secs(105);
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_PING_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+const RELAY_STALE_TIMEOUT: Duration = Duration::from_secs(35);
 const RELAY_STABLE_RESET: Duration = Duration::from_secs(20);
 
 /// Relay 重连退避策略：指数退避 + 封顶 + 少量抖动，稳定连接后重置。
@@ -919,13 +1016,22 @@ async fn connect_ws_with_optional_proxy(
         },
     };
 
+    let _ = tcp.set_nodelay(true);
+
     let connector = if ep.tls {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Some(Connector::Rustls(Arc::new(tls_cfg)))
+        static TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+        let tls_cfg = TLS_CLIENT_CONFIG
+            .get_or_init(|| {
+                let mut roots = RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                Arc::new(
+                    ClientConfig::builder()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                )
+            })
+            .clone();
+        Some(Connector::Rustls(tls_cfg))
     } else {
         Some(Connector::Plain)
     };
@@ -974,6 +1080,7 @@ fn update_relay_status(
     url: &str,
     connected: bool,
     err: Option<String>,
+    rtt_ms: Option<Option<u64>>,
     on_status: &Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
 ) {
     let snapshot = {
@@ -981,6 +1088,34 @@ fn update_relay_status(
         if let Some(entry) = map.get_mut(url) {
             entry.connected = connected;
             entry.last_error = err;
+            if let Some(rtt) = rtt_ms {
+                entry.rtt_ms = rtt;
+            }
+        }
+        let mut list: Vec<RelayStatus> = map.values().cloned().collect();
+        list.sort_by(|a, b| a.url.cmp(&b.url));
+        list
+    };
+    on_status(snapshot);
+}
+
+fn update_relay_rtt(
+    statuses: &Arc<Mutex<HashMap<String, RelayStatus>>>,
+    url: &str,
+    rtt_ms: u64,
+    on_status: &Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
+) {
+    let snapshot = {
+        let mut map = statuses.lock().unwrap();
+        let Some(entry) = map.get_mut(url) else {
+            return;
+        };
+        let changed = entry
+            .rtt_ms
+            .is_none_or(|old| old.abs_diff(rtt_ms) >= 15);
+        entry.rtt_ms = Some(rtt_ms);
+        if !changed {
+            return;
         }
         let mut list: Vec<RelayStatus> = map.values().cloned().collect();
         list.sort_by(|a, b| a.url.cmp(&b.url));

@@ -47,6 +47,7 @@ abstract final class Cmd {
   static const getNostrProxy = 'get_nostr_proxy';
   static const setNostrProxy = 'set_nostr_proxy';
   static const getP2pStatus = 'get_p2p_status';
+  static const setP2pStrictPrivacy = 'set_p2p_strict_privacy';
   static const connectP2pPeer = 'connect_p2p_peer';
   static const cancelP2pTransfer = 'cancel_p2p_transfer';
   static const reconnectRelays = 'reconnect_relays';

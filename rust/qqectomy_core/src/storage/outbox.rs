@@ -91,10 +91,20 @@ impl Storage {
         self.conn.execute(
             "UPDATE outbox_tasks
              SET status = 'retry', next_attempt_at = ?1
-             WHERE status = 'running' AND updated_at < ?1 - 180",
+             WHERE status = 'running' AND updated_at < ?1 - 60",
             params![now],
         )?;
         Ok(())
+    }
+
+    /// 中继重连恢复或回到前台时，立刻提前所有待重试 Outbox 任务，消除 15~600s 静默等待。
+    pub fn expedite_outbox(&self, now: i64) -> Result<usize, StorageError> {
+        Ok(self.conn.execute(
+            "UPDATE outbox_tasks
+             SET next_attempt_at = ?1, updated_at = ?1
+             WHERE status IN ('pending', 'retry') AND next_attempt_at > ?1",
+            params![now],
+        )?)
     }
 
     pub fn cancel_outbox_for_conversation(

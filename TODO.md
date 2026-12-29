@@ -103,6 +103,31 @@
 - [x] 保留用户手动强制 Nostr/Email 的会话选项，并明确其与自动路由的优先级。
 - [x] 验证文字不会因等待 P2P 超时而变慢、小内容按阈值降级、大附件不会进入 Nostr、降级后不重复展示。
 
+### P0 紧急优化：文字消息慢与偶发失败修复（配合下文「恢复前台后的补收」与「F」）
+
+> 2026-12-29 实机反馈“文字消息传得很慢，且不一定成功”，以下为代码实测定位的 6 项直接根因（不与「F」重复，直接补齐实时传输层）：
+
+- [x] **半开僵尸 WebSocket 检出过慢**（`nostr.rs`）：当前 `RELAY_PING_INTERVAL = 45s`、`RELAY_STALE_TIMEOUT = 105s`，切网/休眠后死连接近 2 分钟才重连；收紧为 15s Ping、35s 判死重连，并在发送事件 5s 无 `OK` 时主动 Ping 探活（12s 无 Pong 判死）。
+- [x] **回执重试与 NIP-42 AUTH 等待过长**（`nostr/receipts.rs` / `nostr.rs`）：当前 `WAIT = 30s`、Batch 超时 120s；改为 NIP-42 `AUTH OK=true` 后**立即重发**被 `auth-required:` 拒绝的在途事件，普通无回执 7s 快重试一次，Batch 超时收紧至 30s。
+- [x] **入站 `wrap.id` 去重前移到解密之前**（`engine/inbound.rs`）：5 条中继同时在线时每条消息被重复做 5 轮双层 secp256k1 验签与 NIP-44 解密；增加有界缓存 `seen_wraps`（4096 条），命中直接跳过解密。
+- [x] **避免重连 7 天全量回放挤占实时文字**（`nostr.rs`）：当前每次重连都无条件拉 `now - 7 天` 全部 `kind 1059`；改为分离实时订阅（`echo_live`，48h 窗口）与首次历史补拉（`echo_hist`，EOSE 后关闭）。
+- [x] **中继重连/回前台立即唤醒 Outbox**（`engine/outbox.rs` / `engine/connections.rs`）：补充 `Notify` 唤醒与 `expedite_outbox`，任意中继恢复在线时立刻冲刷待发文字，退避收紧为 10/30/120s。
+- [x] **默认中继实测筛选与健康观测**（`nostr.rs` / `settings_page.dart`）：按国内实测延迟重排 `DEFAULT_RELAYS`，并在设置页展示每条中继实测 RTT 与拒收原因。
+
+### P0 攻坚：借鉴 EasyTier 的 P2P v2 穿透升级（与下方「P2P 链补充与优化」「图片与贴纸共用实现方案」衔接）
+
+> 参考 EasyTier 的 STUN、NAT 分类与打洞思路自行实现精简纯 Rust 协议（不引入 TUN/VPN、不复制 LGPL 源码、不依赖官方中转服务器）。路由预热/健康度/代理边界/好友转发沿用下方「P2P 链补充与优化」；图片压缩、≤8KB 缩略图先行与按需拉原图沿用「图片与贴纸共用实现方案」。
+
+- [x] **IPv6 + IPv4 双栈并发与真实网卡枚举**（`p2p.rs`）：同时绑定 UDPv6 与 UDPv4，优先探测全局公网 IPv6（国内 4G/5G 与家宽无 NAT，同时发包穿透率最高）；枚举全部真实局域网 IPv4 并过滤 loopback、`169.254/16` 及 Clash/VPN 的 `198.18.0.0/15` TUN 虚网卡，修复同 Wi-Fi 拿错虚 IP。
+- [x] **并发多 STUN 探测与 NAT 类型识别**（`p2p.rs`）：DNS 解析与 STUN 探测移出 Actor 主循环并发执行；用同一本地 UDPv4 端口查询 ≥2 个国内低延迟 STUN（`stun.miwifi.com:3478`、`stun.qq.com:3478`、`stun.chat.bilibili.com:3478`、`stun.cloudflare.com:3478`），自动分类 `Open/IPv6`、`Cone`、`EasySymmetric(delta)`、`HardSymmetric`，在加密 `P2pSignalEnvelope` 中交换 `nat_type`（`#[serde(default)]` 兼容旧版），并支持切网 IP 变更清理旧观测。
+- [x] **STUN 25s 映射保活 + 增量补发 `SignalKind::Candidates`**（`p2p.rs`）：活跃期间每 25s 保活 NAT 映射并按需刷新；STUN/IPv6 候选就绪后主动向在途会话补发 `Candidates`，不再仅启动查一次。
+- [x] **EasyTier 式 Cone ↔ 对称 NAT 打洞**（`p2p.rs`）：
+  - [x] `EasySymmetric(delta)`：Cone 端按对端步长在预测端口附近小范围喷射探测，对称端向 Cone 端固定端口发包。
+  - [x] `HardSymmetric`（生日攻击）：对称端临时绑定 64 个辅助 UDP 端口向 Cone 端固定公网端口各发 2 个验签探测包；Cone 端从单主口向对称端公网 IP 限速发送 384 个随机端口探测；任一辅助口收到合法回包即升格为该对端传输套接字并立刻关闭其余临时端口。
+- [x] **状态机与传输吞吐修复 + 后台预热 + 代理边界解耦**（`p2p.rs` / `delivery.rs` / `connections.rs` / `messages.rs` / `inbound.rs`）：收到 `Answer`/`Candidates` 重置握手计时，大文件冷启动建连预算扩至 10s；收到合法 AEAD 解密的 `PKT_DATA` 自动置 `sess.connected = true`；滑动窗口从 16 块扩至 48 块 + 3 次重复 ACK 快重传；打开私聊/收发 Nostr 文字时后台 60s 冷却静默预热 P2P；代理设置默认不再封杀 UDP P2P，改为独立「配置代理时严格禁止 UDP P2P」开关；设置页与会话详情展示 NAT 类型、IPv6 状态与活跃路径。
+- [ ] **后续可选项**：局域网纯 Rust 轻量 UPnP / NAT-PMP / PCP 端口映射。
+- [ ] **图片兜底策略待确认**：优先按「图片与贴纸共用实现方案」落地客户端标清压缩 + ≤8KB 缩略图先行 + P2P v2 / 邮箱 / 好友转发按需拉原图；若在双端纯 IPv4 强对称 NAT 且未配邮箱场景下仍需零配置发图，再评估是否开放压缩图（≤256KB）走 Nostr E2EE 分片兜底。
+
 ### P2P 链补充与优化（好友转发、并行竞速、Tor、SimpleX 顺序落地）
 
 > 目标链路：已有直连走 P2P；无直连时按网络情况并行竞速，依次补充「好友在线转发」与可选「Nostr + SMP 并行离线投递」，最后落 Email。严格保留统一 `message_id` 跨通道去重与手动强制通道优先级。

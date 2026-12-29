@@ -234,12 +234,12 @@ pub struct ContentDescriptor {
     pub file_name: String,
 }
 
-/// P2P 直连配置（默认开启且不提供 UI 开关；代理不支持 UDP 时自动禁止直连）。
+/// P2P 直连配置（默认开启；仅开启代理严格隐私模式时在代理环境下禁用 UDP P2P）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct P2pConfig {
     pub enabled: bool,
     pub stun_servers: Vec<String>,
-    /// 单次直连打洞超时（3000～5000ms）。
+    /// 单次直连打洞超时（默认 8000ms）。
     pub timeout_ms: u64,
 }
 
@@ -250,10 +250,11 @@ impl Default for P2pConfig {
             stun_servers: vec![
                 "stun.miwifi.com:3478".to_string(),
                 "stun.qq.com:3478".to_string(),
+                "stun.chat.bilibili.com:3478".to_string(),
                 "stun.cloudflare.com:3478".to_string(),
                 "stun.l.google.com:19302".to_string(),
             ],
-            timeout_ms: 4000,
+            timeout_ms: 8000,
         }
     }
 }
@@ -266,6 +267,8 @@ pub struct P2pPeerStatus {
     pub remote_addr: String,
     pub connected: bool,
     pub last_seen_at: i64,
+    #[serde(default)]
+    pub path_kind: String,
 }
 
 /// P2P 全局状态摘要。
@@ -276,6 +279,12 @@ pub struct P2pStatus {
     pub block_reason: Option<String>,
     pub local_candidates: Vec<String>,
     pub public_candidate: Option<String>,
+    #[serde(default)]
+    pub ipv6_candidates: Vec<String>,
+    #[serde(default)]
+    pub nat_type: String,
+    #[serde(default)]
+    pub strict_proxy_privacy: bool,
     pub active_peers: Vec<P2pPeerStatus>,
 }
 
@@ -350,6 +359,8 @@ pub struct RelayStatus {
     pub enabled: bool,
     pub connected: bool,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
 }
 
 /// 本地存储配额与占用统计。

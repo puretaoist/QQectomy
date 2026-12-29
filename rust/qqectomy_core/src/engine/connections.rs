@@ -1,27 +1,87 @@
 use super::{EchoEngine, EngineLock};
 use crate::models::{CoreEvent, P2pConfig, P2pStatus, P2pTransferProgress, RelayStatus};
-use crate::nostr::NostrPool;
+use crate::nostr::{now_unix_secs, NostrPool};
 use crate::p2p::P2pNode;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const P2P_PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 供 `EchoEngine` 与后台异步消费任务共用的静默 P2P 预热函数（带 60s 单联系人冷却）。
+pub(super) fn try_prewarm_p2p_with(
+    rt: &tokio::runtime::Handle,
+    p2p_node: &Arc<Mutex<Option<Arc<P2pNode>>>>,
+    cooldown: &Arc<Mutex<HashMap<String, Instant>>>,
+    peer_pubkey: &str,
+) {
+    let pk = peer_pubkey.trim();
+    if pk.len() != 64 {
+        return;
+    }
+    let Some(node) = p2p_node.guard().clone() else {
+        return;
+    };
+    let st = node.status();
+    if !st.enabled || st.blocked_by_proxy || node.has_active_session(pk) {
+        return;
+    }
+    let now = Instant::now();
+    {
+        let mut map = cooldown.guard();
+        if map
+            .get(pk)
+            .is_some_and(|last| now.saturating_duration_since(*last) < P2P_PREWARM_COOLDOWN)
+        {
+            return;
+        }
+        if map.len() > 256 {
+            map.retain(|_, t| now.saturating_duration_since(*t) < P2P_PREWARM_COOLDOWN);
+        }
+        map.insert(pk.to_string(), now);
+    }
+    let peer = pk.to_string();
+    rt.spawn(async move {
+        let _ = node.connect_peer(peer, Duration::from_secs(8)).await;
+    });
+}
 
 impl EchoEngine {
-    fn load_p2p_config(&self) -> (P2pConfig, bool, Option<String>, PathBuf) {
+    pub(super) fn is_p2p_strict_proxy_privacy(&self) -> bool {
+        self.storage
+            .guard()
+            .get_meta("p2p_strict_proxy_privacy")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    }
+
+    fn load_p2p_config(&self) -> (P2pConfig, bool, bool, Option<String>, PathBuf) {
         let st = self.storage.guard();
         let proxy = st
             .get_meta("nostr_proxy")
             .ok()
             .flatten()
             .unwrap_or_default();
-        let blocked_by_proxy = !proxy.trim().is_empty();
+        let strict_privacy = st
+            .get_meta("p2p_strict_proxy_privacy")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        // 默认不因配置 HTTP/SOCKS5 Nostr 代理而封杀 UDP P2P，仅在用户开启严格防泄漏模式时禁用
+        let blocked_by_proxy = !proxy.trim().is_empty() && strict_privacy;
         let block_reason = if blocked_by_proxy {
-            Some("已配置代理且不支持 UDP 转发，已自动禁止 P2P 直连以防 IP 泄露".to_string())
+            Some("已开启代理严格隐私模式，已禁止 UDP P2P 直连以隐藏真实 IP".to_string())
         } else {
             None
         };
         let cfg = P2pConfig::default();
         (
             cfg,
+            strict_privacy,
             blocked_by_proxy,
             block_reason,
             st.media_dir().to_path_buf(),
@@ -33,9 +93,21 @@ impl EchoEngine {
     }
 
     pub(super) fn p2p_status(&self) -> P2pStatus {
-        self.p2p_node_handle()
+        let mut st = self
+            .p2p_node_handle()
             .map(|node| node.status())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        st.strict_proxy_privacy = self.is_p2p_strict_proxy_privacy();
+        st
+    }
+
+    pub(super) fn try_prewarm_p2p(&self, peer_pubkey: &str) {
+        try_prewarm_p2p_with(
+            self.rt.handle(),
+            &self.p2p_node,
+            &self.p2p_prewarm_cooldown,
+            peer_pubkey,
+        );
     }
 
     pub(super) fn restart_p2p_node(&self) {
@@ -43,10 +115,12 @@ impl EchoEngine {
         if let Some(old) = guard.take() {
             old.shutdown();
         }
-        let (cfg, blocked_by_proxy, block_reason, media_dir) = self.load_p2p_config();
+        let (cfg, strict_privacy, blocked_by_proxy, block_reason, media_dir) =
+            self.load_p2p_config();
         let my_keys = self.keys.guard().clone();
         let events_st = self.events.clone();
-        let on_status: Arc<dyn Fn(P2pStatus) + Send + Sync> = Arc::new(move |status| {
+        let on_status: Arc<dyn Fn(P2pStatus) + Send + Sync> = Arc::new(move |mut status| {
+            status.strict_proxy_privacy = strict_privacy;
             Self::push_event(&events_st, CoreEvent::P2pStatusChanged { status });
         });
         let events_pg = self.events.clone();
@@ -84,7 +158,27 @@ impl EchoEngine {
         };
         let my_keys = self.keys.guard().clone();
         let events = self.events.clone();
+        let storage = self.storage.clone();
+        let wakeup = self.outbox_wakeup.clone();
+        let prev_connected = Arc::new(Mutex::new(HashSet::<String>::new()));
         let on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync> = Arc::new(move |list| {
+            let mut newly_connected = false;
+            {
+                let mut prev = prev_connected.guard();
+                let current: HashSet<String> = list
+                    .iter()
+                    .filter(|r| r.enabled && r.connected)
+                    .map(|r| r.url.clone())
+                    .collect();
+                if current.iter().any(|u| !prev.contains(u)) {
+                    newly_connected = true;
+                }
+                *prev = current;
+            }
+            if newly_connected {
+                let _ = storage.guard().expedite_outbox(now_unix_secs());
+                wakeup.notify_one();
+            }
             Self::push_event(&events, CoreEvent::RelayStatusChanged { relays: list });
         });
         let pool = NostrPool::spawn(

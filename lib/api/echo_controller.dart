@@ -209,7 +209,7 @@ class EchoController extends _EchoState
       bootError = null;
       _pollTimer?.cancel();
       _pollTimer = Timer.periodic(
-        const Duration(milliseconds: 450),
+        const Duration(milliseconds: 120),
         (_) => _drainEvents(),
       );
     } on Object catch (e) {
@@ -685,6 +685,16 @@ class EchoController extends _EchoState
     });
     nostrProxy = proxy.trim();
     await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> setP2pStrictPrivacy(bool enabled) async {
+    final raw = await client.command(Cmd.setP2pStrictPrivacy, <String, dynamic>{
+      'enabled': enabled,
+    });
+    if (raw is Map<String, dynamic>) {
+      p2pStatus = EchoP2pStatus.fromJson(raw);
+    }
     notifyListeners();
   }
 

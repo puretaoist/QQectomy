@@ -506,12 +506,14 @@ class EchoRelayStatus {
   final bool enabled;
   final bool connected;
   final String? lastError;
+  final int? rttMs;
 
   const EchoRelayStatus({
     required this.url,
     required this.enabled,
     required this.connected,
     this.lastError,
+    this.rttMs,
   });
 
   factory EchoRelayStatus.fromJson(Map<String, dynamic> j) => EchoRelayStatus(
@@ -519,6 +521,7 @@ class EchoRelayStatus {
         enabled: (j['enabled'] as bool?) ?? true,
         connected: (j['connected'] as bool?) ?? false,
         lastError: j['last_error'] as String?,
+        rttMs: (j['rtt_ms'] as num?)?.toInt(),
       );
 }
 
@@ -577,6 +580,7 @@ class EchoP2pPeerStatus {
   final String remoteAddr;
   final bool connected;
   final int lastSeenAt;
+  final String pathKind;
 
   const EchoP2pPeerStatus({
     required this.peerPubkey,
@@ -584,7 +588,16 @@ class EchoP2pPeerStatus {
     required this.remoteAddr,
     required this.connected,
     required this.lastSeenAt,
+    this.pathKind = '',
   });
+
+  String get pathLabel => switch (pathKind) {
+        'ipv6' => 'IPv6 直连',
+        'lan' => '局域网直连',
+        'stun' => 'STUN 直连',
+        'punch' || 'birthday' => '对称穿透',
+        _ => 'UDP 直连',
+      };
 
   factory EchoP2pPeerStatus.fromJson(Map<String, dynamic> j) =>
       EchoP2pPeerStatus(
@@ -593,6 +606,7 @@ class EchoP2pPeerStatus {
         remoteAddr: (j['remote_addr'] ?? '') as String,
         connected: (j['connected'] as bool?) ?? false,
         lastSeenAt: (j['last_seen_at'] as num?)?.toInt() ?? 0,
+        pathKind: (j['path_kind'] ?? '') as String,
       );
 }
 
@@ -602,6 +616,9 @@ class EchoP2pStatus {
   final String? blockReason;
   final List<String> localCandidates;
   final String? publicCandidate;
+  final List<String> ipv6Candidates;
+  final String natType;
+  final bool strictProxyPrivacy;
   final List<EchoP2pPeerStatus> activePeers;
 
   const EchoP2pStatus({
@@ -610,12 +627,32 @@ class EchoP2pStatus {
     this.blockReason,
     this.localCandidates = const <String>[],
     this.publicCandidate,
+    this.ipv6Candidates = const <String>[],
+    this.natType = '',
+    this.strictProxyPrivacy = false,
     this.activePeers = const <EchoP2pPeerStatus>[],
   });
 
+  String get natTypeLabel => switch (natType) {
+        'open' => '公网 / 无 NAT',
+        'cone' => '锥形 NAT（易穿透）',
+        'easy_symmetric' => '可预测对称 NAT',
+        'hard_symmetric' => '严格对称 NAT',
+        'open_ipv6' || 'ipv6_only' => 'IPv6 直连',
+        _ => '探测中',
+      };
+
+  EchoP2pPeerStatus? peerStatus(String? pubkeyHex) {
+    if (pubkeyHex == null || pubkeyHex.isEmpty) return null;
+    for (final p in activePeers) {
+      if (p.peerPubkey == pubkeyHex) return p;
+    }
+    return null;
+  }
+
   bool isPeerConnected(String? pubkeyHex) {
-    if (pubkeyHex == null || pubkeyHex.isEmpty) return false;
-    return activePeers.any((p) => p.peerPubkey == pubkeyHex && p.connected);
+    final p = peerStatus(pubkeyHex);
+    return p != null && p.connected;
   }
 
   factory EchoP2pStatus.fromJson(Map<String, dynamic> j) => EchoP2pStatus(
@@ -627,6 +664,12 @@ class EchoP2pStatus {
                 .map((e) => e.toString())
                 .toList(growable: false),
         publicCandidate: j['public_candidate'] as String?,
+        ipv6Candidates:
+            ((j['ipv6_candidates'] as List<dynamic>?) ?? const <dynamic>[])
+                .map((e) => e.toString())
+                .toList(growable: false),
+        natType: (j['nat_type'] ?? '') as String,
+        strictProxyPrivacy: (j['strict_proxy_privacy'] as bool?) ?? false,
         activePeers:
             ((j['active_peers'] as List<dynamic>?) ?? const <dynamic>[])
                 .whereType<Map<String, dynamic>>()

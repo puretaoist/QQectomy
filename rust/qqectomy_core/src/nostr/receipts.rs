@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const WAIT: Duration = Duration::from_secs(30);
+const WAIT: Duration = Duration::from_secs(7);
 
 #[derive(Clone)]
 pub(super) struct Publication {
@@ -16,9 +16,12 @@ pub(super) struct Publication {
 
 struct Pending {
     event: Publication,
+    sent_at: Instant,
     due: Instant,
     rejected: bool,
     retried: bool,
+    auth_blocked: bool,
+    auth_retried: bool,
 }
 
 #[derive(Default)]
@@ -39,9 +42,12 @@ impl Receipts {
             event.id.clone(),
             Pending {
                 event,
+                sent_at: now,
                 due: now + WAIT,
                 rejected: false,
                 retried: false,
+                auth_blocked: false,
+                auth_retried: false,
             },
         );
         true
@@ -68,6 +74,12 @@ impl Receipts {
         }
         let issue = super::relay_issue(frame)?;
         let reason = frame.get(3).and_then(Value::as_str).unwrap_or("");
+        if reason.starts_with("auth-required:") && !pending.auth_retried {
+            pending.auth_blocked = true;
+            pending.rejected = true;
+            pending.due = now + WAIT;
+            return Some(format!("{issue}，认证通过后立即重试"));
+        }
         if !pending.retried
             && (reason.starts_with("rate-limited:")
                 || reason.starts_with("error:")
@@ -86,9 +98,33 @@ impl Receipts {
         Some(issue)
     }
 
+    /// NIP-42 AUTH 通过后立即取出所有因 `auth-required:` 挂起的事件重发，避免白等超时窗口。
+    pub(super) fn take_auth_retries(&mut self, now: Instant) -> Vec<Publication> {
+        let mut out = Vec::new();
+        for pending in self.0.values_mut() {
+            if pending.auth_blocked && !pending.auth_retried {
+                pending.auth_blocked = false;
+                pending.auth_retried = true;
+                pending.rejected = false;
+                pending.sent_at = now;
+                pending.due = now + WAIT;
+                out.push(pending.event.clone());
+            }
+        }
+        out
+    }
+
+    /// 是否存在发出超过 `threshold` 仍未收到 OK 回执的在途事件（用于主动触发 WS Ping 探活）。
+    pub(super) fn has_overdue_unacked(&self, now: Instant, threshold: Duration) -> bool {
+        self.0
+            .values()
+            .any(|p| !p.auth_blocked && now.saturating_duration_since(p.sent_at) >= threshold)
+    }
+
     pub(super) fn mark_retried(&mut self, id: &str, now: Instant) {
         if let Some(pending) = self.0.get_mut(id) {
             pending.retried = true;
+            pending.sent_at = now;
             pending.due = now + WAIT;
         }
     }
@@ -214,5 +250,37 @@ mod tests {
         receipts.track(event, now, "relay");
         receipts.accept_frame(reply(true, "").as_array().unwrap(), now, "relay");
         assert!(receipts.poll(now + WAIT, "relay").0.is_empty());
+    }
+
+    #[test]
+    fn auth_required_flushes_immediately_after_auth() {
+        let mut receipts = Receipts::default();
+        let now = Instant::now();
+        let id = "c".repeat(64);
+        let event = Publication {
+            id: id.clone(),
+            wire: "auth-event".into(),
+            batch: None,
+        };
+        receipts.track(event, now, "relay");
+        assert!(!receipts.has_overdue_unacked(now, Duration::from_secs(5)));
+        assert!(receipts.has_overdue_unacked(now + Duration::from_secs(6), Duration::from_secs(5)));
+
+        let msg = receipts.accept_frame(
+            json!(["OK", id, false, "auth-required: sign in"])
+                .as_array()
+                .unwrap(),
+            now,
+            "relay",
+        );
+        assert!(msg.is_some());
+        // 认证通过后立刻取出重发，无需等待 WAIT
+        let flushed = receipts.take_auth_retries(now + Duration::from_millis(50));
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].id, id);
+        // 不会无限重复取出
+        assert!(receipts
+            .take_auth_retries(now + Duration::from_millis(100))
+            .is_empty());
     }
 }

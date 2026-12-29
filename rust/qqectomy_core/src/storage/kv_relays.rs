@@ -47,6 +47,7 @@ impl Storage {
                 enabled: r.get::<_, i64>(1)? != 0,
                 connected: false,
                 last_error: None,
+                rtt_ms: None,
             })
         })?;
         let mut out = Vec::new();

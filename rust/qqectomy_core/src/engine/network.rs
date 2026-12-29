@@ -4,7 +4,7 @@ use crate::email::{
     default_domain_for_host, parse_mailbox, sanitize_auth_code, sanitize_email_address,
 };
 use crate::models::EmailConfig;
-use crate::nostr::DEFAULT_RELAYS;
+use crate::nostr::{now_unix_secs, DEFAULT_RELAYS};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -77,6 +77,15 @@ impl EchoEngine {
         Ok(serde_json::to_value(status).unwrap())
     }
 
+    pub(super) fn cmd_set_p2p_strict_privacy(&self, enabled: bool) -> Result<Value, String> {
+        self.storage
+            .guard()
+            .set_meta("p2p_strict_proxy_privacy", if enabled { "1" } else { "0" })
+            .map_err(|e| e.to_string())?;
+        self.restart_p2p_node();
+        Ok(serde_json::to_value(self.p2p_status()).unwrap())
+    }
+
     pub(super) fn cmd_connect_p2p_peer(&self, pubkey_hex: String) -> Result<Value, String> {
         let pk = hex::encode(parse_pubkey(&pubkey_hex).map_err(|e| e.to_string())?);
         let node = self
@@ -89,10 +98,10 @@ impl EchoEngine {
         if st.blocked_by_proxy {
             return Err(st
                 .block_reason
-                .unwrap_or_else(|| "当前代理不支持 UDP，已禁止 P2P 直连".to_string()));
+                .unwrap_or_else(|| "已开启代理严格隐私模式，已禁止 P2P 直连".to_string()));
         }
         self.rt.spawn(async move {
-            let _ = node.connect_peer(pk, Duration::from_secs(4)).await;
+            let _ = node.connect_peer(pk, Duration::from_secs(10)).await;
         });
         Ok(json!({ "started": true }))
     }
@@ -106,6 +115,8 @@ impl EchoEngine {
 
     pub(super) fn cmd_reconnect_relays(&self) -> Result<Value, String> {
         self.restart_nostr_pool();
+        let _ = self.storage.guard().expedite_outbox(now_unix_secs());
+        self.outbox_wakeup.notify_one();
         Ok(json!({ "restarted": true }))
     }
 

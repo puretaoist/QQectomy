@@ -183,6 +183,9 @@ enum CommandRequest {
         proxy: String,
     },
     GetP2pStatus,
+    SetP2pStrictPrivacy {
+        enabled: bool,
+    },
     ConnectP2pPeer {
         pubkey_hex: String,
     },
@@ -377,6 +380,9 @@ impl EchoEngine {
             CommandRequest::GetNostrProxy => self.cmd_get_nostr_proxy(),
             CommandRequest::SetNostrProxy { proxy } => self.cmd_set_nostr_proxy(proxy),
             CommandRequest::GetP2pStatus => self.cmd_get_p2p_status(),
+            CommandRequest::SetP2pStrictPrivacy { enabled } => {
+                self.cmd_set_p2p_strict_privacy(enabled)
+            }
             CommandRequest::ConnectP2pPeer { pubkey_hex } => self.cmd_connect_p2p_peer(pubkey_hex),
             CommandRequest::CancelP2pTransfer { transfer_id } => {
                 self.cmd_cancel_p2p_transfer(transfer_id)

@@ -31,16 +31,35 @@ impl EchoEngine {
         before_id: Option<String>,
         limit: Option<usize>,
     ) -> Result<Value, String> {
-        let list = self
-            .storage
-            .guard()
-            .list_messages_page(
-                &conversation_id,
-                before_ts,
-                before_id.as_deref(),
-                limit.unwrap_or(50),
-            )
-            .map_err(|e| e.to_string())?;
+        let (list, prewarm_peer) = {
+            let st = self.storage.guard();
+            let list = st
+                .list_messages_page(
+                    &conversation_id,
+                    before_ts,
+                    before_id.as_deref(),
+                    limit.unwrap_or(50),
+                )
+                .map_err(|e| e.to_string())?;
+            // 打开私聊窗口最新一页时，若为已接受好友会话则静默预热 P2P（有 60s 冷却）
+            let prewarm_peer = if before_ts.is_none() {
+                conversation_id
+                    .strip_prefix("dm:")
+                    .and_then(|pk| {
+                        st.get_conversation(&conversation_id)
+                            .ok()
+                            .flatten()
+                            .filter(|c| c.request_state == "accepted")
+                            .map(|_| pk.to_string())
+                    })
+            } else {
+                None
+            };
+            (list, prewarm_peer)
+        };
+        if let Some(peer_pk) = prewarm_peer {
+            self.try_prewarm_p2p(&peer_pk);
+        }
         Ok(serde_json::to_value(list).unwrap())
     }
 

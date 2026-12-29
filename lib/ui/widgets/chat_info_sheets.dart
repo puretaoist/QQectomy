@@ -218,28 +218,44 @@ void showConversationInfoSheet(
             ),
           ],
           if (conv.peerPubkey != null && conv.peerPubkey!.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
-            Row(
-              children: <Widget>[
-                FilledButton.tonalIcon(
-                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-                  label: Text(
-                    ctrl.p2pStatus.isPeerConnected(conv.peerPubkey)
-                        ? 'P2P 已直连'
-                        : '尝试 P2P 直连',
-                  ),
-                  onPressed: () async {
-                    try {
-                      await ctrl.connectP2pPeer(conv.peerPubkey!);
-                      messenger.showSnackBar(
-                        const SnackBar(content: Text('已通过 Nostr 加密信令发起 P2P 打洞…')),
-                      );
-                    } on Object catch (e) {
-                      messenger.showSnackBar(SnackBar(content: Text('$e')));
-                    }
-                  },
-                ),
-              ],
+            const SizedBox(height: 6),
+            Builder(
+              builder: (_) {
+                final peer = ctrl.p2pStatus.peerStatus(conv.peerPubkey);
+                final connected = peer != null && peer.connected;
+                final desc = ctrl.p2pStatus.blockedByProxy
+                    ? '已因代理隐私策略禁用'
+                    : connected
+                        ? '${peer.pathLabel}（${peer.remoteAddr}）'
+                        : '未直连 · 本机 ${ctrl.p2pStatus.natTypeLabel}';
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    _infoLine('P2P 状态', desc),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: <Widget>[
+                        FilledButton.tonalIcon(
+                          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                          label: Text(connected ? 'P2P 已直连' : '尝试 P2P 直连'),
+                          onPressed: () async {
+                            try {
+                              await ctrl.connectP2pPeer(conv.peerPubkey!);
+                              messenger.showSnackBar(
+                                const SnackBar(
+                                  content: Text('已通过 Nostr 加密信令发起 P2P 打洞…'),
+                                ),
+                              );
+                            } on Object catch (e) {
+                              messenger.showSnackBar(SnackBar(content: Text('$e')));
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                );
+              },
             ),
           ],
         ],

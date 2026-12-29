@@ -16,13 +16,13 @@ use crate::p2p::{OutboundSignal, P2pIncomingEvent, P2pNode};
 use crate::social::valid_avatar_sha256;
 use crate::storage::Storage;
 use crate::vault::{AccountSecrets, SecretVault};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 mod accounts;
 mod avatar;
@@ -73,6 +73,8 @@ pub struct EchoEngine {
     incoming_p2p_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     last_smtp_sent: Arc<Mutex<Option<Instant>>>,
     email_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    outbox_wakeup: Arc<Notify>,
+    p2p_prewarm_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl EchoEngine {
@@ -248,6 +250,8 @@ impl EchoEngine {
             incoming_p2p_tx,
             last_smtp_sent: Arc::new(Mutex::new(None)),
             email_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            outbox_wakeup: Arc::new(Notify::new()),
+            p2p_prewarm_cooldown: Arc::new(Mutex::new(HashMap::new())),
         };
 
         engine.spawn_nostr_consumer(incoming_nostr_rx);

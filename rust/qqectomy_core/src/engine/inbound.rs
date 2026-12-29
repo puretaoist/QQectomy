@@ -1,4 +1,4 @@
-use super::{avatar, delivery, social_inbox, EchoEngine, EngineLock};
+use super::{avatar, connections, delivery, social_inbox, EchoEngine, EngineLock};
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
     ContentDescriptor, Conversation, ConversationKind, CoreEvent, Message, MessageStatus,
@@ -13,6 +13,7 @@ use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -55,14 +56,30 @@ impl EchoEngine {
         let p2p_node = self.p2p_node.clone();
         let pool = self.nostr_pool.clone();
         let root_dir = self.root_dir.clone();
+        let rt_handle = self.rt.handle().clone();
+        let prewarm_cooldown = self.p2p_prewarm_cooldown.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
+            // 多中继解包前按 (当前账号公钥, wrap.id) 去重，避免同一事件被 5 个中继重复跑 ECDH/验签/解密
+            const SEEN_WRAPS_CAP: usize = 4096;
+            let mut seen_wraps: HashSet<(String, String)> = HashSet::with_capacity(512);
+            let mut seen_order: VecDeque<(String, String)> = VecDeque::with_capacity(512);
             while let Some(wrap) = rx.recv().await {
                 let kp = keys.guard().clone();
+                let my_pk = kp.pubkey_hex();
+                let wrap_key = (my_pk.clone(), wrap.id.clone());
+                if !seen_wraps.insert(wrap_key.clone()) {
+                    continue;
+                }
+                seen_order.push_back(wrap_key);
+                if seen_order.len() > SEEN_WRAPS_CAP {
+                    if let Some(evicted) = seen_order.pop_front() {
+                        seen_wraps.remove(&evicted);
+                    }
+                }
                 let Ok(dec) = unwrap_nip17_gift_wrap(&kp, &wrap) else {
                     continue;
                 };
-                let my_pk = kp.pubkey_hex();
                 let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
                 let outgoing = dec.sender_pubkey == my_pk;
 
@@ -380,6 +397,20 @@ impl EchoEngine {
                 if let Some((was_completed, msg, conv_opt)) = inserted {
                     if complete_payload {
                         acknowledge_received(&storage, &kp, &pool, None, &msg);
+                    }
+                    // 收到已接受私聊好友的新消息后，静默在后台预热 P2P 隧道，供后续图片/文字秒传
+                    if !outgoing
+                        && conv_kind == ConversationKind::Direct
+                        && conv_opt
+                            .as_ref()
+                            .is_some_and(|c| c.request_state == "accepted")
+                    {
+                        connections::try_prewarm_p2p_with(
+                            &rt_handle,
+                            &p2p_node,
+                            &prewarm_cooldown,
+                            &msg.sender_id,
+                        );
                     }
                     if was_completed {
                         Self::push_event(&events, CoreEvent::MessageUpdated { message: msg });
