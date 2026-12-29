@@ -861,7 +861,7 @@ void syncPlayback(AnimationController controller, {
 
 > 2026-12-30 进度：
 > - 自动私聊仅在 Relay 明确 `OK=false` 拒收（非限流、非超时、非断线关闭）时才补发一次邮箱；超时保留 `unconfirmed`，不重复发邮件。
-> - 新增 SQLite `outbox_tasks` 表与 15s 调度器：Nostr 进入 `failed/unconfirmed` 后持久化重试任务，指数退避（30/120/600s），最多 4 次，运行中任务 180s 超时回收；切号按 `media_dir` 校验停止旧账号任务。
+> - 新增 SQLite `outbox_tasks` 表与 15s 调度器：Nostr 进入 `failed/unconfirmed` 后持久化重试任务，指数退避（30/120/600s），最多 4 次，运行中任务超过 60s 后在下一次调度时回收；切号按 `media_dir` 校验停止旧账号任务。
 > - 新增 `retry_message` 命令，UI 重试复用原消息 ID（`insert` 原位重置状态），不再生成新消息产生重复气泡。
 > - 已补取消钩子（本地待 CI）：删除会话消息时同步清理 `outbox_tasks` 与孤儿 `attachment_manifests`；拉黑联系人或拒绝会话时清理该会话 Outbox 任务；Outbox worker 跳过并移除 `rejected` 或 `left_or_removed` 会话任务。`v0.1.10` tag 首次 CI 编译失败已由 `6b10342` 修复并通过 `main` 构建。
 > - 未做：按收件者拆分的群聊 Outbox 与群聊逐收件者补发汇总。

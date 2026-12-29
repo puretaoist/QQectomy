@@ -91,7 +91,7 @@ impl Storage {
         self.conn.execute(
             "UPDATE outbox_tasks
              SET status = 'retry', next_attempt_at = ?1
-             WHERE status = 'running' AND updated_at < ?1 - 180",
+             WHERE status = 'running' AND updated_at < ?1 - 60",
             params![now],
         )?;
         Ok(())
