@@ -125,10 +125,13 @@ class UiPrefsNotifier extends StateNotifier<UiPrefs> {
         final raw = jsonDecode(_file!.readAsStringSync());
         if (raw is Map<String, dynamic>) {
           state = UiPrefs.fromJson(raw);
+          return;
         }
       }
+      state = const UiPrefs();
     } catch (_) {
       // 文件损坏回退默认，不阻断启动
+      state = const UiPrefs();
     }
   }
 

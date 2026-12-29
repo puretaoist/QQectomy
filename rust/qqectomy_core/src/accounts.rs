@@ -161,8 +161,11 @@ pub fn migrate_legacy_if_needed(
             .save_account_secrets(&target_dir, &secrets)
             .map_err(|e| e.to_string())?;
 
-        // 清理隔离库 SQLite 中的明文 secret_hex 与明文邮箱授权码
+        // 清理隔离库 SQLite 中的明文 secret_hex 与明文邮箱授权码，并重写旧媒体绝对路径到隔离目录
         let migrated_st = Storage::open(&target_dir).map_err(|e| e.to_string())?;
+        migrated_st
+            .rewrite_attachment_paths_to_media_dir()
+            .map_err(|e| e.to_string())?;
         migrated_st
             .delete_meta("secret_hex")
             .map_err(|e| e.to_string())?;

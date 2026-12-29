@@ -206,6 +206,25 @@ pub struct Message {
     pub fallback_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickerItem {
+    pub sha256: String,
+    pub mime: String,
+    pub path: Option<String>,
+    pub uses: i64,
+    pub last_used: i64,
+}
+
+pub fn is_sticker_attachment_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 76
+        && bytes.starts_with(b"sticker_")
+        && bytes.ends_with(b".png")
+        && bytes[8..72]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
 /// 文件内容描述元数据（通过 E2EE 通道交换）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentDescriptor {

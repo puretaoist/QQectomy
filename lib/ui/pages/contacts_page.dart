@@ -124,8 +124,14 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
                       iconGradient: TgIconGradients.purple,
                       title: '我的设备 / 文件传输助手',
                       onTap: () async {
-                        final saved = await ctrl.openSavedMessages();
-                        widget.onOpenConversation(saved.id);
+                        final messenger = ScaffoldMessenger.of(context);
+                        try {
+                          final saved = await ctrl.openSavedMessages();
+                          if (!mounted) return;
+                          widget.onOpenConversation(saved.id);
+                        } on Object catch (e) {
+                          messenger.showSnackBar(SnackBar(content: Text('$e')));
+                        }
                       },
                     ),
                   ],

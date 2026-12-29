@@ -17,8 +17,10 @@ import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
 import '../widgets/chat_wallpaper.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/media_viewers.dart';
 import '../widgets/message_action_popup.dart';
 import '../widgets/message_bubble.dart';
+import '../widgets/sticker_panel.dart';
 import '../widgets/tg_animations.dart';
 import '../widgets/tg_chat_header.dart';
 import '../widgets/tg_chat_input_bar.dart';
@@ -42,6 +44,7 @@ class ChatPane extends ConsumerStatefulWidget {
 class _ChatPaneState extends ConsumerState<ChatPane>
     with WidgetsBindingObserver {
   final TextEditingController _input = TextEditingController();
+  final FocusNode _inputFocus = FocusNode();
   final _composerKey = GlobalKey();
   double? _composerHeight;
 
@@ -60,6 +63,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   final ScrollController _scroll = ScrollController();
 
   PickedFileInfo? _pendingFile;
+  bool _showStickers = false;
   bool _sending = false;
   bool _loadingOlder = false;
   String? _oldestId;
@@ -67,6 +71,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final messages = _controller.messagesOf(widget.conversationId);
     return messages.isEmpty || messages.first.id == _oldestId;
   }
+
   bool _hasText = false;
   bool _atBottom = true;
   bool _appInForeground = true;
@@ -88,10 +93,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     _controller = ref.read(echoControllerProvider);
     _draftAccount = _controller.identity?.pubkeyHex ?? '';
     _controller.updateConversationVisibility(
-          conversationId: widget.conversationId,
-          appInForeground: true,
-          atBottom: true,
-        );
+      conversationId: widget.conversationId,
+      appInForeground: true,
+      atBottom: true,
+    );
     WidgetsBinding.instance.addObserver(this);
     _measureComposer();
     _input.addListener(() {
@@ -100,6 +105,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         setState(() => _hasText = nonEmpty);
       }
       if (!_restoringDraft) _scheduleDraftSave();
+    });
+    _inputFocus.addListener(() {
+      if (_inputFocus.hasFocus && _showStickers && mounted) {
+        setState(() => _showStickers = false);
+      }
     });
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -140,7 +150,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final text = _input.text;
     _draftTimer = Timer(const Duration(milliseconds: 400), () {
       if (!mounted || widget.conversationId != cid) return;
-      unawaited(_controller.setDraft(cid, text, expectedAccount: _draftAccount));
+      unawaited(
+          _controller.setDraft(cid, text, expectedAccount: _draftAccount));
     });
   }
 
@@ -170,7 +181,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
             appInForeground: _appInForeground,
             atBottom: true,
           );
+      if (_controller.isRecordingVoice) {
+        unawaited(_controller.stopVoiceRecording(cancel: true));
+      }
       _pendingFile = null;
+      _showStickers = false;
       _oldestId = null;
       _loadingOlder = false;
       _searching = false;
@@ -192,15 +207,16 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     _flushDraft();
     _draftTimer?.cancel();
     _controller.updateConversationVisibility(
-          conversationId: widget.conversationId,
-          attached: false,
-          appInForeground: _appInForeground,
-          atBottom: false,
-        );
+      conversationId: widget.conversationId,
+      attached: false,
+      appInForeground: _appInForeground,
+      atBottom: false,
+    );
     WidgetsBinding.instance.removeObserver(this);
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
     _input.dispose();
+    _inputFocus.dispose();
     _searchCtl.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -211,10 +227,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final foreground = state == AppLifecycleState.resumed;
     if (foreground == _appInForeground) return;
     setState(() => _appInForeground = foreground);
-    if (foreground) {
-      unawaited(ref.read(echoControllerProvider).resumeSync());
-      unawaited(_catchUpLatestIfNeeded());
-    }
     _reportVisibility();
   }
 
@@ -228,15 +240,16 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   void _reportVisibility([List<EchoMessage>? frame]) {
     if (!mounted) return;
     final ctrl = ref.read(echoControllerProvider);
-    final visible = widget.active && _atBottom && !_searching &&
+    final visible = widget.active &&
+        _atBottom &&
+        !_searching &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     ctrl.updateConversationVisibility(
       conversationId: widget.conversationId,
       appInForeground: _appInForeground,
       atBottom: visible,
-      renderedMessageIds: visible
-          ? frame?.map((m) => m.id).toList(growable: false)
-          : null,
+      renderedMessageIds:
+          visible ? frame?.map((m) => m.id).toList(growable: false) : null,
     );
   }
 
@@ -351,6 +364,31 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
   }
 
+  Future<void> _sendStickerItem(EchoStickerItem item) async {
+    if (_sending) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      _sending = true;
+      _showStickers = false;
+    });
+    try {
+      await ref.read(echoControllerProvider).sendSticker(
+            conversationId: widget.conversationId,
+            sticker: item,
+          );
+      _jumpToLatest();
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  void _toggleStickerPanel() {
+    FocusScope.of(context).unfocus();
+    setState(() => _showStickers = !_showStickers);
+  }
+
   Future<void> _toggleVoiceRecord() async {
     final ctrl = ref.read(echoControllerProvider);
     final messenger = ScaffoldMessenger.of(context);
@@ -394,9 +432,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               msg.status == MessageStatus.unconfirmed))
         TgPopupAction(
           icon: Icons.refresh_rounded,
-          label: msg.status == MessageStatus.unconfirmed
-              ? '重新发送（可能重复）'
-              : '重新发送',
+          label:
+              msg.status == MessageStatus.unconfirmed ? '重新发送（可能重复）' : '重新发送',
           onTap: () async {
             try {
               await ctrl.retryMessage(msg.id);
@@ -417,6 +454,24 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           showMessageInfoSheet(context, latest);
         },
       ),
+      if (msg.attachmentPath != null &&
+          msg.attachmentPath!.isNotEmpty &&
+          classifyMediaKind(msg.attachmentName) == MediaKind.image &&
+          !isStickerFileName(msg.attachmentName))
+        TgPopupAction(
+          icon: Icons.emoji_emotions_outlined,
+          label: '存为贴纸',
+          onTap: () async {
+            try {
+              await ctrl.importStickerFromPath(msg.attachmentPath!);
+              messenger.showSnackBar(
+                const SnackBar(content: Text('已加入我的贴纸')),
+              );
+            } on Object catch (e) {
+              messenger.showSnackBar(SnackBar(content: Text('保存失败：$e')));
+            }
+          },
+        ),
     ];
 
     showMessageActionPopup(
@@ -778,19 +833,50 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                           ),
                         ),
                       )
-                    : TgChatInputBar(
-                        controller: _input,
-                        hasText: _hasText,
-                        sending: _sending,
-                        recording: ctrl.isRecordingVoice,
-                        pendingFileName: _pendingFile?.name,
-                        onSend: _send,
-                        onPickAttachment: _pickFile,
-                        onToggleVoice: _toggleVoiceRecord,
-                        onCancelVoice: () =>
-                            ctrl.stopVoiceRecording(cancel: true),
-                        onClearPendingFile: () =>
-                            setState(() => _pendingFile = null),
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TgChatInputBar(
+                            controller: _input,
+                            focusNode: _inputFocus,
+                            includeBottomInset: !_showStickers,
+                            onInputTap: () {
+                              if (_showStickers) {
+                                setState(() => _showStickers = false);
+                              }
+                            },
+                            hasText: _hasText,
+                            sending: _sending,
+                            recording: ctrl.isRecordingVoice,
+                            pendingFileName: _pendingFile?.name,
+                            onSend: () {
+                              if (_showStickers) {
+                                setState(() => _showStickers = false);
+                              }
+                              _send();
+                            },
+                            onPickAttachment: _pickFile,
+                            onToggleStickers: _toggleStickerPanel,
+                            onToggleVoice: _toggleVoiceRecord,
+                            onCancelVoice: () =>
+                                ctrl.stopVoiceRecording(cancel: true),
+                            onClearPendingFile: () =>
+                                setState(() => _pendingFile = null),
+                          ),
+                          if (_showStickers)
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                7,
+                                0,
+                                7,
+                                9 + MediaQuery.viewPaddingOf(context).bottom,
+                              ),
+                              child: StickerPanel(
+                                controller: ctrl,
+                                onSelected: _sendStickerItem,
+                              ),
+                            ),
+                        ],
                       ),
               ),
             ),

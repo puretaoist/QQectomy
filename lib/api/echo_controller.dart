@@ -70,6 +70,15 @@ class PickedFileInfo {
   });
 }
 
+String stickerPreviewText(String? body, String? attachmentName) {
+  if (isStickerFileName(attachmentName)) {
+    return (body != null && body.isNotEmpty) ? '[表情] $body' : '[表情]';
+  }
+  return (body != null && body.isNotEmpty)
+      ? body
+      : '[附件] ${attachmentName ?? ''}';
+}
+
 abstract class _EchoState extends ChangeNotifier {
   final EchoCoreClient client;
 
@@ -84,6 +93,7 @@ abstract class _EchoState extends ChangeNotifier {
   void Function(String accountDir)? onAccountDirectoryChanged;
   List<EchoConversation> conversations = const <EchoConversation>[];
   List<EchoContact> contacts = const <EchoContact>[];
+  List<EchoStickerItem> stickers = const <EchoStickerItem>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
   EchoP2pStatus p2pStatus = const EchoP2pStatus();
@@ -104,6 +114,11 @@ abstract class _EchoState extends ChangeNotifier {
   bool _disposed = false;
   bool _draining = false;
   bool _drainAgain = false;
+  int _accountGeneration = 0;
+  int _conversationRevision = 0;
+  bool _conversationSyncPending = false;
+  Future<void>? _resumeTask;
+  final Set<String> _recentMessageIds = <String>{};
   String? _visibleConversationId;
   String? _primaryConversationId;
   final Set<String> _mountedConversationIds = <String>{};
@@ -115,6 +130,9 @@ abstract class _EchoState extends ChangeNotifier {
   AudioRecorder? _recorder;
   String? _recordingPath;
   bool isRecordingVoice = false;
+  bool _startingVoiceRecording = false;
+
+  int get accountGeneration => _accountGeneration;
 
   _EchoState(this.client);
 
@@ -183,7 +201,9 @@ class EchoController extends _EchoState
     if (initialized) return;
     try {
       await client.init(dataDir);
+      if (_disposed) return;
       await _reloadCoreState();
+      if (_disposed) return;
       appLocked = appLockEnabled;
       initialized = true;
       bootError = null;
@@ -195,30 +215,47 @@ class EchoController extends _EchoState
     } on Object catch (e) {
       bootError = e.toString();
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
-  Future<void> openConversation(String conversationId) async {
+  Future<bool> _loadLatestWindow(String conversationId) async {
     final generation = ++_openGeneration;
-    final account = identity?.pubkeyHex;
+    final account = _accountGeneration;
+    final before = messagesOf(conversationId);
     final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
       'conversation_id': conversationId,
       'limit': 50,
     })) as List<dynamic>;
     if (_disposed ||
-        identity?.pubkeyHex != account ||
+        _accountGeneration != account ||
         generation != _openGeneration) {
-      return;
+      return false;
     }
     final loaded = raw
         .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
+    // 仅合并查询期间的新消息和状态变化，避免把前一页历史带回最新窗口。
+    final current = messagesOf(conversationId);
+    final changes = <EchoMessage>[];
+    if (!identical(current, before)) {
+      final old = {for (final msg in before) msg.id: msg};
+      final returned = {for (final msg in loaded) msg.id};
+      for (final msg in current) {
+        if (!old.containsKey(msg.id) ||
+            (returned.contains(msg.id) && !identical(old[msg.id], msg))) {
+          changes.add(msg);
+        }
+      }
+    }
     _tailDropped.remove(conversationId);
-    _messages[conversationId] = mergeMessages(const <EchoMessage>[], loaded);
-    _listAtBottom = true;
-    await _syncVisibleRead();
-    if (_disposed || identity?.pubkeyHex != account) return;
+    _renderedIds.remove(conversationId);
+    _messages[conversationId] = _latestMessages(loaded, changes);
     notifyListeners();
+    return true;
+  }
+
+  Future<void> openConversation(String conversationId) async {
+    if (!await _loadLatestWindow(conversationId)) return;
     for (final contact in contacts) {
       if (contact.id != conversationId ||
           contact.trustState != 'mutual' ||
@@ -292,7 +329,7 @@ class EchoController extends _EchoState
     final ids = _renderedIds[cid];
     if (ids == null || ids.isEmpty || _tailDropped.contains(cid)) return;
     if (listEquals(ids, _markedThrough[cid])) return;
-    final account = identity?.pubkeyHex;
+    final account = _accountGeneration;
     _markedThrough[cid] = ids;
     try {
       final raw = await client.command(Cmd.markRead, <String, dynamic>{
@@ -301,7 +338,7 @@ class EchoController extends _EchoState
         'rendered_ids': ids,
       });
       if (_disposed ||
-          identity?.pubkeyHex != account ||
+          _accountGeneration != account ||
           !identical(_markedThrough[cid], ids)) {
         return;
       }
@@ -322,7 +359,8 @@ class EchoController extends _EchoState
   }
 
   Future<bool> loadOlderMessages(String conversationId) async {
-    final account = identity?.pubkeyHex;
+    final account = _accountGeneration;
+    final generation = _openGeneration;
     final cur = List<EchoMessage>.from(
       _messages[conversationId] ?? const <EchoMessage>[],
     );
@@ -333,7 +371,8 @@ class EchoController extends _EchoState
       'before_id': cur.first.id,
       'limit': 40,
     })) as List<dynamic>;
-    if (_disposed || identity?.pubkeyHex != account) return false;
+    if (_disposed || _accountGeneration != account) return false;
+    if (generation != _openGeneration) return true;
     final older = raw
         .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
@@ -356,19 +395,7 @@ class EchoController extends _EchoState
 
   @override
   Future<void> refreshLatestMessages(String conversationId) async {
-    final account = identity?.pubkeyHex;
-    final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
-      'conversation_id': conversationId,
-      'limit': 50,
-    })) as List<dynamic>;
-    if (_disposed || identity?.pubkeyHex != account) return;
-    final loaded = raw
-        .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
-    _tailDropped.remove(conversationId);
-    _messages[conversationId] = mergeMessages(loaded, const <EchoMessage>[]);
-    await _syncVisibleRead();
-    notifyListeners();
+    await _loadLatestWindow(conversationId);
   }
 
   Future<EchoConversation> upsertDirectChat({
@@ -437,9 +464,14 @@ class EchoController extends _EchoState
     });
     if (deleteMessages) {
       _messages.remove(id);
+      _tailDropped.remove(id);
+      _markedThrough.remove(id);
+      _renderedIds.remove(id);
+      if (_visibleConversationId == id) _visibleConversationId = null;
+      if (_primaryConversationId == id) _primaryConversationId = null;
     }
     await _reloadCoreState();
-    notifyListeners();
+    if (!_disposed) notifyListeners();
   }
 
   Future<void> respondMessageRequest({
@@ -506,6 +538,7 @@ class EchoController extends _EchoState
     notifyListeners();
   }
 
+  @override
   Future<EchoMessage> sendMessage({
     required String conversationId,
     required String body,
@@ -513,6 +546,7 @@ class EchoController extends _EchoState
     String? attachmentName,
     RoutePreference? routeOverride,
   }) async {
+    final generation = _accountGeneration;
     final raw = await client.command(Cmd.sendMessage, <String, dynamic>{
       'conversation_id': conversationId,
       'body': body,
@@ -521,25 +555,20 @@ class EchoController extends _EchoState
       'route_override': routeOverride?.wire,
     });
     final msg = EchoMessage.fromJson(raw as Map<String, dynamic>);
+    if (_disposed || _accountGeneration != generation) return msg;
     _insertMessageInMemory(msg);
-    final preview =
-        msg.body.isNotEmpty ? msg.body : '[附件] ${msg.attachmentName ?? ''}';
-    conversations = conversations
-        .map(
-          (c) => c.id == conversationId
-              ? c.copyWith(lastMessage: preview, lastTime: msg.createdAt)
-              : c,
-        )
-        .toList(growable: false);
+    _applyPreviews([msg]);
     notifyListeners();
     return msg;
   }
 
   Future<EchoMessage> retryMessage(String messageId) async {
+    final generation = _accountGeneration;
     final raw = (await client.command(Cmd.retryMessage, <String, dynamic>{
       'message_id': messageId,
     })) as Map<String, dynamic>;
     final msg = EchoMessage.fromJson(raw);
+    if (_disposed || _accountGeneration != generation) return msg;
     _upsertMessageInMemory(msg);
     notifyListeners();
     return msg;
@@ -577,12 +606,25 @@ class EchoController extends _EchoState
     }
   }
 
-  Future<void> resumeSync() async {
+  Future<void> resumeSync() {
+    if (_disposed || !initialized || appLocked) return Future.value();
+    final generation = _accountGeneration;
+    return _resumeTask ??= _resume(generation).whenComplete(() {
+      if (generation == _accountGeneration) _resumeTask = null;
+    });
+  }
+
+  Future<void> _resume(int generation) async {
     try {
-      await _reloadCoreState();
+      await _refreshConversations();
+      if (_disposed || generation != _accountGeneration) return;
+      notifyListeners();
+      await _refreshVisibleWindow();
     } on Object {
-      // 本地状态照常可读，网络补收失败不影响界面。
+      // 保留已有窗口，单次本地读取失败不阻塞网络补收。
+      if (generation == _accountGeneration) _conversationSyncPending = true;
     }
+    if (_disposed || generation != _accountGeneration) return;
     if (connectedRelayCount < enabledRelayCount) {
       try {
         await client.command(Cmd.reconnectRelays);
@@ -590,6 +632,7 @@ class EchoController extends _EchoState
         // 中继重连失败由现有状态事件反馈，不阻塞后续邮箱补收。
       }
     }
+    if (_disposed || generation != _accountGeneration) return;
     if (emailConfig.enabled) {
       try {
         await client.command(Cmd.syncEmailNow);

@@ -44,6 +44,12 @@ impl EchoEngine {
             )
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "联系人不存在".to_string())?;
+        if updated.trust_state == "blocked" {
+            let _ = self
+                .storage
+                .guard()
+                .cancel_outbox_for_conversation(&updated.id);
+        }
         if let Ok(Some(conv)) = self.storage.guard().get_conversation(&updated.id) {
             Self::push_event(
                 &self.events,
@@ -180,6 +186,7 @@ impl EchoEngine {
                 }
                 "block" => {
                     conv.request_state = "rejected".to_string();
+                    let _ = st.cancel_outbox_for_conversation(&conv.id);
                     let blocked_avatar = if conv.kind == ConversationKind::Group {
                         conv.avatar_path = None;
                         conv.avatar_sha256.take()
@@ -188,40 +195,66 @@ impl EchoEngine {
                     };
                     st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
                     Self::release_avatar_pin_if_unused(&st, blocked_avatar.as_deref(), None, now);
-                    let existing_avatar = conv
-                        .peer_pubkey
-                        .as_deref()
-                        .and_then(|pk| st.find_contact_by_pubkey(pk).ok().flatten())
-                        .and_then(|c| c.avatar_sha256);
-                    let npub = conv
-                        .peer_pubkey
-                        .as_deref()
-                        .and_then(|pk| parse_pubkey(pk).ok())
-                        .map(|b| encode_npub(&b));
-                    let _ = st.upsert_contact(&Contact {
-                        id: conv.id.clone(),
-                        name: conv.title.clone(),
-                        local_alias: String::new(),
-                        public_name: conv.title.clone(),
-                        pubkey_hex: conv.peer_pubkey.clone(),
-                        npub,
-                        email: conv.peer_email.clone(),
-                        email_verified: false,
-                        trust_state: "blocked".to_string(),
-                        favorite: false,
-                        muted: true,
-                        profile_version: 0,
-                        avatar_sha256: existing_avatar,
-                        avatar_path: None,
-                        updated_at: now,
-                    });
-                    if let Ok(Some(saved_contact)) = st.get_contact(&conv.id) {
-                        Self::push_event(
-                            &self.events,
-                            CoreEvent::ContactUpdated {
-                                contact: saved_contact,
-                            },
-                        );
+                    // 群邀请点击拉黑时，拉黑的是群主公钥而非写入无效的 grp:* 假联系人
+                    let (block_contact_id, block_pk, block_email, block_title) =
+                        if conv.kind == ConversationKind::Group {
+                            if let Some(ref owner_pk) = conv.group_owner {
+                                let short = format!("{}…", &owner_pk[..8.min(owner_pk.len())]);
+                                (
+                                    format!("dm:{owner_pk}"),
+                                    Some(owner_pk.clone()),
+                                    None,
+                                    st.find_contact_by_pubkey(owner_pk)
+                                        .ok()
+                                        .flatten()
+                                        .map(|c| c.name)
+                                        .unwrap_or(short),
+                                )
+                            } else {
+                                (String::new(), None, None, String::new())
+                            }
+                        } else {
+                            (
+                                conv.id.clone(),
+                                conv.peer_pubkey.clone(),
+                                conv.peer_email.clone(),
+                                conv.title.clone(),
+                            )
+                        };
+                    if !block_contact_id.is_empty() {
+                        let existing_avatar = block_pk
+                            .as_deref()
+                            .and_then(|pk| st.find_contact_by_pubkey(pk).ok().flatten())
+                            .and_then(|c| c.avatar_sha256);
+                        let npub = block_pk
+                            .as_deref()
+                            .and_then(|pk| parse_pubkey(pk).ok())
+                            .map(|b| encode_npub(&b));
+                        let _ = st.upsert_contact(&Contact {
+                            id: block_contact_id.clone(),
+                            name: block_title.clone(),
+                            local_alias: String::new(),
+                            public_name: block_title,
+                            pubkey_hex: block_pk.clone(),
+                            npub,
+                            email: block_email,
+                            email_verified: false,
+                            trust_state: "blocked".to_string(),
+                            favorite: false,
+                            muted: true,
+                            profile_version: 0,
+                            avatar_sha256: existing_avatar,
+                            avatar_path: None,
+                            updated_at: now,
+                        });
+                        if let Ok(Some(saved_contact)) = st.get_contact(&block_contact_id) {
+                            Self::push_event(
+                                &self.events,
+                                CoreEvent::ContactUpdated {
+                                    contact: saved_contact,
+                                },
+                            );
+                        }
                     }
                     if let Some(ref pk) = conv.peer_pubkey {
                         let _ = st.delete_meta(&format!("pending_avatar_sha:{pk}"));
@@ -360,16 +393,17 @@ impl EchoEngine {
                     .unwrap_or_else(|| "联系人".to_string())
             };
 
-            let trust_state = existing_contact
-                .as_ref()
-                .map(|c| c.trust_state.clone())
-                .unwrap_or_else(|| {
+            let trust_state = match existing_contact.as_ref().map(|c| c.trust_state.as_str()) {
+                Some("local") if parsed_pk.is_some() => "invited".to_string(),
+                Some(existing) => existing.to_string(),
+                None => {
                     if parsed_pk.is_some() {
                         "invited".to_string()
                     } else {
                         "local".to_string()
                     }
-                });
+                }
+            };
 
             let merged_pk = parsed_pk
                 .as_ref()

@@ -57,4 +57,7 @@ abstract final class Cmd {
   static const getStorageStats = 'get_storage_stats';
   static const setMediaQuotaMb = 'set_media_quota_mb';
   static const clearMediaCache = 'clear_media_cache';
+  static const listStickers = 'list_stickers';
+  static const saveSticker = 'save_sticker';
+  static const deleteSticker = 'delete_sticker';
 }

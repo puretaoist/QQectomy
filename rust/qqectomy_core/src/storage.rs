@@ -18,6 +18,7 @@ mod kv_relays;
 mod media;
 mod messages;
 mod outbox;
+mod stickers;
 
 /// 默认媒体缓存硬上限：128 MB（防止像传统 IM 一样吃光手机存储）。
 pub const DEFAULT_MEDIA_QUOTA_BYTES: u64 = 128 * 1024 * 1024;
@@ -30,6 +31,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("序列化错误: {0}")]
     Serde(#[from] serde_json::Error),
+    #[error("数据无效: {0}")]
+    Invalid(String),
 }
 
 pub struct Storage {
@@ -71,6 +74,45 @@ impl Storage {
             }
         }
         Ok(store)
+    }
+
+    /// 内存临时占位库（用于在覆盖恢复当前活跃账号目录前释放磁盘 SQLite 文件句柄）。
+    pub(crate) fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn,
+            db_path: PathBuf::new(),
+            media_dir: PathBuf::new(),
+            media_quota_bytes: DEFAULT_MEDIA_QUOTA_BYTES,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// 将 `messages.attachment_path` 中指向旧目录的文件路径重写为当前账号 `media_dir`。
+    pub fn rewrite_attachment_paths_to_media_dir(&self) -> Result<(), StorageError> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, attachment_path FROM messages WHERE attachment_path IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<_, _>>()?
+        };
+        for (id, old_path) in rows {
+            if let Some(fname) = old_path.rsplit(['/', '\\']).find(|s| !s.is_empty()) {
+                let candidate = self.media_dir.join(fname);
+                if candidate.exists() {
+                    let new_path = candidate.to_string_lossy().to_string();
+                    if new_path != old_path {
+                        self.conn.execute(
+                            "UPDATE messages SET attachment_path = ?2 WHERE id = ?1",
+                            params![id, new_path],
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn migrate(&self) -> Result<(), StorageError> {
@@ -162,6 +204,16 @@ impl Storage {
                 size_bytes INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sticker_items (
+                sha256 TEXT PRIMARY KEY,
+                mime TEXT NOT NULL DEFAULT 'image/png',
+                uses INTEGER NOT NULL DEFAULT 0,
+                last_used INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sticker_recent
+                ON sticker_items(last_used DESC, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS outbox_tasks (
                 message_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL,
@@ -206,6 +258,13 @@ impl Storage {
         self.ensure_column("conversations", "read_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "read_id", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("conversations", "read_seq", "INTEGER NOT NULL DEFAULT 0")?;
+        // 兼容老库升级：已读会话（unread_count = 0）回填 read_seq = MAX(rowid)，避免历史消息重新冒红点
+        self.conn.execute(
+            "UPDATE conversations
+             SET read_seq = COALESCE((SELECT MAX(rowid) FROM messages WHERE conversation_id = conversations.id), 0)
+             WHERE read_seq = 0 AND unread_count = 0",
+            [],
+        )?;
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS message_recipients (
                 message_id TEXT NOT NULL,
@@ -658,6 +717,121 @@ mod tests {
         assert!(s.find_media_by_sha256(&sha).unwrap().is_none());
         let repaired = s.store_media_blob("a.bin", &bytes, 12).unwrap();
         assert_eq!(fs::read(&repaired).unwrap(), bytes);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn email_first_manifest_late_completes_once_and_rejects_conflict() {
+        let dir = tmp_dir("email_first_manifest_late");
+        let s = Storage::open(&dir).unwrap();
+        let cid = "dm:bob".to_string();
+        let sender = "cc".repeat(32);
+        s.upsert_conversation(&Conversation {
+            id: cid.clone(),
+            kind: ConversationKind::Direct,
+            title: "Bob".to_string(),
+            peer_pubkey: Some(sender.clone()),
+            peer_email: Some("{{EMAIL_qfspbwpb}}".to_string()),
+            members: vec![],
+            last_message: String::new(),
+            last_time: 0,
+            unread_count: 0,
+            preferred_route: RoutePreference::Auto,
+            request_state: "accepted".to_string(),
+            group_owner: None,
+            group_version: 1,
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
+        })
+        .unwrap();
+        let payload = b"late manifest payload".to_vec();
+        let sha = sha256_hex(&payload);
+        let saved = s.store_media_blob("doc.pdf", &payload, 10).unwrap();
+        // 邮件先到（正文非占位清单文案），初始 attachment_path 暂缺。
+        s.insert_message(&Message {
+            id: "msg:email-first".to_string(),
+            conversation_id: cid.clone(),
+            sender_id: "{{EMAIL_qfspbwpb}}".to_string(),
+            sender_name: "Bob".to_string(),
+            body: "real body".to_string(),
+            transport: TransportKind::Email,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 10,
+            attachment_name: Some("doc.pdf".to_string()),
+            attachment_path: None,
+            attachment_size: payload.len() as i64,
+            error: None,
+            fallback_reason: None,
+        })
+        .unwrap();
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        let other_sha = sha256_hex(b"other content");
+        let accepted = s
+            .record_attachment_manifest("msg:email-first", &cid, &sender, &other_sha, 13)
+            .unwrap();
+        assert!(accepted);
+        // 错误哈希不匹配已落盘文件，不会补全到消息上。
+        assert!(s
+            .message_by_id("msg:email-first")
+            .unwrap()
+            .unwrap()
+            .attachment_path
+            .is_none());
+
+        // 冲突清单（同 ID 不同哈希/大小）被拒绝，原记录不变。
+        let conflict_accepted = s
+            .record_attachment_manifest(
+                "msg:email-first",
+                &cid,
+                &sender,
+                &sha,
+                payload.len() as u64,
+            )
+            .unwrap();
+        assert!(!conflict_accepted);
+
+        // 清理冲突 manifest 后按正确哈希记录，邮件先到的行立即补全且未读仍为 1。
+        s.conn
+            .execute(
+                "DELETE FROM attachment_manifests WHERE message_id = ?1",
+                params!["msg:email-first"],
+            )
+            .unwrap();
+        let ok = s
+            .record_attachment_manifest(
+                "msg:email-first",
+                &cid,
+                &sender,
+                &sha,
+                payload.len() as u64,
+            )
+            .unwrap();
+        assert!(ok);
+        let completed = s
+            .complete_from_manifest("msg:email-first")
+            .unwrap()
+            .expect("existing email file should complete");
+        assert_eq!(completed.attachment_path.as_deref(), saved.to_str());
+        assert_eq!(completed.body, "real body");
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        assert_eq!(s.list_messages(&cid, None, 10).unwrap().len(), 1);
+
+        // 跨会话同 ID 清单直接拒绝。
+        let cross = s
+            .record_attachment_manifest(
+                "msg:email-first",
+                "dm:other",
+                &sender,
+                &sha,
+                payload.len() as u64,
+            )
+            .unwrap();
+        assert!(!cross);
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }

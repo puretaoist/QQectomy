@@ -229,6 +229,24 @@ class _EchoAudioPlayerTileState extends State<EchoAudioPlayerTile> {
   }
 
   @override
+  void didUpdateWidget(covariant EchoAudioPlayerTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pathOrUrl != widget.pathOrUrl) {
+      _playingSub?.cancel();
+      _posSub?.cancel();
+      _durSub?.cancel();
+      _playingSub = null;
+      _posSub = null;
+      _durSub = null;
+      _player?.dispose();
+      _player = null;
+      _playing = false;
+      _position = Duration.zero;
+      _duration = Duration.zero;
+    }
+  }
+
+  @override
   void dispose() {
     _playingSub?.cancel();
     _posSub?.cancel();

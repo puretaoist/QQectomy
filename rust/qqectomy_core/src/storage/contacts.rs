@@ -38,21 +38,41 @@ impl Storage {
     }
 
     pub fn delete_contact(&self, id: &str, delete_messages: bool) -> Result<(), StorageError> {
-        self.conn
-            .execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM contacts WHERE id = ?1", params![id])?;
         if delete_messages {
-            self.conn.execute(
+            tx.execute(
+                "DELETE FROM outbox_tasks WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM attachment_manifests WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM email_threads WHERE conversation_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "DELETE FROM message_recipients
+                 WHERE message_id IN (SELECT id FROM messages WHERE conversation_id = ?1)",
+                params![id],
+            )?;
+            tx.execute(
                 "DELETE FROM messages WHERE conversation_id = ?1",
                 params![id],
             )?;
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM messages_fts WHERE conversation_id = ?1",
                 params![id],
             )?;
-            self.conn
-                .execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
-            let _ = self.delete_meta(&format!("draft:{id}"));
+            tx.execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM kv_meta WHERE k = ?1",
+                params![format!("draft:{id}")],
+            )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -111,6 +131,7 @@ impl Storage {
                     WHEN excluded.local_alias != '' THEN excluded.local_alias
                     WHEN contacts.local_alias != '' THEN contacts.local_alias
                     WHEN excluded.public_name != '' THEN excluded.public_name
+                    WHEN contacts.public_name != '' THEN contacts.public_name
                     WHEN excluded.name != '' THEN excluded.name
                     ELSE contacts.name
                 END,

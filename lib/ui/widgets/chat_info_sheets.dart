@@ -52,7 +52,7 @@ void showConversationInfoSheet(
   final isOwner = conv.groupOwner != null && conv.groupOwner == myPk;
   showGlassSheet<void>(
     context: context,
-    builder: (_) => Padding(
+    builder: (_) => SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
       child: Column(
         mainAxisSize: MainAxisSize.min,

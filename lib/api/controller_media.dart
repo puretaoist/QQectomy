@@ -5,6 +5,14 @@ mixin _EchoMedia on _EchoState {
     'com.qqectomy.app/file_picker',
   );
 
+  Future<EchoMessage> sendMessage({
+    required String conversationId,
+    required String body,
+    String? attachmentPath,
+    String? attachmentName,
+    RoutePreference? routeOverride,
+  });
+
   Future<void> _requestMissingAvatars() async {
     if (_disposed) return;
     final account = identity?.pubkeyHex;
@@ -44,9 +52,9 @@ mixin _EchoMedia on _EchoState {
       }
       final key =
           '$account:$peer:${target.group ?? ''}:${profile ? 'profile' : hash}';
+      pending.add(key);
       final direct = p2pStatus.isPeerConnected(peer);
       if (!direct && connectedRelayCount == 0) continue;
-      pending.add(key);
       final previous = _avatarAttempts[key];
       if (previous != null && now.isBefore(previous.retryAt)) continue;
       final count = previous?.count ?? 0;
@@ -177,6 +185,80 @@ mixin _EchoMedia on _EchoState {
     notifyListeners();
   }
 
+  Future<List<EchoStickerItem>> refreshStickers({bool notify = true}) async {
+    final generation = _accountGeneration;
+    try {
+      final raw = await client.command(Cmd.listStickers, <String, dynamic>{
+        'limit': 200,
+      });
+      if (_disposed || _accountGeneration != generation) return stickers;
+      final list = (raw as List<dynamic>? ?? const <dynamic>[])
+          .whereType<Map<String, dynamic>>()
+          .map(EchoStickerItem.fromJson)
+          .where((s) => s.path != null && File(s.path!).existsSync())
+          .toList(growable: false);
+      stickers = list;
+      if (notify && !_disposed) notifyListeners();
+      return list;
+    } on Object {
+      return stickers;
+    }
+  }
+
+  Future<EchoStickerItem?> pickAndImportSticker() async {
+    final file = await openFile(
+      acceptedTypeGroups: const <XTypeGroup>[
+        XTypeGroup(
+          label: '贴纸图片',
+          extensions: <String>['png', 'jpg', 'jpeg', 'webp'],
+        ),
+      ],
+    );
+    if (file == null) return null;
+    return importStickerFromPath(file.path);
+  }
+
+  Future<EchoStickerItem?> importStickerFromPath(String path) async {
+    final png = await normalizeStickerFile(path);
+    final raw = await client.command(Cmd.saveSticker, <String, dynamic>{
+      'data_b64': base64Encode(png),
+    });
+    await refreshStickers();
+    return raw is Map<String, dynamic> ? EchoStickerItem.fromJson(raw) : null;
+  }
+
+  Future<EchoStickerItem?> saveStickerFromBytes(List<int> bytes) async {
+    final raw = await client.command(Cmd.saveSticker, <String, dynamic>{
+      'data_b64': base64Encode(bytes),
+    });
+    await refreshStickers();
+    return raw is Map<String, dynamic> ? EchoStickerItem.fromJson(raw) : null;
+  }
+
+  Future<void> deleteSticker(String sha256) async {
+    await client.command(Cmd.deleteSticker, <String, dynamic>{
+      'sha256': sha256,
+    });
+    await refreshStickers();
+  }
+
+  Future<EchoMessage> sendSticker({
+    required String conversationId,
+    required EchoStickerItem sticker,
+  }) async {
+    final path = sticker.path;
+    if (path == null || !File(path).existsSync()) {
+      throw const EchoCoreException('贴纸文件已不存在，请重新导入');
+    }
+    final msg = await sendMessage(
+      conversationId: conversationId,
+      body: '',
+      attachmentPath: path,
+      attachmentName: 'sticker_${sticker.sha256}.png',
+    );
+    return msg;
+  }
+
   /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。
   Future<PickedFileInfo?> pickAttachment() async {
     try {
@@ -208,26 +290,40 @@ mixin _EchoMedia on _EchoState {
 
   /// 全平台语音录制（`record` 插件，AAC-LC `.m4a` 32kbps，Android/Windows/macOS/iOS 通用）。
   Future<void> startVoiceRecording() async {
-    if (isRecordingVoice) return;
-    final rec = _recorder ??= AudioRecorder();
-    if (!await rec.hasPermission()) {
-      throw const EchoCoreException('缺少麦克风录音权限');
+    if (isRecordingVoice || _startingVoiceRecording) return;
+    _startingVoiceRecording = true;
+    final generation = _accountGeneration;
+    try {
+      final rec = _recorder ??= AudioRecorder();
+      if (!await rec.hasPermission()) {
+        throw const EchoCoreException('缺少麦克风录音权限');
+      }
+      if (_disposed || _accountGeneration != generation) return;
+      final tmp = await getTemporaryDirectory();
+      if (_disposed || _accountGeneration != generation) return;
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final path = '${tmp.path}${Platform.pathSeparator}voice_$ts.m4a';
+      await rec.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          bitRate: 32000,
+          sampleRate: 16000,
+          numChannels: 1,
+        ),
+        path: path,
+      );
+      if (_disposed || _accountGeneration != generation) {
+        await rec.stop();
+        final f = File(path);
+        if (await f.exists()) await f.delete();
+        return;
+      }
+      _recordingPath = path;
+      isRecordingVoice = true;
+      notifyListeners();
+    } finally {
+      _startingVoiceRecording = false;
     }
-    final tmp = await getTemporaryDirectory();
-    final ts = DateTime.now().millisecondsSinceEpoch;
-    final path = '${tmp.path}${Platform.pathSeparator}voice_$ts.m4a';
-    await rec.start(
-      const RecordConfig(
-        encoder: AudioEncoder.aacLc,
-        bitRate: 32000,
-        sampleRate: 16000,
-        numChannels: 1,
-      ),
-      path: path,
-    );
-    _recordingPath = path;
-    isRecordingVoice = true;
-    notifyListeners();
   }
 
   /// 停止录音并返回录音文件信息（可直接作为语音附件发送）。
@@ -236,7 +332,7 @@ mixin _EchoMedia on _EchoState {
     final path = await _recorder?.stop() ?? _recordingPath;
     _recordingPath = null;
     isRecordingVoice = false;
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     if (path == null || path.isEmpty) return null;
     final f = File(path);
     if (cancel) {

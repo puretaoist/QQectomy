@@ -406,10 +406,13 @@ pub async fn fetch_new_emails(
         if uid <= cfg.last_uid {
             continue;
         }
-        if let Ok(raw) = imap.uid_fetch_rfc822(uid).await {
-            if let Some(parsed) = parse_incoming_mime(uid, &raw, my_keys) {
-                parsed_list.push(parsed);
-            }
+        // 拉取失败时立刻中止循环，绝不把 max_uid 推进到失败邮件之后（防止永久漏信）
+        let raw = match imap.uid_fetch_rfc822(uid).await {
+            Ok(raw) => raw,
+            Err(_) => break,
+        };
+        if let Some(parsed) = parse_incoming_mime(uid, &raw, my_keys) {
+            parsed_list.push(parsed);
         }
         if uid > max_uid {
             max_uid = uid;
@@ -500,6 +503,7 @@ pub fn parse_incoming_mime(
             .to_string();
         let mut bytes = att.contents().to_vec();
         if att_is_enc {
+            let mut decrypted_ok = false;
             if let Some(ref pk_hex) = sender_pubkey_hex {
                 if let Ok(peer_pk) = parse_pubkey(pk_hex) {
                     if let Ok(conv_key) =
@@ -508,12 +512,18 @@ pub fn parse_incoming_mime(
                         if let Ok(dec) = xchacha_decrypt(&conv_key, &bytes) {
                             bytes = dec;
                             fname = fname.strip_suffix(".echoenc").unwrap_or(&fname).to_string();
+                            decrypted_ok = true;
                         }
                     }
                 }
             }
+            // 加密附件解密失败时绝不把原始 `.echoenc` 密文当作普通附件交付
+            if decrypted_ok {
+                attachment = Some((fname, bytes));
+            }
+        } else {
+            attachment = Some((fname, bytes));
         }
-        attachment = Some((fname, bytes));
     }
 
     let timestamp = msg
@@ -603,6 +613,21 @@ impl ImapConn {
         format!("A{:04}", self.tag_seq)
     }
 
+    async fn read_imap_line_lossy(&mut self, timeout_secs: u64) -> Result<Option<String>, EmailError> {
+        let mut raw = Vec::new();
+        let n = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            self.reader.read_until(b'\n', &mut raw),
+        )
+        .await
+        .map_err(|_| EmailError::Net("IMAP 读取超时".to_string()))?
+        .map_err(|e| EmailError::Net(e.to_string()))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
     async fn send_cmd(&mut self, cmd: &str) -> Result<Vec<String>, EmailError> {
         let tag = self.next_tag();
         let line = format!("{tag} {cmd}\r\n");
@@ -619,14 +644,9 @@ impl ImapConn {
 
         let mut lines = Vec::new();
         loop {
-            let mut buf = String::new();
-            let n = tokio::time::timeout(Duration::from_secs(20), self.reader.read_line(&mut buf))
-                .await
-                .map_err(|_| EmailError::Net("IMAP 读取超时".to_string()))?
-                .map_err(|e| EmailError::Net(e.to_string()))?;
-            if n == 0 {
+            let Some(buf) = self.read_imap_line_lossy(20).await? else {
                 return Err(EmailError::Net("IMAP 对端关闭连接".to_string()));
-            }
+            };
             if buf.starts_with(&format!("{tag} ")) {
                 if buf.contains(" OK") {
                     return Ok(lines);
@@ -692,29 +712,25 @@ impl ImapConn {
 
         let mut payload = Vec::new();
         loop {
-            let mut header_line = String::new();
-            let n = tokio::time::timeout(
-                Duration::from_secs(25),
-                self.reader.read_line(&mut header_line),
-            )
-            .await
-            .map_err(|_| EmailError::Net("IMAP FETCH 超时".to_string()))?
-            .map_err(|e| EmailError::Net(e.to_string()))?;
-            if n == 0 {
+            let Some(header_line) = self.read_imap_line_lossy(25).await? else {
                 return Err(EmailError::Net("IMAP FETCH 连接断开".to_string()));
-            }
+            };
             if header_line.starts_with(&format!("{tag} ")) {
                 if header_line.contains(" OK") {
                     return Ok(payload);
                 }
                 return Err(EmailError::Imap(header_line.trim().to_string()));
             }
-            // 解析 IMAP literal `{size}\r\n`
+            // 解析 IMAP literal `{size}\r\n`（上限 64MB 并带超时保护，防 OOM 与永久阻塞）
             if let Some(size) = parse_imap_literal_size(&header_line) {
+                const MAX_IMAP_LITERAL_BYTES: usize = 64 * 1024 * 1024;
+                if size > MAX_IMAP_LITERAL_BYTES {
+                    return Err(EmailError::Imap(format!("邮件体积超出上限 ({size}B)")));
+                }
                 let mut body = vec![0u8; size];
-                self.reader
-                    .read_exact(&mut body)
+                tokio::time::timeout(Duration::from_secs(60), self.reader.read_exact(&mut body))
                     .await
+                    .map_err(|_| EmailError::Net("IMAP FETCH 正文读取超时".to_string()))?
                     .map_err(|e| EmailError::Net(e.to_string()))?;
                 if payload.is_empty() {
                     payload = body;
@@ -730,7 +746,9 @@ impl ImapConn {
 }
 
 fn escape_imap(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace(['\r', '\n'], "")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn parse_imap_literal_size(line: &str) -> Option<usize> {

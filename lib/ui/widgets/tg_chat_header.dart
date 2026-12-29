@@ -73,7 +73,7 @@ class TgChatHeader extends StatelessWidget {
       height: 1.15,
     );
 
-    final hasLeft = onBack != null || searching || onExitSearch != null;
+    final hasLeft = onBack != null || searching;
     final rightPodW = onStartSearch != null ? _s * 2 : _s;
 
     return SizedBox(
@@ -409,8 +409,13 @@ class TgChatHeader extends StatelessWidget {
       maxLines: 1,
       textDirection: TextDirection.ltr,
       textScaler: MediaQuery.textScalerOf(context),
-    )..layout();
-    return tp.width;
+    );
+    try {
+      tp.layout();
+      return tp.width;
+    } finally {
+      tp.dispose();
+    }
   }
 }
 

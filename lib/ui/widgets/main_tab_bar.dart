@@ -128,78 +128,86 @@ class _MainTabBarState extends State<MainTabBar>
 
   @override
   Widget build(BuildContext context) {
-    final screenW = MediaQuery.sizeOf(context).width;
-    final barW = (screenW - 24).clamp(280.0, MainTabBar.maxWidth);
-    final innerW = barW - MainTabBar.capsuleInset * 2 - 8;
-    _tabW = innerW / 4;
     final activeIdx = _dragIndex ?? widget.index;
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final availW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : MediaQuery.sizeOf(ctx).width;
+        final minW = availW < 280.0 ? availW : 280.0;
+        final maxW = availW < MainTabBar.maxWidth ? availW : MainTabBar.maxWidth;
+        final barW = (availW - 24).clamp(minW, maxW);
+        final innerW = barW - MainTabBar.capsuleInset * 2 - 8;
+        _tabW = innerW / 4;
 
-    return Listener(
-      onPointerDown: _onDown,
-      onPointerMove: _onMove,
-      onPointerUp: _onUp,
-      onPointerCancel: _onCancel,
-      child: AnimatedBuilder(
-        animation: _pressCtrl,
-        builder: (_, child) {
-          final t = Curves.easeOutQuint.transform(_pressCtrl.value);
-          return Transform.scale(scale: 1 + 0.019 * t, child: child);
-        },
-        child: SizedBox(
-          width: barW,
-          height: MainTabBar.wrapperHeight,
-          child: Padding(
-            padding: const EdgeInsets.all(MainTabBar.capsuleInset),
-            child: GlassSurface.capsule(
-              radius: MainTabBar.radius,
-              padding: const EdgeInsets.all(4),
-              child: Stack(
-                children: <Widget>[
-                  // 选中高亮胶囊底板：拖动时跟手弹簧，点按时 320ms easeOutQuint 滑移
-                  if (_dragging)
-                    AnimatedBuilder(
-                      animation: _dragX,
-                      builder: (ctx, child) => Positioned(
-                        left: _dragX.value - _tabW / 2,
-                        top: 0,
-                        bottom: 0,
-                        width: _tabW,
-                        child: _pillHighlight(),
-                      ),
-                    )
-                  else
-                    AnimatedPositioned(
-                      duration: const Duration(milliseconds: 320),
-                      curve: Curves.easeOutQuint,
-                      left: activeIdx * _tabW,
-                      top: 0,
-                      bottom: 0,
-                      width: _tabW,
-                      child: _pillHighlight(),
-                    ),
-                  Row(
+        return Listener(
+          onPointerDown: _onDown,
+          onPointerMove: _onMove,
+          onPointerUp: _onUp,
+          onPointerCancel: _onCancel,
+          child: AnimatedBuilder(
+            animation: _pressCtrl,
+            builder: (_, child) {
+              final t = Curves.easeOutQuint.transform(_pressCtrl.value);
+              return Transform.scale(scale: 1 + 0.019 * t, child: child);
+            },
+            child: SizedBox(
+              width: barW,
+              height: MainTabBar.wrapperHeight,
+              child: Padding(
+                padding: const EdgeInsets.all(MainTabBar.capsuleInset),
+                child: GlassSurface.capsule(
+                  radius: MainTabBar.radius,
+                  padding: const EdgeInsets.all(4),
+                  child: Stack(
                     children: <Widget>[
-                      for (int i = 0; i < 4; i++)
-                        Expanded(
-                          child: _GlassTabButton(
-                            index: i,
-                            label: MainTabBar._labels[i],
-                            selected: i == activeIdx,
-                            unreadTotal: i == 0 ? widget.unreadTotal : 0,
-                            selfName: widget.selfName,
-                            selfAvatarPath: widget.selfAvatarPath,
-                            avatarCorners: widget.avatarCorners,
-                            onTap: () => widget.onSelect(i),
+                      // 选中高亮胶囊底板：拖动时跟手弹簧，点按时 320ms easeOutQuint 滑移
+                      if (_dragging)
+                        AnimatedBuilder(
+                          animation: _dragX,
+                          builder: (ctx, child) => Positioned(
+                            left: _dragX.value - _tabW / 2,
+                            top: 0,
+                            bottom: 0,
+                            width: _tabW,
+                            child: _pillHighlight(),
                           ),
+                        )
+                      else
+                        AnimatedPositioned(
+                          duration: const Duration(milliseconds: 320),
+                          curve: Curves.easeOutQuint,
+                          left: activeIdx * _tabW,
+                          top: 0,
+                          bottom: 0,
+                          width: _tabW,
+                          child: _pillHighlight(),
                         ),
+                      Row(
+                        children: <Widget>[
+                          for (int i = 0; i < 4; i++)
+                            Expanded(
+                              child: _GlassTabButton(
+                                index: i,
+                                label: MainTabBar._labels[i],
+                                selected: i == activeIdx,
+                                unreadTotal: i == 0 ? widget.unreadTotal : 0,
+                                selfName: widget.selfName,
+                                selfAvatarPath: widget.selfAvatarPath,
+                                avatarCorners: widget.avatarCorners,
+                                onTap: () => widget.onSelect(i),
+                              ),
+                            ),
+                        ],
+                      ),
                     ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 

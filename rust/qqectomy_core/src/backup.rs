@@ -90,8 +90,17 @@ struct BackupPayload {
     avatar_size: Option<u64>,
     #[serde(default)]
     profile_version: i64,
+    #[serde(default)]
+    media_quota_bytes: Option<u64>,
+    #[serde(default)]
+    sticker_items: Vec<crate::models::StickerItem>,
     ui_prefs_json: Option<String>,
     media_files: Vec<BackupMediaEntry>,
+}
+
+/// 跨平台提取文件名（兼容 Windows `\` 与 Unix `/` 路径分隔符）。
+fn portable_file_name(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).find(|seg| !seg.is_empty())
 }
 
 fn read_header_and_ciphertext(file_path: &Path) -> Result<(BackupHeader, Vec<u8>, Vec<u8>), BackupError> {
@@ -139,9 +148,18 @@ pub fn export_account_backup(
     let conversations = storage
         .list_conversations()
         .map_err(|e| BackupError::Internal(e.to_string()))?;
-    let messages = storage
+    let conv_ids: std::collections::HashSet<&str> =
+        conversations.iter().map(|c| c.id.as_str()).collect();
+    let messages: Vec<Message> = storage
         .list_all_messages()
+        .map_err(|e| BackupError::Internal(e.to_string()))?
+        .into_iter()
+        .filter(|m| conv_ids.contains(m.conversation_id.as_str()))
+        .collect();
+    let sticker_items = storage
+        .list_stickers(500)
         .map_err(|e| BackupError::Internal(e.to_string()))?;
+    let media_quota_bytes = storage.stats().ok().map(|s| s.media_quota_bytes);
     let relays = storage
         .list_relays()
         .map_err(|e| BackupError::Internal(e.to_string()))?;
@@ -236,6 +254,8 @@ pub fn export_account_backup(
         avatar_mime,
         avatar_size,
         profile_version,
+        media_quota_bytes,
+        sticker_items,
         ui_prefs_json,
         media_files,
     };
@@ -364,7 +384,9 @@ pub fn import_account_backup(
             .save_account_secrets(&staging, &payload.secrets)
             .map_err(|e| BackupError::Internal(e.to_string()))?;
 
-        let st = Storage::open(&staging).map_err(|e| BackupError::Internal(e.to_string()))?;
+        let mut st = Storage::open(&staging).map_err(|e| BackupError::Internal(e.to_string()))?;
+        // 恢复阶段先临时放宽配额，防止尚未写入头像/贴纸/消息引用前触发中途 LRU 误删
+        let _ = st.set_media_quota_bytes(1024 * 1024 * 1024 * 1024);
         st.set_meta("display_name", &payload.display_name)
             .map_err(|e| BackupError::Internal(e.to_string()))?;
         st.set_meta("nostr_proxy", &payload.nostr_proxy)
@@ -387,14 +409,24 @@ pub fn import_account_backup(
         for conv in &payload.conversations {
             let _ = st.upsert_conversation(conv);
         }
-        // 恢复媒体文件并映射到新的账号媒体目录
+        // 恢复媒体文件，并提前映射为最终目标目录 `target_dir/media/<file>`，避免写入 `.restore_*` 临时路径
+        let final_media_dir = target_dir.join("media");
         let mut restored_media_map = std::collections::HashMap::<String, String>::new();
         for mf in &payload.media_files {
             if let Ok(bytes) = B64.decode(&mf.data_b64) {
                 if let Ok(p) = st.store_media_blob(&mf.file_name, &bytes, now) {
-                    restored_media_map.insert(mf.file_name.clone(), p.to_string_lossy().to_string());
+                    if let Some(stored_fname) = p.file_name().and_then(|s| s.to_str()) {
+                        let final_path = final_media_dir.join(stored_fname);
+                        restored_media_map.insert(
+                            mf.file_name.clone(),
+                            final_path.to_string_lossy().to_string(),
+                        );
+                    }
                 }
             }
+        }
+        for item in &payload.sticker_items {
+            let _ = st.restore_sticker_item(item, now);
         }
         for conv in &payload.conversations {
             let Some(sha) = conv.avatar_sha256.as_deref() else {
@@ -416,15 +448,19 @@ pub fn import_account_backup(
             }
         }
         for mut m in payload.messages {
-            // 将旧路径重定向到新恢复目录（跨平台/换机导入依然可打开本地媒体）
+            // 将旧路径重定向到最终目标目录（跨平台/换机导入依然可打开本地媒体）
             if let Some(ref old_p) = m.attachment_path {
-                if let Some(fname) = Path::new(old_p).file_name().and_then(|s| s.to_str()) {
+                if let Some(fname) = portable_file_name(old_p) {
                     if let Some(new_p) = restored_media_map.get(fname) {
                         m.attachment_path = Some(new_p.clone());
                     }
                 }
             }
             let _ = st.insert_message(&m);
+        }
+        // 还原各会话原始未读数与已读水位（避免历史入站消息重新插入导致未读数虚增）
+        for conv in &payload.conversations {
+            let _ = st.restore_conversation_read_state(&conv.id, conv.unread_count);
         }
         let _ = st.set_meta("profile_version", &payload.profile_version.to_string());
         if let Some(ref sha) = payload.avatar_sha256 {
@@ -451,6 +487,11 @@ pub fn import_account_backup(
                 }
             }
         }
+        let _ = st.set_media_quota_bytes(
+            payload
+                .media_quota_bytes
+                .unwrap_or(crate::storage::DEFAULT_MEDIA_QUOTA_BYTES),
+        );
         drop(st);
 
         if let Some(ref ui_js) = payload.ui_prefs_json {

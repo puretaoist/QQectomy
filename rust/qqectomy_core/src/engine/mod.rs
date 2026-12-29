@@ -40,6 +40,7 @@ mod outbox;
 mod profiles;
 mod routing;
 mod social_inbox;
+mod stickers;
 #[cfg(test)]
 mod tests;
 
@@ -374,10 +375,22 @@ impl EchoEngine {
     fn push_event(events: &Arc<Mutex<VecDeque<CoreEvent>>>, ev: CoreEvent) {
         let mut q = events.guard();
         if q.len() >= 512 {
-            while q.len() >= 511 {
-                q.pop_front();
+            let has_overflow = q.iter().any(|e| matches!(e, CoreEvent::QueueOverflow));
+            let target_len = if has_overflow { 511 } else { 510 };
+            while q.len() > target_len {
+                // 尽量保留 AccountSwitched 等状态切换锚点
+                if let Some(pos) = q
+                    .iter()
+                    .position(|e| !matches!(e, CoreEvent::AccountSwitched { .. } | CoreEvent::QueueOverflow))
+                {
+                    q.remove(pos);
+                } else {
+                    q.pop_front();
+                }
             }
-            q.push_back(CoreEvent::QueueOverflow);
+            if !has_overflow {
+                q.push_back(CoreEvent::QueueOverflow);
+            }
         }
         q.push_back(ev);
     }

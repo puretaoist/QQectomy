@@ -184,6 +184,9 @@ enum ControlFrame {
         error: Option<String>,
     },
     FileCancel { transfer_id: String, reason: String },
+    Keepalive,
+    KeepaliveAck,
+    Close,
 }
 
 /// P2P 收到的应用层事件（回调给 `EchoEngine` 入库与通知前端）。
@@ -507,6 +510,7 @@ struct PeerSession {
     tx_seq: u64,
     replay: ReplayWindow,
     last_activity: Instant,
+    last_keepalive_sent: Option<Instant>,
     last_seen_unix: i64,
     connect_waiters: Vec<oneshot::Sender<Result<(), P2pError>>>,
 }
@@ -608,11 +612,13 @@ struct OutgoingTransfer {
 }
 
 struct IncomingTransfer {
+    peer_pubkey: String,
     offer: P2pFileOffer,
     part_path: PathBuf,
     file: File,
     received_offset: u64,
     last_progress_bytes: u64,
+    last_activity: Instant,
 }
 
 enum ActorCmd {
@@ -878,7 +884,7 @@ struct P2pActor {
     outgoing_transfers: HashMap<String, OutgoingTransfer>,
     incoming_transfers: HashMap<String, IncomingTransfer>,
     in_flight_hashes: HashSet<String>,
-    pending_text_acks: HashMap<String, oneshot::Sender<Result<(), P2pError>>>,
+    pending_text_acks: HashMap<(String, String), oneshot::Sender<Result<(), P2pError>>>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     incoming_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     status_snapshot: Arc<Mutex<P2pStatus>>,
@@ -1040,7 +1046,7 @@ impl P2pActor {
             error_code: None,
         };
 
-        let sess = PeerSession {
+        let mut sess = PeerSession {
             peer_pubkey: peer_pubkey.clone(),
             session_id,
             initiator: true,
@@ -1054,12 +1060,15 @@ impl P2pActor {
             tx_seq: 0,
             replay: ReplayWindow::default(),
             last_activity: Instant::now(),
+            last_keepalive_sent: None,
             last_seen_unix: now_unix_secs(),
             connect_waiters: vec![reply],
         };
-        if let Some(old) = self.sessions_by_peer.insert(peer_pubkey.clone(), sess) {
+        if let Some(mut old) = self.sessions_by_peer.remove(&peer_pubkey) {
             self.peer_by_session.remove(&old.session_id);
+            sess.connect_waiters.append(&mut old.connect_waiters);
         }
+        self.sessions_by_peer.insert(peer_pubkey.clone(), sess);
         self.peer_by_session.insert(session_id, peer_pubkey.clone());
         let _ = self.outbound_signal_tx.send(OutboundSignal {
             peer_pubkey,
@@ -1124,15 +1133,18 @@ impl P2pActor {
                     tx_seq: 0,
                     replay: ReplayWindow::default(),
                     last_activity: Instant::now(),
+                    last_keepalive_sent: None,
                     last_seen_unix: now_unix_secs(),
                     connect_waiters: vec![],
                 };
                 if sess.ensure_keys(&env.ephemeral_pubkey_hex).is_err() {
                     return;
                 }
-                if let Some(old) = self.sessions_by_peer.insert(from_pubkey.clone(), sess) {
+                if let Some(mut old) = self.sessions_by_peer.remove(&from_pubkey) {
                     self.peer_by_session.remove(&old.session_id);
+                    sess.connect_waiters.append(&mut old.connect_waiters);
                 }
+                self.sessions_by_peer.insert(from_pubkey.clone(), sess);
                 self.peer_by_session.insert(sid, from_pubkey.clone());
                 let _ = self.outbound_signal_tx.send(OutboundSignal {
                     peer_pubkey: from_pubkey.clone(),
@@ -1165,9 +1177,15 @@ impl P2pActor {
                 }
             }
             SignalKind::Close => {
-                if let Some(old) = self.sessions_by_peer.remove(&from_pubkey) {
-                    self.peer_by_session.remove(&old.session_id);
-                    self.publish_status();
+                let matches_sid = self
+                    .sessions_by_peer
+                    .get(&from_pubkey)
+                    .is_some_and(|s| s.session_id == sid);
+                if matches_sid {
+                    if let Some(old) = self.sessions_by_peer.remove(&from_pubkey) {
+                        self.peer_by_session.remove(&old.session_id);
+                        self.publish_status();
+                    }
                 }
             }
         }
@@ -1223,17 +1241,27 @@ impl P2pActor {
                 let mut became_connected = false;
                 let mut need_ack = false;
                 if let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) {
+                    let expected_role = if sess.initiator { 2 } else { 1 };
+                    if probe.role != expected_role {
+                        return;
+                    }
+                    if let Some(ref known_eph) = sess.peer_eph_hex {
+                        if known_eph != &probe.sender_eph_pubkey {
+                            return;
+                        }
+                    }
                     if sess.ensure_keys(&probe.sender_eph_pubkey).is_err() {
                         return;
                     }
-                    sess.remote_addr = Some(src);
-                    if !sess.candidates.contains(&src) {
-                        sess.candidates.push(src);
-                    }
+                    // 已建立连接后不再信任可重放的握手 Probe 改写 remote_addr（NAT 漂移只由 AEAD PKT_DATA 刷新）
                     if !sess.connected {
+                        sess.remote_addr = Some(src);
+                        if !sess.candidates.contains(&src) {
+                            sess.candidates.push(src);
+                        }
                         became_connected = true;
+                        sess.notify_connected();
                     }
-                    sess.notify_connected();
                     if pkt_type == PKT_PROBE {
                         need_ack = true;
                     }
@@ -1266,20 +1294,8 @@ impl P2pActor {
                 };
                 self.on_app_frame(&peer_pubkey, &decrypted).await;
             }
-            PKT_KEEPALIVE => {
-                if let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) {
-                    if sess.connected {
-                        sess.remote_addr = Some(src);
-                        sess.last_activity = Instant::now();
-                        sess.last_seen_unix = now_unix_secs();
-                    }
-                }
-            }
-            PKT_CLOSE => {
-                if let Some(old) = self.sessions_by_peer.remove(&peer_pubkey) {
-                    self.peer_by_session.remove(&old.session_id);
-                    self.publish_status();
-                }
+            PKT_KEEPALIVE | PKT_CLOSE => {
+                // 拒绝未认证明文 KEEPALIVE/CLOSE 包（保活与关闭改由 AEAD 加密控制帧承载，防止会话劫持与伪造断连）
             }
             _ => {}
         }
@@ -1323,7 +1339,7 @@ impl P2pActor {
         let frame = ControlFrame::ChatText(msg);
         match self.send_control_frame(&peer_pubkey, &frame).await {
             Ok(()) => {
-                self.pending_text_acks.insert(mid, reply);
+                self.pending_text_acks.insert((peer_pubkey, mid), reply);
             }
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -1462,7 +1478,7 @@ impl P2pActor {
             }
             FRAME_FILE_ACK => {
                 if let Some((tid, next_offset)) = decode_ack_frame(payload) {
-                    self.on_file_ack(&tid, next_offset).await;
+                    self.on_file_ack(peer_pubkey, &tid, next_offset).await;
                 }
             }
             _ => {}
@@ -1482,7 +1498,10 @@ impl P2pActor {
                     .await;
             }
             ControlFrame::ChatAck { message_id } => {
-                if let Some(tx) = self.pending_text_acks.remove(&message_id) {
+                if let Some(tx) = self
+                    .pending_text_acks
+                    .remove(&(peer_pubkey.to_string(), message_id))
+                {
                     let _ = tx.send(Ok(()));
                 }
             }
@@ -1493,13 +1512,19 @@ impl P2pActor {
                 transfer_id,
                 resume_offset,
             } => {
+                let mut matched = false;
                 if let Some(t) = self.outgoing_transfers.get_mut(&transfer_id) {
-                    t.accepted = true;
-                    t.acked_offset = resume_offset.min(t.offer.descriptor.size);
-                    t.next_send_offset = t.acked_offset;
-                    t.retries = 0;
+                    if t.peer_pubkey == peer_pubkey {
+                        t.accepted = true;
+                        t.acked_offset = resume_offset.min(t.offer.descriptor.size);
+                        t.next_send_offset = t.acked_offset;
+                        t.retries = 0;
+                        matched = true;
+                    }
                 }
-                self.pump_outgoing_window(&transfer_id).await;
+                if matched {
+                    self.pump_outgoing_window(&transfer_id).await;
+                }
             }
             ControlFrame::FileDone {
                 transfer_id,
@@ -1512,6 +1537,13 @@ impl P2pActor {
                 ok,
                 error,
             } => {
+                let owns = self
+                    .outgoing_transfers
+                    .get(&transfer_id)
+                    .is_some_and(|t| t.peer_pubkey == peer_pubkey);
+                if !owns {
+                    return;
+                }
                 if let Some(mut out) = self.outgoing_transfers.remove(&transfer_id) {
                     let status = if ok { "completed" } else { "failed" };
                     (self.on_progress)(P2pTransferProgress {
@@ -1541,13 +1573,42 @@ impl P2pActor {
                 }
             }
             ControlFrame::FileCancel { transfer_id, .. } => {
-                self.on_cancel_transfer(&transfer_id).await;
+                let owns_out = self
+                    .outgoing_transfers
+                    .get(&transfer_id)
+                    .is_some_and(|t| t.peer_pubkey == peer_pubkey);
+                let owns_in = self
+                    .incoming_transfers
+                    .get(&transfer_id)
+                    .is_some_and(|t| t.peer_pubkey == peer_pubkey);
+                if owns_out || owns_in {
+                    self.on_cancel_transfer(&transfer_id).await;
+                }
+            }
+            ControlFrame::Keepalive => {
+                let _ = self
+                    .send_control_frame(peer_pubkey, &ControlFrame::KeepaliveAck)
+                    .await;
+            }
+            ControlFrame::KeepaliveAck => {}
+            ControlFrame::Close => {
+                if let Some(old) = self.sessions_by_peer.remove(peer_pubkey) {
+                    self.peer_by_session.remove(&old.session_id);
+                    self.publish_status();
+                }
             }
         }
     }
 
     async fn on_file_offer(&mut self, peer_pubkey: &str, offer: P2pFileOffer) {
         let sha = offer.descriptor.sha256.clone();
+        // 严格校验 sha256 为 64 位小写 hex 及文件体积上限，防止 `../` 路径穿越与磁盘耗尽
+        if !crate::social::valid_avatar_sha256(&sha)
+            || offer.descriptor.size == 0
+            || offer.descriptor.size > 48 * 1024 * 1024
+        {
+            return;
+        }
         let tid = offer.transfer_id.clone();
         let stored_name = safe_media_filename(&sha, &offer.descriptor.file_name);
         let final_path = self.media_dir.join(&stored_name);
@@ -1578,7 +1639,11 @@ impl P2pActor {
         }
 
         // 2. 并发同哈希请求去重（同一 transfer_id 重发 Offer 允许重回 Accept）
-        if let Some(existing) = self.incoming_transfers.get(&tid) {
+        if let Some(existing) = self.incoming_transfers.get_mut(&tid) {
+            if existing.peer_pubkey != peer_pubkey {
+                return;
+            }
+            existing.last_activity = Instant::now();
             let off = existing.received_offset;
             let _ = self
                 .send_control_frame(
@@ -1591,7 +1656,7 @@ impl P2pActor {
                 .await;
             return;
         }
-        if self.in_flight_hashes.contains(&sha) {
+        if self.in_flight_hashes.contains(&sha) || self.incoming_transfers.len() >= 8 {
             return;
         }
 
@@ -1620,11 +1685,13 @@ impl P2pActor {
         self.incoming_transfers.insert(
             tid.clone(),
             IncomingTransfer {
+                peer_pubkey: peer_pubkey.to_string(),
                 offer: offer.clone(),
                 part_path,
                 file,
                 received_offset: resume_offset,
                 last_progress_bytes: resume_offset,
+                last_activity: Instant::now(),
             },
         );
         let _ = self
@@ -1648,7 +1715,14 @@ impl P2pActor {
         let mut ack_offset = None;
         let mut progress_ev = None;
         if let Some(inc) = self.incoming_transfers.get_mut(transfer_id) {
-            if offset == inc.received_offset {
+            if inc.peer_pubkey != peer_pubkey {
+                return;
+            }
+            inc.last_activity = Instant::now();
+            if offset == inc.received_offset
+                && inc.received_offset.saturating_add(data.len() as u64)
+                    <= inc.offer.descriptor.size
+            {
                 if inc.file.write_all(data).is_ok() {
                     inc.received_offset += data.len() as u64;
                     if inc.received_offset - inc.last_progress_bytes >= 32 * 1024
@@ -1682,6 +1756,13 @@ impl P2pActor {
     }
 
     async fn on_file_done(&mut self, peer_pubkey: &str, transfer_id: &str, expected_sha: &str) {
+        if !self
+            .incoming_transfers
+            .get(transfer_id)
+            .is_some_and(|inc| inc.peer_pubkey == peer_pubkey)
+        {
+            return;
+        }
         let Some(mut inc) = self.incoming_transfers.remove(transfer_id) else {
             return;
         };
@@ -1763,9 +1844,14 @@ impl P2pActor {
         }
     }
 
-    async fn on_file_ack(&mut self, transfer_id: &str, next_offset: u64) {
+    async fn on_file_ack(&mut self, peer_pubkey: &str, transfer_id: &str, next_offset: u64) {
         let mut progress_ev = None;
+        let mut matched = false;
         if let Some(t) = self.outgoing_transfers.get_mut(transfer_id) {
+            if t.peer_pubkey != peer_pubkey {
+                return;
+            }
+            matched = true;
             if next_offset > t.acked_offset {
                 t.acked_offset = next_offset.min(t.offer.descriptor.size);
                 t.retries = 0;
@@ -1786,7 +1872,9 @@ impl P2pActor {
         if let Some(ev) = progress_ev {
             (self.on_progress)(ev);
         }
-        self.pump_outgoing_window(transfer_id).await;
+        if matched {
+            self.pump_outgoing_window(transfer_id).await;
+        }
     }
 
     async fn pump_outgoing_window(&mut self, transfer_id: &str) {
@@ -1863,9 +1951,9 @@ impl P2pActor {
         self.pending_stun
             .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(4));
 
-        // 2. 处理连接中重探 / 超时 / 活跃会话保活与过期回收
+        // 2. 处理连接中重探 / 超时 / 活跃会话认证保活（节流发送）与过期回收
         let mut to_probe: Vec<String> = Vec::new();
-        let mut to_keepalive: Vec<(SocketAddr, [u8; 16])> = Vec::new();
+        let mut to_keepalive: Vec<String> = Vec::new();
         let mut expired: Vec<String> = Vec::new();
         for (peer, sess) in self.sessions_by_peer.iter_mut() {
             if !sess.connected {
@@ -1881,8 +1969,12 @@ impl P2pActor {
                 expired.push(peer.clone());
             } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_KEEPALIVE_SECS)
             {
-                if let Some(addr) = sess.remote_addr {
-                    to_keepalive.push((addr, sess.session_id));
+                let due = sess
+                    .last_keepalive_sent
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(15));
+                if due {
+                    sess.last_keepalive_sent = Some(now);
+                    to_keepalive.push(peer.clone());
                 }
             }
         }
@@ -1891,9 +1983,10 @@ impl P2pActor {
                 self.send_probe_burst(s, PKT_PROBE).await;
             }
         }
-        for (addr, sid) in to_keepalive {
-            let pkt = encode_packet(PKT_KEEPALIVE, &sid, &[]);
-            let _ = self.socket.send_to(&pkt, addr).await;
+        for peer in to_keepalive {
+            let _ = self
+                .send_control_frame(&peer, &ControlFrame::Keepalive)
+                .await;
         }
         if !expired.is_empty() {
             for peer in expired {
@@ -1904,12 +1997,42 @@ impl P2pActor {
             self.publish_status();
         }
 
+        // 2.5 回收超时无进展的入站文件传输，防止 FD 与 in_flight_hashes 永久泄漏
+        let stale_incoming: Vec<String> = self
+            .incoming_transfers
+            .iter()
+            .filter(|(_, inc)| now.duration_since(inc.last_activity) > Duration::from_secs(P2P_IDLE_SECS))
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in stale_incoming {
+            if let Some(inc) = self.incoming_transfers.remove(&tid) {
+                self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
+                (self.on_progress)(P2pTransferProgress {
+                    transfer_id: inc.offer.transfer_id,
+                    conversation_id: inc.offer.conversation_id,
+                    sha256: inc.offer.descriptor.sha256,
+                    file_name: inc.offer.descriptor.file_name,
+                    total_bytes: inc.offer.descriptor.size,
+                    transferred_bytes: inc.received_offset,
+                    outgoing: false,
+                    status: "failed".to_string(),
+                    error: Some("P2P 接收超时".to_string()),
+                });
+            }
+        }
+
         // 3. 文件传输重传与超时检测
+        let mut resend_offers: Vec<(String, P2pFileOffer)> = Vec::new();
         let mut retry_ids: Vec<String> = Vec::new();
         let mut failed_ids: Vec<String> = Vec::new();
         for (tid, t) in self.outgoing_transfers.iter_mut() {
-            if !t.accepted && now.duration_since(t.started_at) >= t.connect_timeout {
-                failed_ids.push(tid.clone());
+            if !t.accepted {
+                if now.duration_since(t.started_at) >= t.connect_timeout {
+                    failed_ids.push(tid.clone());
+                } else if now.duration_since(t.last_tx) >= Duration::from_millis(500) {
+                    t.last_tx = now;
+                    resend_offers.push((t.peer_pubkey.clone(), t.offer.clone()));
+                }
                 continue;
             }
             if now.duration_since(t.last_tx) >= Duration::from_millis(350) {
@@ -1917,12 +2040,21 @@ impl P2pActor {
                 if t.retries > 10 {
                     failed_ids.push(tid.clone());
                 } else {
-                    if t.accepted {
-                        t.next_send_offset = t.acked_offset;
-                        t.done_sent = false;
-                    }
+                    t.next_send_offset = t.acked_offset;
+                    t.done_sent = false;
                     retry_ids.push(tid.clone());
                 }
+            }
+        }
+        for (peer, offer) in resend_offers {
+            if self
+                .sessions_by_peer
+                .get(&peer)
+                .is_some_and(|s| s.connected)
+            {
+                let _ = self
+                    .send_control_frame(&peer, &ControlFrame::FileOffer(offer))
+                    .await;
             }
         }
         for tid in retry_ids {

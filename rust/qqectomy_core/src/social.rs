@@ -16,6 +16,8 @@ pub const SOCIAL_CTRL_PREFIX: &str = "\x1eQQECTOMY_SOCIAL_V1:";
 pub const AVATAR_MIME_PNG: &str = "image/png";
 pub const AVATAR_MAX_BYTES: usize = 28 * 1024;
 pub const AVATAR_MAX_DIMENSION: u32 = 512;
+pub const STICKER_MAX_BYTES: usize = 512 * 1024;
+pub const STICKER_MAX_DIMENSION: u32 = 512;
 
 fn png_crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -38,16 +40,22 @@ fn valid_png_color_depth(bit_depth: u8, color_type: u8) -> bool {
     }
 }
 
-/// 校验客户端重编码后的方形 PNG 头像，拒绝伪装扩展名、超限尺寸和截断文件。
-pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if bytes.len() < 33 || bytes.len() > AVATAR_MAX_BYTES {
+/// 校验受限 PNG 位图（拒绝伪装扩展名、超限尺寸、损坏 CRC 和截断文件）。
+pub fn validate_png_with_bounds(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_dimension: u32,
+    require_square: bool,
+    label: &str,
+) -> Result<(u32, u32), String> {
+    if bytes.len() < 33 || bytes.len() > max_bytes {
         return Err(format!(
-            "头像大小必须在 33B 到 {}KB 之间",
-            AVATAR_MAX_BYTES / 1024
+            "{label}大小必须在 33B 到 {}KB 之间",
+            max_bytes / 1024
         ));
     }
     if &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
-        return Err("头像必须是 PNG 位图".to_string());
+        return Err(format!("{label}必须是 PNG 位图"));
     }
 
     let mut offset = 8usize;
@@ -56,7 +64,7 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
     let mut saw_iend = false;
     while offset < bytes.len() {
         if bytes.len() - offset < 12 {
-            return Err("头像 PNG 分块不完整".to_string());
+            return Err(format!("{label} PNG 分块不完整"));
         }
         let data_len = u32::from_be_bytes([
             bytes[offset],
@@ -66,20 +74,20 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
         ]) as usize;
         let data_start = offset
             .checked_add(8)
-            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+            .ok_or_else(|| format!("{label} PNG 分块长度溢出"))?;
         let crc_start = data_start
             .checked_add(data_len)
-            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+            .ok_or_else(|| format!("{label} PNG 分块长度溢出"))?;
         let chunk_end = crc_start
             .checked_add(4)
-            .ok_or_else(|| "头像 PNG 分块长度溢出".to_string())?;
+            .ok_or_else(|| format!("{label} PNG 分块长度溢出"))?;
         if chunk_end > bytes.len() {
-            return Err("头像 PNG 分块越界".to_string());
+            return Err(format!("{label} PNG 分块越界"));
         }
 
         let chunk_type = &bytes[offset + 4..data_start];
         if !chunk_type.iter().all(|byte| byte.is_ascii_alphabetic()) {
-            return Err("头像 PNG 分块类型无效".to_string());
+            return Err(format!("{label} PNG 分块类型无效"));
         }
         let stored_crc = u32::from_be_bytes([
             bytes[crc_start],
@@ -88,38 +96,45 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
             bytes[crc_start + 3],
         ]);
         if png_crc32(&bytes[offset + 4..crc_start]) != stored_crc {
-            return Err("头像 PNG 分块校验失败".to_string());
+            return Err(format!("{label} PNG 分块校验失败"));
         }
 
         if dimensions.is_none() {
             if chunk_type != b"IHDR" || data_len != 13 {
-                return Err("头像 PNG 缺少有效 IHDR".to_string());
+                return Err(format!("{label} PNG 缺少有效 IHDR"));
             }
             let data = &bytes[data_start..crc_start];
             let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
             let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-            if width == 0 || height == 0 || width != height || width > AVATAR_MAX_DIMENSION {
-                return Err(format!(
-                    "头像必须是方形且边长不超过 {AVATAR_MAX_DIMENSION}px"
-                ));
+            if width == 0
+                || height == 0
+                || width > max_dimension
+                || height > max_dimension
+                || (require_square && width != height)
+            {
+                return Err(if require_square {
+                    format!("{label}必须是方形且边长不超过 {max_dimension}px")
+                } else {
+                    format!("{label}边长不能超过 {max_dimension}px")
+                });
             }
             if !valid_png_color_depth(data[8], data[9])
                 || data[10] != 0
                 || data[11] != 0
                 || data[12] > 1
             {
-                return Err("头像 PNG 的 IHDR 参数无效".to_string());
+                return Err(format!("{label} PNG 的 IHDR 参数无效"));
             }
             dimensions = Some((width, height));
         } else if chunk_type == b"IHDR" {
-            return Err("头像 PNG 包含重复 IHDR".to_string());
+            return Err(format!("{label} PNG 包含重复 IHDR"));
         }
 
         if chunk_type == b"IDAT" {
             saw_idat = true;
         } else if chunk_type == b"IEND" {
             if data_len != 0 || !saw_idat || chunk_end != bytes.len() {
-                return Err("头像 PNG 结束分块或数据不完整".to_string());
+                return Err(format!("{label} PNG 结束分块或数据不完整"));
             }
             saw_iend = true;
             offset = chunk_end;
@@ -128,18 +143,34 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
             && chunk_type != b"PLTE"
             && chunk_type != b"IHDR"
         {
-            return Err("头像 PNG 包含未知关键分块".to_string());
+            return Err(format!("{label} PNG 包含未知关键分块"));
         }
         offset = chunk_end;
     }
 
     let Some((width, height)) = dimensions else {
-        return Err("头像 PNG 缺少有效 IHDR".to_string());
+        return Err(format!("{label} PNG 缺少有效 IHDR"));
     };
     if !saw_idat || !saw_iend || offset != bytes.len() {
-        return Err("头像 PNG 文件不完整".to_string());
+        return Err(format!("{label} PNG 文件不完整"));
     }
     Ok((width, height))
+}
+
+/// 校验客户端重编码后的方形 PNG 头像，拒绝伪装扩展名、超限尺寸和截断文件。
+pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), String> {
+    validate_png_with_bounds(bytes, AVATAR_MAX_BYTES, AVATAR_MAX_DIMENSION, true, "头像")
+}
+
+/// 校验静态 PNG 贴纸（允许非方形，严格检查 IHDR、尺寸、CRC 与结束分块）。
+pub fn validate_sticker_png(bytes: &[u8]) -> Result<(u32, u32), String> {
+    validate_png_with_bounds(
+        bytes,
+        STICKER_MAX_BYTES,
+        STICKER_MAX_DIMENSION,
+        false,
+        "贴纸",
+    )
 }
 
 pub fn valid_avatar_sha256(sha256: &str) -> bool {
@@ -571,13 +602,18 @@ pub fn valid_group_state_members(
     if members.is_empty() || members.len() > GROUP_MAX_MEMBERS {
         return false;
     }
-    if !members.iter().any(|m| m == owner_pubkey) {
+    if !valid_avatar_sha256(owner_pubkey) || !members.iter().any(|m| m == owner_pubkey) {
         return false;
     }
     let mut seen = HashSet::with_capacity(members.len());
-    members
-        .iter()
-        .all(|m| !m.trim().is_empty() && seen.insert(m.as_str()))
+    members.iter().all(|m| {
+        let valid_member = valid_avatar_sha256(m)
+            || (!m.starts_with("avatar:")
+                && m.contains('@')
+                && !m.chars().any(char::is_whitespace)
+                && parse_mailbox(m, None, "群成员").is_ok());
+        valid_member && seen.insert(m.as_str())
+    })
 }
 
 /// 统一规范化群成员列表：

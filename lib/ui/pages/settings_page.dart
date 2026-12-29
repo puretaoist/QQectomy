@@ -37,6 +37,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late final TextEditingController _folderCtl;
   bool _emailEnabled = false;
   String? _hydratedAccountPk;
+  int _hydratedGeneration = -1;
 
   @override
   void initState() {
@@ -70,8 +71,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   void _hydrateFromCtrl(EchoController ctrl) {
     final pk = ctrl.identity?.pubkeyHex ?? '';
-    if (_hydratedAccountPk == pk && pk.isNotEmpty) return;
+    final gen = ctrl.accountGeneration;
+    if (_hydratedAccountPk == pk &&
+        _hydratedGeneration == gen &&
+        pk.isNotEmpty) {
+      return;
+    }
     _hydratedAccountPk = pk;
+    _hydratedGeneration = gen;
     _proxyCtl.text = ctrl.nostrProxy;
     final cfg = ctrl.emailConfig;
     _emailEnabled = cfg.enabled;
@@ -509,16 +516,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               dense: true,
                               onPressed: () async {
                                 final messenger = ScaffoldMessenger.of(context);
+                                final imapPort =
+                                    int.tryParse(_imapPortCtl.text.trim()) ??
+                                        993;
+                                final smtpPort =
+                                    int.tryParse(_smtpPortCtl.text.trim()) ??
+                                        465;
+                                if (imapPort < 1 ||
+                                    imapPort > 65535 ||
+                                    smtpPort < 1 ||
+                                    smtpPort > 65535) {
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                      content: Text('IMAP / SMTP 端口必须在 1～65535 之间'),
+                                    ),
+                                  );
+                                  return;
+                                }
                                 final cfg = EchoEmailConfig(
                                   enabled: _emailEnabled,
                                   email: _emailCtl.text.trim(),
                                   authCode: _authCtl.text.trim(),
                                   imapHost: _imapHostCtl.text.trim(),
-                                  imapPort:
-                                      int.tryParse(_imapPortCtl.text) ?? 993,
+                                  imapPort: imapPort,
                                   smtpHost: _smtpHostCtl.text.trim(),
-                                  smtpPort:
-                                      int.tryParse(_smtpPortCtl.text) ?? 465,
+                                  smtpPort: smtpPort,
                                   chatFolder: _folderCtl.text.trim().isEmpty
                                       ? 'QQectomy'
                                       : _folderCtl.text.trim(),
@@ -526,6 +548,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 );
                                 try {
                                   await ctrl.saveEmailConfig(cfg);
+                                  if (!mounted) return;
                                   _emailCtl.text = ctrl.emailConfig.email;
                                   _authCtl.text = ctrl.emailConfig.authCode;
                                   messenger.showSnackBar(
@@ -638,34 +661,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     EchoController ctrl,
   ) async {
     final urlCtl = TextEditingController(text: 'wss://');
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('添加 Nostr Relay'),
-        content: TextField(
-          controller: urlCtl,
-          decoration: const InputDecoration(labelText: 'wss://...'),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('添加 Nostr Relay'),
+          content: TextField(
+            controller: urlCtl,
+            decoration: const InputDecoration(labelText: 'wss://...'),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('添加'),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('添加'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      if (!context.mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        await ctrl.addRelay(urlCtl.text);
-      } on Object catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      );
+      if (ok == true) {
+        if (!context.mounted) return;
+        final messenger = ScaffoldMessenger.of(context);
+        try {
+          await ctrl.addRelay(urlCtl.text);
+        } on Object catch (e) {
+          messenger.showSnackBar(SnackBar(content: Text('$e')));
+        }
       }
+    } finally {
+      urlCtl.dispose();
     }
   }
 
@@ -675,43 +702,48 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   ) async {
     final pinCtl = TextEditingController();
     final turningOff = ctrl.appLockEnabled;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: Text(turningOff ? '关闭应用锁 PIN' : '设置应用锁 PIN'),
-        content: TextField(
-          controller: pinCtl,
-          obscureText: true,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(
-            labelText: turningOff ? '输入当前 PIN 确认关闭' : '设置 4～32 位应用锁 PIN',
-          ),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('确定'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
     try {
-      if (turningOff) {
-        await ctrl.clearAppLockPin(pinCtl.text);
-        messenger.showSnackBar(const SnackBar(content: Text('应用锁已关闭')));
-      } else {
-        await ctrl.setAppLockPin(pinCtl.text);
-        messenger.showSnackBar(const SnackBar(content: Text('应用锁 PIN 已启用')));
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: Text(turningOff ? '关闭应用锁 PIN' : '设置应用锁 PIN'),
+          content: TextField(
+            controller: pinCtl,
+            obscureText: true,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(
+              labelText: turningOff ? '输入当前 PIN 确认关闭' : '设置 4～32 位应用锁 PIN',
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        if (turningOff) {
+          await ctrl.clearAppLockPin(pinCtl.text);
+          messenger.showSnackBar(const SnackBar(content: Text('应用锁已关闭')));
+        } else {
+          await ctrl.setAppLockPin(pinCtl.text);
+          messenger.showSnackBar(const SnackBar(content: Text('应用锁 PIN 已启用')));
+        }
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
       }
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    } finally {
+      pinCtl.clear();
+      pinCtl.dispose();
     }
   }
 

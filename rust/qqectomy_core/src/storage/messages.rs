@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::is_sticker_attachment_name;
 
 impl Storage {
     pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
@@ -54,7 +55,11 @@ impl Storage {
         let preview = if !msg.body.is_empty() {
             msg.body.chars().take(80).collect::<String>()
         } else if let Some(ref name) = msg.attachment_name {
-            format!("[附件] {name}")
+            if is_sticker_attachment_name(name) {
+                "[表情]".to_string()
+            } else {
+                format!("[附件] {name}")
+            }
         } else {
             String::new()
         };
@@ -87,30 +92,39 @@ impl Storage {
         sender_pubkey: &str,
         sha256: &str,
         size_bytes: u64,
-    ) -> Result<(), StorageError> {
-        let bound: Option<String> = self
+    ) -> Result<bool, StorageError> {
+        let bound: Option<(String, i64, String)> = self
             .conn
             .query_row(
-                "SELECT conversation_id FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if bound.as_deref().is_some_and(|cid| cid != conversation_id) {
-            return Ok(());
-        }
-        let existing: Option<(String, String, i64)> = self
-            .conn
-            .query_row(
-                "SELECT conversation_id, sender_pubkey, size_bytes
-                 FROM attachment_manifests WHERE message_id = ?1",
+                "SELECT conversation_id, outgoing, sender_id FROM messages WHERE id = ?1",
                 params![message_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((cid, pk, size)) = existing {
-            if cid != conversation_id || pk != sender_pubkey || size != size_bytes as i64 {
-                return Ok(());
+        if let Some((cid, outgoing, existing_sender)) = bound {
+            if outgoing != 0 || cid != conversation_id {
+                return Ok(false);
+            }
+            if existing_sender.len() == 64 && existing_sender != sender_pubkey {
+                return Ok(false);
+            }
+        }
+        let existing: Option<(String, String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT conversation_id, sender_pubkey, sha256, size_bytes
+                 FROM attachment_manifests WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((cid, pk, sha, size)) = existing {
+            if cid != conversation_id
+                || pk != sender_pubkey
+                || sha != sha256
+                || size != size_bytes as i64
+            {
+                return Ok(false);
             }
         }
         self.conn.execute(
@@ -125,7 +139,7 @@ impl Storage {
                 size_bytes as i64
             ],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn complete_message_attachment(
@@ -174,9 +188,17 @@ impl Storage {
         &self,
         message_id: &str,
     ) -> Result<Option<Message>, StorageError> {
-        let Some((conv_id, _, sha256, size)) = self.attachment_manifest(message_id)? else {
+        let Some((conv_id, sender_pk, sha256, size)) = self.attachment_manifest(message_id)? else {
             return Ok(None);
         };
+        if let Some(existing) = self.message_by_id(message_id)? {
+            if existing.outgoing
+                || existing.conversation_id != conv_id
+                || (existing.sender_id.len() == 64 && existing.sender_id != sender_pk)
+            {
+                return Ok(None);
+            }
+        }
         let Some(path) = self.find_media_by_sha256(&sha256)? else {
             return Ok(None);
         };
@@ -472,13 +494,17 @@ impl Storage {
             return Ok(Vec::new());
         }
         let lim = limit.clamp(1, 100) as i64;
-        let like = format!("%{}%", trimmed);
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "SELECT id, conversation_id, sender_id, sender_name, body,
                     transport, encrypted, outgoing, status, created_at,
                     attachment_name, attachment_path, attachment_size, error, fallback_reason
              FROM messages
-             WHERE body LIKE ?1
+             WHERE body LIKE ?1 ESCAPE '\\'
              ORDER BY created_at DESC, id DESC
              LIMIT ?2",
         )?;
@@ -532,6 +558,7 @@ fn str_to_status(s: &str) -> MessageStatus {
 fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let t_s: String = r.get(5)?;
     let s_s: String = r.get(8)?;
+    let attachment_name: Option<String> = r.get(10)?;
     Ok(Message {
         id: r.get(0)?,
         conversation_id: r.get(1)?,
@@ -543,7 +570,7 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         outgoing: r.get::<_, i64>(7)? != 0,
         status: str_to_status(&s_s),
         created_at: r.get(9)?,
-        attachment_name: r.get(10)?,
+        attachment_name,
         attachment_path: r.get(11)?,
         attachment_size: r.get(12)?,
         error: r.get(13)?,

@@ -32,6 +32,10 @@ impl Storage {
                 params![from_id, into_id],
             )?;
             tx.execute(
+                "UPDATE outbox_tasks SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
                 "UPDATE conversations
                  SET peer_email = COALESCE(peer_email, ?2),
                      last_message = CASE
@@ -54,16 +58,6 @@ impl Storage {
                 ],
             )?;
             tx.execute("DELETE FROM conversations WHERE id = ?1", params![from_id])?;
-            tx.execute(
-                "UPDATE conversations
-                 SET unread_count = (
-                     SELECT COUNT(*) FROM messages
-                     WHERE conversation_id = ?1 AND outgoing = 0
-                       AND rowid > read_seq
-                 )
-                 WHERE id = ?1 AND read_seq > 0",
-                params![into_id],
-            )?;
         }
         tx.execute(
             "UPDATE attachment_manifests SET conversation_id = ?2 WHERE conversation_id = ?1",
@@ -93,6 +87,16 @@ impl Storage {
                 peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
                 peer_email = COALESCE(excluded.peer_email, conversations.peer_email),
                 members_json = excluded.members_json,
+                last_message = CASE
+                    WHEN excluded.last_message != '' AND excluded.last_time >= conversations.last_time
+                        THEN excluded.last_message
+                    ELSE conversations.last_message
+                END,
+                last_time = MAX(conversations.last_time, excluded.last_time),
+                unread_count = CASE
+                    WHEN excluded.unread_count > conversations.unread_count THEN excluded.unread_count
+                    ELSE conversations.unread_count
+                END,
                 preferred_route = excluded.preferred_route,
                 request_state = excluded.request_state,
                 group_owner = COALESCE(excluded.group_owner, conversations.group_owner),
@@ -206,10 +210,45 @@ impl Storage {
         }
     }
 
+    /// 备份恢复后还原会话原始未读数并校准 `read_seq` 水位。
+    pub fn restore_conversation_read_state(
+        &self,
+        id: &str,
+        unread_count: i64,
+    ) -> Result<(), StorageError> {
+        let clamped = unread_count.max(0);
+        let read_seq: i64 = if clamped == 0 {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE conversation_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM (
+                        SELECT rowid FROM messages
+                        WHERE conversation_id = ?1 AND outgoing = 0
+                        ORDER BY rowid DESC LIMIT -1 OFFSET ?2
+                     )",
+                    params![id, clamped],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        };
+        self.conn.execute(
+            "UPDATE conversations SET unread_count = ?2, read_seq = ?3 WHERE id = ?1",
+            params![id, clamped, read_seq],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_conversation_read_through(
         &self,
         id: &str,
-        _up_to_ts: Option<i64>,
+        up_to_ts: Option<i64>,
         up_to_id: Option<&str>,
     ) -> Result<Option<Conversation>, StorageError> {
         if let Some(msg_id) = up_to_id.filter(|s| !s.is_empty()) {
@@ -218,6 +257,23 @@ impl Storage {
                  SET read_seq = MAX(read_seq, COALESCE((SELECT rowid FROM messages WHERE id = ?2 AND conversation_id = ?1), read_seq))
                  WHERE id = ?1",
                 params![id, msg_id],
+            )?;
+            self.conn.execute(
+                "UPDATE conversations
+                 SET unread_count = (
+                     SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = ?1 AND outgoing = 0
+                       AND rowid > read_seq
+                 )
+                 WHERE id = ?1",
+                params![id],
+            )?;
+        } else if let Some(ts) = up_to_ts {
+            self.conn.execute(
+                "UPDATE conversations
+                 SET read_seq = MAX(read_seq, COALESCE((SELECT MAX(rowid) FROM messages WHERE conversation_id = ?1 AND created_at <= ?2), read_seq))
+                 WHERE id = ?1",
+                params![id, ts],
             )?;
             self.conn.execute(
                 "UPDATE conversations

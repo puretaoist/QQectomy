@@ -17,8 +17,8 @@
 
 | 顺序 | 单批工作 | 完成条件 |
 | --- | --- | --- |
-| A1 → A2 | 下文「实时新消息与未读角标」（代码已实现，待 CI 与真机） | 首页收到问号立即刷新。在前台读过的消息不再冒红点，后台和历史浏览不误清 |
-| B | 「同秒分页与消息窗口」（代码已实现，待 CI） | 同秒跨页无遗漏，翻历史期间新消息不丢 |
+| A1 → A2 | 下文「实时新消息与未读角标」（基线验证通过，本地增量待 CI 与真机） | 首页收到问号立即刷新。在前台读过的消息不再冒红点，后台和历史浏览不误清 |
+| B | 「同秒分页与消息窗口」（基线验证通过，并发刷新补测待 CI） | 同秒跨页无遗漏，翻历史期间新消息不丢 |
 | C | 「跨通道附件补全」（主体已实现，待 CI） | 清单先到、文件先到、重复到达均只有一条消息，合法文件能打开 |
 | D | 「头像投递失效根因与修复」中的控制消息确认（已部分实现） | Relay 拒收或缓存损坏后能恢复，双方换图、清头像可验证 |
 | E | 「统一内容块与缓存」（已修悬空路径与好友头像固定引用，缩略图待做） | 先保护原件和修复悬空路径，再接缩略图、按需下载与设置 |
@@ -296,9 +296,12 @@
 
 > 边界：通知只在应用仍被系统允许运行时由本机触发，不接入 MiPush、OEM 推送或自建推送网关；进程被系统停止后不承诺实时提醒。草稿和本地通知不经过 Relay。
 
-### 实时新消息与未读角标（A1 → A2，代码已落地，CI/真机未跑）
+### 实时新消息与未读角标（A1 → A2）
 
-用户反馈好友发送“?”后列表没有新摘要，进入聊天才看见，退出后才出现圆点。前一个现象需要跟踪事件实际顺序。后一个现象存在明确的状态缺口，`openConversation` 只在进入时清零，停留期间新收到的消息仍会增加 SQLite 未读数。
+用户反馈好友发送“?”后列表没有新摘要，进入聊天才看见，退出后才出现圆点。仍需两端真机核对原始场景。
+
+- [x] [`6b10342` 基线 CI](https://github.com/puretaoist/QQectomy/actions/runs/52499145304) 已通过 Rust 51 项测试、Flutter 验证、Android arm64 和 Windows x64 构建。此记录不覆盖下面新增的本地用例。
+- [ ] 本地增量待 CI。运行 `test/widget_test.dart` 的真实首页用例，核对查询阻塞时的“?”、排序、行角标和底栏总数，以及同批、迟到、重复、自己同步、静音和待接受请求。运行 `test/message_sync_test.dart` 的并发补收、切号、旧快照与已读冲突用例。
 
 **A1 让列表和聊天流及时刷新**
 
@@ -314,9 +317,9 @@
 - [ ] 让 `openConversation` 负责加载历史，首帧显示或滚回底部再提交本机已读。当前 `mark_read` 直接将整会话清零。扩展 `engine/commands.rs`、`engine/messages.rs` 和 `storage/conversations.rs`，用渲染快照携带的本地入站序号或修订号做条件清零。若版本变动则刷新后重判，防止读取和清零之间到达的新消息被抹掉。旧命令兼容，已读结果回传权威会话快照，单独处理是否分享已读回执。
 - [ ] 验收覆盖前台 A 看最新消息时收到 A、收到 B、浏览 A 的旧记录、锁屏、退后台、窄屏退出动画、宽屏切换及切号。已显示的 A 消息退出后重载仍为 0，B 和未看见的消息保留角标。并发插入与清零、同秒乱序、重复事件均核对 SQLite 和 UI。
 
-### 同秒分页与消息窗口（B，代码已落地，CI 未跑）
+### 同秒分页与消息窗口（B）
 
-> 已实现：`before_id` 复合游标分页（保留旧请求兼容）、翻页合并当前窗口且保留 `delivered` 状态与 200 条窗口上限、窗口外状态更新不追加旧消息、溢出事件与回到底部自动重拉尾页。新增 `test/message_sync_test.dart` 与 Rust 存储回归测试，尚未运行编译与测试。
+> 基线已验证 `before_id` 复合游标、200 条窗口上限、回到最新后再翻页和溢出重拉。本地增量在打开聊天和恢复前台时共用尾页加载逻辑，保留查询期间新增的消息和送达回执，待 CI。
 
 - [ ] `storage/messages.rs::list_messages` 按 `created_at DESC, id DESC` 排序，下一页仅过滤 `created_at < before_ts`。同秒消息跨页会漏读。给 `ListMessages` 增加可选 `before_id`，按时间更早或同秒且 ID 更小取下一页，旧请求沿用旧规则。同步更新命令分发和 Dart `loadOlderMessages`，核对复合索引和返回顺序。
 - [ ] `lib/api/echo_controller.dart` 翻页后用请求前的 `cur` 覆盖窗口，超过 200 条时从新端截断。返回时合并最新窗口并保留已更新的送达状态，统一排序和去重。浏览历史时保持滚动锚点，记录窗口外的新消息，回到最新时重新加载尾页。`_upsertMessageInMemory` 对窗口外状态更新避免直接追加旧消息。
@@ -347,6 +350,8 @@
 
 ### 恢复前台后的补收
 
+本地已将恢复监听移到 `HomeShell`，与下拉刷新共用一次补收。浏览历史时保留窗口，回到底部再补拉最新页。待验证网络切换、断线退避、离线游标和多设备场景。
+
 - [ ] 启动、从后台恢复、网络切换恢复或 Relay/邮箱重新连通时触发可去重的补收任务：推进已有 Relay 游标并拉取邮箱新邮件，补拉离线消息、控制消息和同账号同步事件，随后刷新会话、未读和投递状态；并发触发只运行一轮，失败退避但不依赖应用常驻后台。
 - [ ] 补收与实时推送按消息 ID 去重，不重复增加未读数、重复通知或生成新会话；断网超时、邮箱/Relay 单个失败不影响其他通道，界面只在必要时显示连接/同步失败，不阻塞查看本地历史与离线草稿。
 
@@ -372,12 +377,11 @@
 
 ## P0：跨通道附件补全（C）
 
-在 `engine/inbound.rs`，Nostr 大文件清单先到会写入 `attachment_path = NULL` 的消息。`engine/mail_inbox.rs` 收到邮件后保存文件，再以相同 ID 调用 `insert_message`。`storage/messages.rs` 使用 `INSERT OR IGNORE`，已有行会跳过，文件可能已落盘但聊天气泡仍是占位。
+主体已落地并通过基线 CI（待新用例 CI 验证）：`record_attachment_manifest` 记录 `attachment_manifests`（会话、公钥、SHA-256、大小），冲突清单拒绝写入；`inbound.rs` 在插入或已存在占位时统一执行 `complete_from_manifest`，补全发一次 `MessageUpdated`；`mail_inbox.rs` 在邮件带附件且命中清单时走 `try_complete_manifest_attachment` 校验哈希、大小与绑定身份后条件更新附件，无清单时仅对同会话/同方向/同发件人且缺附件的原记录补全，保留正文、已读和状态，不产生第二条消息。`storage/media.rs` 损坏 Blob 隔离文件名递增去重，避免二次损坏时改名失败。
 
-- [ ] 先写两种到达顺序的回归用例。在消息附件关联中持久化预期的 SHA-256、大小、来源身份及状态。旧库缺描述符时保留原记录和可用路径，证据不足的候选文件单独处理。
-- [ ] 给入库共用接口区分新增、已验证的附件补全、重复和冲突。匹配账号、会话、方向、已验证发送者、消息 ID 与实际文件哈希及大小。`email.rs` 从邮件头读取 `X-Echo-Msg-Id`，仅用于查找候选。未验证邮箱或跨会话同 ID 无权改写原记录。处理邮件先到时也要验证两份内容的对应关系。
-- [ ] 在文件校验成功后条件更新缺失的附件关联，保留已读、正文、投递状态与时间，成功后发送一次 `MessageUpdated`。仅首次入库增加未读、更新 FTS 和触发通知。数据库失败或中途退出时能重试并回收无引用临时文件。
-- [ ] 验收覆盖清单先到、邮箱先到、并发重放、跨账号同 ID、文件内容不符、写盘失败和重启。合法附件在同一个气泡可打开，只有一条聊天记录和一次未读增量。
+- [x] 持久化预期 SHA-256、大小、来源身份；冲突清单（同 ID 不同哈希/大小/会话）拒绝；旧库已有可用路径不覆盖。
+- [x] 清单先到与邮件先到两条顺序共用条件更新 `complete_message_attachment`（仅 `attachment_path IS NULL` 生效），补全后发送一次 `MessageUpdated`，未读只增一次；补全后补发收取回执路径沿用 `inbound.rs`（邮件补全回执单独验证）。
+- [ ] 待补测试与收尾：`mail_inbox.rs` 端到端 `ingest_email` 级用例（含发件邮箱绑定校验、无附件后续邮件不误触补全、哈希不符邮件不写入正文）；重启恢复后补全幂等与孤儿 Blob 定期回收；CI 编译与测试通过后勾选本批完成。真机双通道乱序验证单列。
 
 ## P1：统一内容块与缓存
 
@@ -401,6 +405,141 @@
   - [ ] 未命中时走现有 `P2P -> Nostr 小媒体内嵌 -> Email` 降级；群聊中多个已有该哈希的在线成员可作为拉取来源，避免重复分发同一字节。
   - [ ] 接收方不轻信发送方声明的哈希/大小，所有按需拉取统一写 `.part`、自算 `SHA-256` 并校验图片合法性后才入库展示，防止哈希投毒。
   - [ ] 哈希探测与引用禁止放入公开 Nostr 事件或公开 tag（热门表情哈希全局相同，公开会泄露“持有某图”）；大文件分片级去重延后评估。
+
+### 图片与贴纸共用实现方案（待实现，以下为接口草案）
+
+按“图片预览 → 授权取原件 → 静态贴纸 → 动效贴纸”拆成四批。下列示例中的新增字段、命令和表尚未接入，沿用每账号独立数据库。Rust 路径相对 `rust/qqectomy_core/src/`。
+
+#### 1. 图片选择、预览与协议
+
+- [ ] `lib/api/avatar_processor.dart` 提取有界解码逻辑到 `media_processor.dart`。选图沿用现有文件选择器，读取前检查文件长度，解码前用 `ui.ImageDescriptor` 检查宽高，首版限制 48 MiB、单边 16384、总计 4000 万像素，静态图拒绝多帧。普通图片按方向纠正后等比缩放，默认发送去元数据的重编码副本。只有用户勾选“原文件”才发送原始字节，并提示可能含定位信息。缩略图不继承 EXIF。
+- [ ] `lib/ui/pages/chat_pane.dart` 选图后展示预览、预计大小和可选说明。图片与贴纸都按完整画面等比缩放，禁止复用头像的居中裁切。下面的 `encodeFitPng` 由现有 `_renderSquarePng` 改造，源矩形取整图，目标宽高按同一比例取整且至少 1px，透明底，`finally` 释放每轮 Picture、Image、Codec。照片缩略图可在 UI 容器内留边。
+
+```dart
+Future<Uint8List?> makePreview(ui.Image image) async {
+  for (final edge in const [128, 96, 64, 48, 32]) {
+    final bytes = await encodeFitPng(image, edge);
+    if (bytes.lengthInBytes <= 8 * 1024) return bytes;
+  }
+  return null; // 继续发送描述，气泡保留尺寸占位
+}
+
+bool autoFetch({required bool wifi, required bool roaming,
+    required bool trusted, required int bytes, required int limit}) =>
+    trusted && wifi && !roaming && bytes > 0 && bytes <= limit;
+```
+
+- [ ] `models.rs` 给 `ContentDescriptor` 增加 `#[serde(default, skip_serializing_if = "Option::is_none")] pub visual: Option<VisualMeta>`，同步补齐所有 Rust 构造点。旧描述缺字段按普通附件处理。`kind` 只接受 `image / sticker / lottie`，未知值降级为文件，不启动动画。仅在加密载荷内发送元数据。
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualMeta {
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_b64: Option<String>,
+}
+
+fn preview_bytes(meta: &VisualMeta) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let value = meta.thumb_b64.as_deref()?;
+    if value.len() > 8192usize.div_ceil(3) * 4 { return None; }
+    let bytes = STANDARD.decode(value).ok()?;
+    (bytes.len() <= 8192).then_some(bytes)
+}
+```
+
+- [ ] 上述函数只限制字节数。入库前另外检查 PNG 文件头、实际尺寸 ≤128×128、单帧与完整解码。预览损坏仅丢弃预览。原件以最终发送字节计算 SHA-256 和长度，缩略图单独计算，不能互相替代。`p2p.rs` 的 UDP 文件邀请只带描述与预览哈希，禁止塞入 8 KiB 的 Base64；缩略图放入加密清单或独立分片。Nostr 内嵌已有完整小图时省略预览，实际封装超限改发清单。
+
+#### 2. 统一落盘、按需取图与兼容
+
+- [ ] `storage.rs::migrate` 增表，`storage/media.rs` 继续用 `media_blobs` 保存实际文件。下面的 `blob_refs` 同时用于消息、预览、贴纸、包封面和用户保留项。同一哈希可有多个所有者，清缓存不删除描述和引用。
+
+```sql
+CREATE TABLE IF NOT EXISTS visual_messages (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+  original_sha TEXT NOT NULL, preview_sha TEXT, mime TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS blob_refs (
+  owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, role TEXT NOT NULL,
+  sha256 TEXT NOT NULL, keep INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(owner_kind, owner_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_blob_keep ON blob_refs(sha256, keep);
+-- 加到 evict_media 的候选查询中，保留现有头像与已发文件保护
+-- AND NOT EXISTS (SELECT 1 FROM blob_refs r
+--                 WHERE r.sha256 = media_blobs.sha256 AND r.keep = 1)
+```
+
+- [ ] 先写临时文件并校验，再原子改名。在同一 SQLite 事务内插入消息、描述和引用，完成后再裁剪缓存，避免预览写入挤掉尚未登记的原件。旧库只回填已知哈希，其他附件按首次访问懒迁移。清理原件同步清空 `messages.attachment_path`，预览路径通过 `preview_sha` 查询，禁止写入原件路径。备份恢复后按哈希重建本机路径。
+- [ ] `engine/commands.rs` 与 `lib/ffi/cmd.dart` 同步增加 `fetch_media(message_id, role)`、`cancel_media(message_id, role)`。Flutter 不提供对端、本地路径或任意哈希。Rust 从当前账号消息查发送者、会话、哈希、大小，先查 `find_media_by_sha256`，未命中才发加密 `MediaRequest { message_id, role, sha256, request_id, ts }`。按账号、消息、角色合并并发点击，按哈希复用已验证文件。
+- [ ] 发送端用已认证请求者身份验证原消息为本机发出、角色与哈希完全匹配、私聊仍是双向好友且未拉黑；群聊还要求原收件人快照和现成员名单均包含请求者。缺快照拒绝，不能用 `pending_recipients` 替代完整原名单。限制请求有效期、频率与并发，拒绝时统一返回不可用，不泄露本机缓存命中情况。
+- [ ] `engine/delivery.rs`、`engine/inbound.rs`、`engine/mail_inbox.rs` 共用补全入口。仅对声明支持 `visual_v1` 的对端启用清单先行，混合版本群先走原附件流程。收到清单先显示预览，Wi-Fi 默认自动拉 ≤2 MiB 普通图，移动、漫游、未知网络或陌生人只手动拉。文件传输复用 P2P 分块，离线显示“等待对方上线”，邮箱发送完整原件须遵循用户选路。旧端主动推来的附件可能已经下载，不宣称节省这部分流量。
+- [ ] 完成时再次检查账号、会话、发送者、消息 ID、长度和哈希。已有占位调用 `complete_message_attachment`，只发 `MessageUpdated`，禁止再加未读。原件先到时后续清单只能补字段，不能回退路径。`message_bubble.dart` 按宽高比预留空间，`media_viewers.dart` 打开原件；进度、失败重试、取消均按消息 ID 更新，滚动列表使用受限解码尺寸。
+
+#### 3. 下载任务、取消和断点恢复
+
+- [ ] 在 `engine/media.rs` 拆出下载调度器。每账号独立维护任务，键为 `(message_id, role)`，每次启动生成新的 `attempt_id`。相同消息连续点击复用任务。不同消息指向同一哈希时分别校验访问权限，校验通过后才允许订阅同一下载。进度事件只携带任务标识和字节数，禁止暴露本地绝对路径。
+- [ ] 建议首版每账号最多并发 3 个、每个来源最多 2 个。手动查看优先于自动预取。仅对断线、超时按 5/30/120 秒退避，超过上限改为手动重试。权限失效、校验错误、磁盘不足不自动循环。账号切换时取消旧任务并撤销订阅，持锁期间不等待网络。
+
+```sql
+CREATE TABLE IF NOT EXISTS media_downloads (
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK(role IN ('original','preview')),
+  attempt_id TEXT NOT NULL UNIQUE,
+  sha256 TEXT NOT NULL, expected_bytes INTEGER NOT NULL CHECK(expected_bytes > 0),
+  verified_prefix INTEGER NOT NULL DEFAULT 0
+    CHECK(verified_prefix BETWEEN 0 AND expected_bytes),
+  state TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER, PRIMARY KEY(message_id, role)
+);
+-- 取消与完成只能有一个操作取得当前任务。更新行数为零时丢弃迟到回调。
+UPDATE media_downloads SET state = 'verifying'
+ WHERE attempt_id = ?1 AND state = 'receiving' AND sha256 = ?2;
+UPDATE media_downloads SET state = 'cancelled', retry_at = NULL
+ WHERE attempt_id = ?1 AND state IN ('queued','receiving','retry_wait','verifying');
+```
+
+- [ ] `verified_prefix` 表示连续写入并确认落盘的前缀长度，不能使用累计收包数推算。进度回调每 150ms 合并一次，落盘检查点按 1 MiB 或 2 秒更新，终态立即通知。临时文件名仅由本机生成。重启后取文件实际长度和检查点的较小值，回退到完整块边界。来源不支持续传或描述变化时从零开始，最终仍需整文件 SHA-256 校验。
+- [ ] 取消仅解除当前订阅，最后一个订阅取消才停止底层传输。校验完成后在事务中再次确认 `attempt_id`、状态、消息归属及权限，条件更新 `verifying → ready` 成功后才能写入附件路径。取消已生效时不得恢复气泡或发送成功回执。崩溃留下的未引用文件由下次对账处理。
+- [ ] Flutter 复用 `controller_media.dart` 管理任务，以下为新增接口草案。气泡不在 `build` 内创建下载，失败后释放去重记录。Rust 的任务键负责跨页面去重，Dart 只合并启动命令。
+
+```dart
+final _starting = <(String, String, String), Future<void>>{};
+
+Future<void> fetchOriginal(String mid) {
+  final account = identity?.pubkeyHex;
+  if (account == null) return Future.error(StateError('账号未就绪'));
+  final key = (account, mid, 'original');
+  return _starting.putIfAbsent(key, () async {
+    try {
+      await client.command(Cmd.fetchMedia, {
+        'expected_account': account, 'message_id': mid, 'role': 'original',
+      });
+    } finally {
+      _starting.remove(key);
+    }
+  });
+}
+```
+
+#### 4. 清缓存前展示可释放空间
+
+- [ ] 预估与执行共用 `storage/media.rs::evict_media` 的候选条件。按内容块求和，禁止对消息关联表直接求和。同一文件既是聊天图又是收藏时只计一次，归入保留项。以下查询仅展示新增引用规则，迁移期间还需叠加当前头像、已发原件、待发任务和正在写入文件的保护条件。
+
+```sql
+SELECT COUNT(*) AS files, COALESCE(SUM(b.size_bytes), 0) AS bytes
+FROM media_blobs AS b
+WHERE b.pinned = 0
+  AND NOT EXISTS (SELECT 1 FROM blob_refs AS r
+                  WHERE r.sha256 = b.sha256 AND r.keep = 1)
+  AND NOT EXISTS (SELECT 1 FROM media_downloads AS d
+                  WHERE d.sha256 = b.sha256 AND d.state IN ('receiving','verifying'));
+```
+
+- [ ] 用户确认后重新核对引用，跳过刚被收藏的内容。删除成功或文件已不存在才清理索引和相关路径。失败保留记录并汇总实际释放量。Flutter 按受影响的文件路径清除对应图片解码缓存，保留聊天滚动位置。验收用同一张图片关联两条消息、一条收藏，取消收藏前释放 0 字节，取消后只释放一份。
 
 ### TG 式媒体轻量化与缓存治理（缩略图先行、原图按需、可解释清理）
 
@@ -498,6 +637,175 @@
 
 ## P2：表情包与贴纸
 
+> 进度（静态贴纸首版已写，未跑 CI/真机验证）：
+> - 已明确**不使用 Telegram 的任何贴纸资源**；应用内也不内置第三方图片素材，贴纸来自用户相册导入或自动收藏好友发来的贴纸。
+> - 静态贴纸：相册选图等比缩放（不裁切、保留透明通道，PNG ≤512px、目标 ≤28KB，去 EXIF）→ 内容寻址 `media_blobs` + `sticker_items` 表固定保留（不被 LRU/清缓存误删）→ 以 `sticker_<sha256>.png` 附件名复用现有 `P2P -> Nostr 小媒体内嵌 -> Email` 链路；会话摘要显示 `[表情]`，新版气泡按最长边 152dp 无底色/无阴影展示，旧版端按普通 PNG 图片显示。
+> - 交互：输入岛新增贴纸按钮展开本地贴纸网格（点击直接发送、长按移除收藏），支持「从相册添加」与消息菜单「存为贴纸」；收到好友贴纸自动校验 SHA-256 后入本机贴纸库；Outbox 自动重试跳过附件消息以避免丢图/重复。
+> - 未做（下方 Lottie/`.tgs`、包分享与增量同步草案均未实施）：动效贴纸及 `lottie` 依赖、贴纸包分享与多端元数据同步、贴纸张数/像素复杂度的 Rust 侧二次解码复核。下方接口草案与首版实现存在差异时，以首版已落代码为准。
+
+### 表情库、收藏与动画实现细节（接上文共用媒体方案）
+
+- [ ] 首版按最终文件哈希标识单张贴纸，包内排序独立保存。`sticker_assets` 只存描述，`blob_refs` 管理固定保留。内置原创资源从 Flutter assets 读取，首次发送才导入内容库，首次接收不要求对方已安装同款包。
+
+```sql
+CREATE TABLE IF NOT EXISTS sticker_assets (
+  sha256 TEXT PRIMARY KEY, mime TEXT NOT NULL, cover_sha TEXT,
+  favorite INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0,
+  last_used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sticker_packs (
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, cover_sha TEXT
+);
+CREATE TABLE IF NOT EXISTS sticker_items (
+  pack_id TEXT NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+  sha256 TEXT NOT NULL REFERENCES sticker_assets(sha256),
+  position INTEGER NOT NULL, emoji TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(pack_id, sha256), UNIQUE(pack_id, position)
+);
+SELECT sha256, mime, cover_sha FROM sticker_assets
+ WHERE uses > 0 ORDER BY last_used DESC, uses DESC, sha256 LIMIT 32;
+```
+
+- [ ] 新增 `storage/stickers.rs`、`engine/stickers.rs` 和 `lib/api/controller_stickers.dart`。FFI 约定 `list_stickers(tab, pack_id, cursor, limit)`、`save_sticker(message_id)`、`set_sticker_favorite(sha256, value)`、`send_sticker(conversation_id, sha256)`。导入时按 MIME 实测校验，PNG 等比试 512/384/256/192/128px，保留透明度，≤28 KiB 即停止；全超限时保留高质量版本并按大附件分流，禁止裁剪字节。相同文件只新增包关联。
+- [ ] 收藏在事务内同时更新 `favorite` 和 `blob_refs('favorite', sha, 'original', sha, 1)`，封面另建 `role='preview'`。取消只删除该所有者的两条引用。移除包不影响其他包、历史消息与独立收藏。清理后最近列表显示封面，原件不可用时允许从原消息重新取回。
+- [ ] 新增 `lib/ui/widgets/sticker_panel.dart` 接入 `tg_chat_input_bar.dart`。用 `GridView.builder` 延迟构建，切换键盘与面板时保留输入框、草稿和滚动位置。点击调用下方流程，长按预览或收藏。发送成功入库后只统计一次，Outbox 重试不更新使用次数。
+
+```rust
+// engine/stickers.rs 内部流程草案，加载权限检查封装到 resolve_sticker
+let asset = resolve_sticker(&store, &sha256)?;
+let path = store.find_media_by_sha256(&asset.sha256)?
+    .ok_or_else(|| "表情原件不可用".to_owned())?;
+drop(store); // 进入发送流程前释放数据库锁
+// 给共享发送入口扩展可选 visual 参数，保留原有统一消息 ID 和重试逻辑
+let sent = send_visual(conversation_id, path, asset.visual)?;
+```
+
+- [ ] `engine/delivery.rs` 按 `SMALL_MEDIA_NOSTR_LIMIT_BYTES` 复用选路。内置与自定义贴纸首次都能传字节，只有对方声明支持且有授权取回路径时才发纯引用。静态贴纸无气泡底色、无阴影，最长边 144dp，摘要用 `[表情]`。旧端只收可显示的 PNG 附件，动效降级发封面，封面使用自身哈希。
+- [ ] 动效第二批单独确认依赖。`.tgs` 流式 gzip 解包，`.lottie` 仅从清单读取选中动画，拒绝路径穿越、嵌套压缩、外部 URL、脚本和图片资源。读取过程中执行解压上限，不能先全量展开。统一以校验后的 UTF-8 JSON 字节计算哈希并传输，封面独立保存。递归统计预合成图层，拒绝循环引用、非有限数、非法帧范围和超过 3 秒的动画。
+- [ ] 动效播放器按 `前台 && 路由可见 && 气泡可见 && !减少动态效果 && !手动暂停` 决定播放，同时最多 3 个。其余显示首帧；滚出、切号或销毁时停止并释放控制器。解析失败仍可看封面。
+- [ ] 验收分三组。Rust 覆盖旧描述解码、8192/8193 字节、28 KiB 边界、同哈希跨包引用、退出群后拒绝、清单乱序和损坏重拉。Flutter 覆盖竖图横图透明图、点击去重、清缓存后占位、滚出停播和草稿保留。双端验收覆盖新旧客户端互发、断线续取、无邮箱、离线与切号。构建测试仅在 GitHub Actions 运行。
+
+#### 表情包分享、增量导入和版本冲突
+
+- [ ] `social.rs` 增加版本化分享清单。包身份用 `(已验证发布者公钥, pack_id)`，名称只作显示。分享人转发他人的包时保留来源信息，禁止借原作者身份发布更新。接收端先展示名称、张数、预计缺失字节和封面，用户确认后才导入。
+- [ ] 首版每包最多 120 张，每页最多 20 张。以下为解密后的单页结构示例，省略号代表完整的 64 位十六进制摘要。分页依据最终加密后的字节预算继续缩小。每页采用相同的版本、总页数和整包摘要。
+
+```json
+{
+  "v": 1, "pack_id": "original-penguins", "revision": 3,
+  "title": "企鹅日常", "page": 0, "pages": 1, "total": 1,
+  "manifest_sha256": "...", "cover_sha256": "...",
+  "items": [
+    {"sha256": "...", "mime": "image/png", "bytes": 16640,
+     "width": 256, "height": 256, "emoji": "👋"}
+  ]
+}
+```
+
+- [ ] 摘要计算在 Rust 单端实现。固定字段顺序，字符串按 UTF-8 字节长度加前缀，整数统一大端编码，哈希用原始 32 字节。覆盖版本、发布者、包 ID、名称、封面、总数和按顺序排列的全部条目，排除分页信息与摘要自身。为两页乱序、非 ASCII 名称和重复项建立固定测试向量。
+- [ ] 首次接收和更新均先暂存。重复页内容一致则忽略，不一致则废弃该次导入。缺页仅向原分享者补取，24 小时过期。收齐后检查页号连续、条目数、哈希唯一性、封面归属、总大小与摘要，通过后才在单个事务内替换旧包。低版本忽略，同版本不同摘要提示冲突，失败继续使用旧包。
+- [ ] `sticker_packs` 新增 `publisher / remote_id / revision / manifest_sha256`，远端包增加唯一索引 `(publisher, remote_id)`。本机排序、置顶和收藏独立保存。更新移除某张贴纸时只解除包引用，保留独立收藏。编辑已订阅包时复制为自己的新包，避免后续更新覆盖修改。
+- [ ] 缺失资源数直接用已校验的本地内容索引计算。首屏只排队加载封面与可见格子，点击“下载整包”才排队其余资源。若分享清单仅包含哈希而没有逐张消息，另建授权记录 `(share_id, recipient, revision, sha256, expires_at)`，服务端在这里指分享者设备。请求必须匹配实际分享范围与当前关系，禁止凭哈希读取任意内容。取消分享只能停止后续取回，不能远程删除已下载副本。
+- [ ] 验收示例：包内 40 张，本机已有 25 张，完整导入最多请求 15 份缺失原件。中途取消再恢复时只继续未完成项。新版本删除一张已收藏贴纸后收藏仍可发送。两名作者使用相同包名和 ID 时分别显示。
+
+#### 静态贴纸编码与质量选择（Dart 实现草案）
+
+- [ ] 在 `lib/api/media_processor.dart` 实现上文 `makePreview` 依赖的等比编码器，复用 `avatar_processor.dart` 的资源释放模式。输入为已校正方向、通过尺寸限制的单帧图。每轮都从同一张源图渲染，避免逐次缩小导致模糊。调用方持有源图，完成所有尝试后统一释放。
+
+```dart
+Future<Uint8List> encodeFitPng(ui.Image src, int edge) async {
+  if (edge < 1 || edge > 512) throw RangeError.range(edge, 1, 512);
+  final scale = math.min(1.0, edge / math.max(src.width, src.height));
+  final w = math.max(1, (src.width * scale).round());
+  final h = math.max(1, (src.height * scale).round());
+  final recorder = ui.PictureRecorder();
+  ui.Canvas(recorder).drawImageRect(
+    src,
+    ui.Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble()),
+    ui.Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+    ui.Paint()..filterQuality = ui.FilterQuality.high,
+  );
+  final picture = recorder.endRecording();
+  ui.Image? output;
+  try {
+    output = await picture.toImage(w, h);
+    final data = await output.toByteData(format: ui.ImageByteFormat.png);
+    if (data == null) throw const FormatException('贴纸编码失败');
+    return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+  } finally {
+    output?.dispose();
+    picture.dispose();
+  }
+}
+
+Future<Uint8List> encodeSticker(ui.Image src) async {
+  final longest = math.max(src.width, src.height);
+  Uint8List? best;
+  for (final edge in const [512, 384, 256, 192, 128]) {
+    if (best != null && edge >= longest) continue;
+    final bytes = await encodeFitPng(src, edge);
+    best ??= bytes;
+    if (bytes.length <= 28 * 1024) return bytes;
+  }
+  return best!; // 全部超限时保留最高分辨率，交给 Rust 决定路由
+}
+```
+
+- [ ] 导入 `dart:math as math`、`dart:typed_data`、`dart:ui as ui`。描述中的宽高取最终 PNG 的实际尺寸。列表用 `cacheWidth` 或 `cacheHeight` 中的一项匹配逻辑尺寸乘设备像素比，避免同时指定宽高造成变形。连续导入按单张排队，取消时停止后续编码并丢弃过期结果。
+- [ ] 测试 1024×256 横图在 512 档应为 512×128，96×96 小图保持原尺寸，1×4096 竖图至少保留 1px 宽。四角带透明像素和边缘文字的素材要检查 alpha 与裁切。超限样本断言返回完整可解码 PNG，且不会被强行内嵌。
+
+#### 动效导入的资源预算与播放调度
+
+- [ ] Rust 增设 `sticker_import.rs`，本地选择和远端接收共用校验入口。先限制输入文件 ≤1 MiB，再识别裸 JSON、gzip 或 ZIP。解压库和 Flutter 播放库另行确认，以下读取函数仅依赖标准库，参数为已打开的解压流或原始 JSON 流。多条目容器共用一个剩余预算，清单也要计入，限制条目数 ≤32。拒绝加密条目、符号链接、重复路径及多层容器，禁止解压到任意磁盘路径。
+
+```rust
+use std::io::{self, Read};
+
+fn read_bounded(reader: impl Read, remaining: &mut usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(*remaining as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > *remaining {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "动效解压超限"));
+    }
+    *remaining -= bytes.len();
+    Ok(bytes)
+}
+
+fn animation_duration(doc: &serde_json::Value) -> Option<f64> {
+    let fps = doc.get("fr")?.as_f64()?;
+    let start = doc.get("ip")?.as_f64()?;
+    let end = doc.get("op")?.as_f64()?;
+    if !(1.0..=60.0).contains(&fps) || end <= start { return None; }
+    let seconds = (end - start) / fps;
+    (seconds.is_finite() && seconds > 0.0 && seconds <= 3.0).then_some(seconds)
+}
+```
+
+- [ ] 解压总预算初始化为 `256 * 1024`。时长校验只是第一步，进入渲染器前还要检查画布两边均为 1～512 的整数、预合成深度 ≤8、累计展开图层 ≤100、关键帧与路径点总量。对重复引用的子合成按实际展开次数计费，递归栈命中相同 ID 即拒绝。只接受支持的矢量图层，拒绝含脚本表达式、外部字体、图片、音频和远程资源的文件。遇到不支持的格式保留已验证封面并提示原因。
+- [ ] `lib/ui/widgets/sticker_player.dart` 只管理单个控制器，会话页维护播放名额。按消息 ID 注册，同一哈希可以共用解析结果，但每个气泡独立控制进度。滚动后每帧最多计算一次可见比例，扣除悬浮顶栏、输入栏和键盘遮挡。进入可见区 ≥60% 才参与播放，低于 30% 释放名额，介于两者之间维持原状态。优先播放离视口中心最近的三张，长按预览单独占一个名额。
+- [ ] 播放许可变化时执行以下逻辑，禁止在每次 `build` 中重新启动动画。异步解析结束后先核对 `mounted`、账号代次、消息 ID 和资源哈希，再设置时长并重判许可。换图时先停止旧动画，首帧未就绪时显示封面。
+
+```dart
+void syncPlayback(AnimationController controller, {
+  required bool granted,
+  required bool foreground,
+  required bool routeVisible,
+  required bool reduceMotion,
+  required bool pausedByUser,
+}) {
+  final duration = controller.duration;
+  final play = granted && foreground && routeVisible &&
+      !reduceMotion && !pausedByUser &&
+      duration != null && duration > Duration.zero;
+  if (play && !controller.isAnimating) controller.repeat();
+  if (!play && controller.isAnimating) controller.stop(canceled: false);
+}
+```
+
+- [ ] 验收边界：262144 字节允许进入下一步，262145 字节拒绝；30fps 的 90 帧允许，91 帧拒绝；循环合成、缺失引用、零帧率、空动画均不得进入播放器。连续滚动 50 张贴纸，记录活跃控制器峰值 ≤3，退后台为 0，手动暂停后回前台仍保持暂停。切号后旧解析任务不能更新新账号气泡。
+
+### 功能清单
+
 - [ ] MVP 静态贴纸（不做商城、不依赖远程 URL 加载）：
   - [ ] 随包内置一套原创企鹅静态贴纸包（PNG/透明背景，离线可用、无第三方版权风险），与品牌图标风格统一。
   - [ ] 消息与 `ContentKind` 增加显式贴纸类型（兼容旧端：正文带 `[表情]` 占位，未知类型不崩溃）；UI 以无气泡底色、按宽高比约 120～150px 渲染贴纸，点击预览，会话摘要显示 `[表情]`。
@@ -530,7 +838,8 @@
 > - 自动私聊仅在 Relay 明确 `OK=false` 拒收（非限流、非超时、非断线关闭）时才补发一次邮箱；超时保留 `unconfirmed`，不重复发邮件。
 > - 新增 SQLite `outbox_tasks` 表与 15s 调度器：Nostr 进入 `failed/unconfirmed` 后持久化重试任务，指数退避（30/120/600s），最多 4 次，运行中任务 180s 超时回收；切号按 `media_dir` 校验停止旧账号任务。
 > - 新增 `retry_message` 命令，UI 重试复用原消息 ID（`insert` 原位重置状态），不再生成新消息产生重复气泡。
-> - 未做：按收件者拆分的群聊 Outbox、取消/删除消息时的任务取消钩子（当前 worker 检查 `msg.status` 和 `media_dir` 兜底跳过已删除消息）。以上均待 CI 编译与测试验证。
+> - 已补取消钩子（本地待 CI）：删除会话消息时同步清理 `outbox_tasks` 与孤儿 `attachment_manifests`；拉黑联系人或拒绝会话时清理该会话 Outbox 任务；Outbox worker 跳过并移除 `rejected` 或 `left_or_removed` 会话任务。`v0.1.10` tag 首次 CI 编译失败已由 `6b10342` 修复并通过 `main` 构建。
+> - 未做：按收件者拆分的群聊 Outbox 与群聊逐收件者补发汇总。
 
 - [ ] 先补失败用例。`engine/routing.rs` 可为文字规划 Nostr 后备邮箱，但 `engine/delivery.rs` 的 `queue_nostr` 最终将错误交给完成回调，未按收件者继续执行邮箱后备。`nostr/batches.rs` 任一副本穷尽中继即可结束整批，其他副本此时可能已成功或仍在途。`recover_interrupted_messages` 仅恢复显示状态。
 - [ ] 第一批只做自动路由私聊。把发布结果分成尚未写出、明确拒收、暂时错误、确认超时、已接受与设备收取，避免按本地化错误字符串判断。仅在全部可用路径确定未投递、邮箱已验证且加密策略允许时自动补发一次。超时保留待确认并允许手动重试。强制 Nostr、严格代理限制、已收到设备确认的消息跳过补发。

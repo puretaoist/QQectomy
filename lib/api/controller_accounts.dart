@@ -1,7 +1,11 @@
 part of 'echo_controller.dart';
 
 mixin _EchoAccounts on _EchoMedia {
-  Future<void> _reloadAccount({bool notify = true}) async {
+  Future<void> _reloadAccount() async {
+    final generation = ++_accountGeneration;
+    _resumeTask = null;
+    _conversationSyncPending = false;
+    _recentMessageIds.clear();
     _markedThrough.clear();
     _renderedIds.clear();
     _tailDropped.clear();
@@ -11,8 +15,13 @@ mixin _EchoAccounts on _EchoMedia {
     _avatarAttempts.clear();
     _messages.clear();
     _transfers.clear();
+    if (isRecordingVoice) {
+      unawaited(stopVoiceRecording(cancel: true));
+    }
     await _reloadCoreState();
-    if (notify) notifyListeners();
+    if (!_disposed && generation == _accountGeneration) {
+      notifyListeners();
+    }
   }
 
   Future<void> importNsec(String nsec) async {
@@ -53,7 +62,12 @@ mixin _EchoAccounts on _EchoMedia {
         'local_note': localNote.trim(),
       'switch_immediately': switchImmediately,
     });
-    await _reloadAccount();
+    if (switchImmediately) {
+      await _reloadAccount();
+    } else {
+      await _reloadCoreState();
+      if (!_disposed) notifyListeners();
+    }
   }
 
   Future<void> switchAccount(String pubkeyHex) async {
@@ -76,11 +90,17 @@ mixin _EchoAccounts on _EchoMedia {
     required String pubkeyHex,
     required String confirmNpubPrefix,
   }) async {
+    final deletingActive = identity?.pubkeyHex == pubkeyHex;
     await client.command(Cmd.deleteAccount, <String, dynamic>{
       'pubkey_hex': pubkeyHex,
       'confirm_npub_prefix': confirmNpubPrefix,
     });
-    await _reloadAccount();
+    if (deletingActive) {
+      await _reloadAccount();
+    } else {
+      await _reloadCoreState();
+      if (!_disposed) notifyListeners();
+    }
   }
 
   Future<void> setAppLockPin(String pin) async {
@@ -148,7 +168,12 @@ mixin _EchoAccounts on _EchoMedia {
       'overwrite_existing': overwriteExisting,
       'switch_immediately': switchImmediately,
     });
-    await _reloadAccount();
+    if (switchImmediately || overwriteExisting) {
+      await _reloadAccount();
+    } else {
+      await _reloadCoreState();
+      if (!_disposed) notifyListeners();
+    }
   }
 
   Future<String?> pickBackupFilePath() async {

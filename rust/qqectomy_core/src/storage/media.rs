@@ -1,6 +1,21 @@
 use super::*;
 
 impl Storage {
+    fn unique_quarantine_path(&self, name: &str) -> PathBuf {
+        let base = self.media_dir.join(format!("{name}.corrupt"));
+        if !base.exists() {
+            return base;
+        }
+        for index in 1..1000 {
+            let candidate = self.media_dir.join(format!("{name}.corrupt.{index}"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        self.media_dir
+            .join(format!("{name}.corrupt.{}", crate::nostr::now_unix_secs()))
+    }
+
     pub(crate) fn has_active_group_avatar(
         &self,
         hash: &str,
@@ -38,9 +53,21 @@ impl Storage {
                     {
                         return Ok(Some(p));
                     }
-                    let _ = fs::rename(&p, self.media_dir.join(format!("{name}.corrupt")));
+                    let quarantine = self.unique_quarantine_path(&name);
+                    if let Err(rename_err) = fs::rename(&p, &quarantine) {
+                        return Err(rename_err.into());
+                    }
+                    let _ = self.conn.execute(
+                        "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
+                        params![p.to_string_lossy()],
+                    );
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = self.conn.execute(
+                        "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
+                        params![p.to_string_lossy()],
+                    );
+                }
                 Err(e) => return Err(e.into()),
             }
             self.conn
@@ -87,7 +114,9 @@ impl Storage {
         now_secs: i64,
     ) -> Result<(), StorageError> {
         if let Some(existing) = self.find_media_by_sha256(sha256)? {
-            if existing != self.media_dir.join(stored_file_name) {
+            let incoming = self.media_dir.join(stored_file_name);
+            if existing != incoming {
+                let _ = fs::remove_file(&incoming);
                 return self.touch_media_blob(sha256, now_secs);
             }
         }
@@ -136,10 +165,30 @@ impl Storage {
             .ok()
             .is_some_and(|existing| sha256_hex(&existing) == hash);
         if !valid_existing {
-            let tmp = self.media_dir.join(format!("{hash}.part"));
+            let mut rnd = [0u8; 6];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
+            let tmp = self.media_dir.join(format!(
+                "{hash}.{}.{}.part",
+                std::process::id(),
+                hex::encode(rnd)
+            ));
             fs::write(&tmp, bytes)?;
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path)?;
+            if let Err(err) = fs::rename(&tmp, &path) {
+                // 并发写入或 Windows 已存在有效文件时复用现有目标，绝不先删活文件
+                let already_valid = fs::read(&path)
+                    .ok()
+                    .is_some_and(|existing| sha256_hex(&existing) == hash);
+                if already_valid {
+                    let _ = fs::remove_file(&tmp);
+                } else {
+                    let _ = fs::remove_file(&path);
+                    if let Err(retry_err) = fs::rename(&tmp, &path) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(retry_err.into());
+                    }
+                    let _ = err;
+                }
+            }
         }
         self.register_verified_media_file(&hash, &stored_name, bytes.len() as u64, now_secs)?;
         Ok(path)
@@ -191,6 +240,8 @@ impl Storage {
                    SELECT avatar_sha256 FROM conversations
                    WHERE kind = 'group' AND request_state = 'accepted'
                      AND left_or_removed = 0 AND avatar_sha256 IS NOT NULL
+                   UNION ALL
+                   SELECT sha256 FROM sticker_items
                )
              ORDER BY last_used_at ASC",
         )?;

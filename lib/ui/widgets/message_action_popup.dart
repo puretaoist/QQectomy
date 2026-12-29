@@ -1,7 +1,6 @@
 /// Telegram 气泡旁毛玻璃浮层菜单（单击气泡弹出，200dp 宽、12dp 圆角、200ms 弹性展开）。
 library;
 
-import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -28,30 +27,26 @@ Future<void> showMessageActionPopup(
   required bool outgoing,
   required List<TgPopupAction> items,
 }) {
-  final overlay = Overlay.of(context);
   final screenSize = MediaQuery.sizeOf(context);
-  final completer = Completer<void>();
-  late OverlayEntry entry;
-  var removed = false;
-
-  void close() {
-    if (removed) return;
-    removed = true;
-    entry.remove();
-    if (!completer.isCompleted) completer.complete();
-  }
-
-  entry = OverlayEntry(
-    builder: (_) => _MessageActionPopup(
-      anchor: anchor,
-      outgoing: outgoing,
-      items: items,
-      screenSize: screenSize,
-      onClosed: close,
+  return Navigator.of(context, rootNavigator: true).push<void>(
+    PageRouteBuilder<void>(
+      opaque: false,
+      barrierDismissible: false,
+      transitionDuration: Duration.zero,
+      reverseTransitionDuration: Duration.zero,
+      pageBuilder: (routeCtx, _, __) => _MessageActionPopup(
+        anchor: anchor,
+        outgoing: outgoing,
+        items: items,
+        screenSize: screenSize,
+        onClosed: () {
+          if (Navigator.of(routeCtx).canPop()) {
+            Navigator.of(routeCtx).pop();
+          }
+        },
+      ),
     ),
   );
-  overlay.insert(entry);
-  return completer.future;
 }
 
 class _MessageActionPopup extends StatefulWidget {
@@ -93,9 +88,10 @@ class _MessageActionPopupState extends State<_MessageActionPopup>
   }
 
   void _close([VoidCallback? then]) {
-    if (_closing) return;
+    if (_closing || !mounted) return;
     _closing = true;
     _ctrl.reverse().whenComplete(() {
+      if (!mounted) return;
       widget.onClosed();
       then?.call();
     });

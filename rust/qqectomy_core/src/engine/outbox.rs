@@ -54,6 +54,29 @@ impl EchoEngine {
                             .finish_outbox_task(&task.message_id, None, None);
                         continue;
                     }
+                    let rejected_conv = {
+                        let st = storage.guard();
+                        match st.get_conversation(&msg.conversation_id).ok().flatten() {
+                            None => true,
+                            Some(conv) => {
+                                conv.request_state == "rejected"
+                                    || conv.left_or_removed
+                                    || (conv.kind == crate::models::ConversationKind::Direct
+                                        && st
+                                            .is_blocked_sender(
+                                                conv.peer_pubkey.as_deref(),
+                                                conv.peer_email.as_deref(),
+                                            )
+                                            .unwrap_or(false))
+                            }
+                        }
+                    };
+                    if rejected_conv {
+                        let _ = storage
+                            .guard()
+                            .finish_outbox_task(&task.message_id, None, None);
+                        continue;
+                    }
                     // 自动重试固定走 Nostr，避免超时边界自动转邮箱造成重复邮件；手动重试才重新评估全路由。
                     let retry = sender.send_with_id(
                         msg.conversation_id.clone(),

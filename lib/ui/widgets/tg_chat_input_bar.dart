@@ -13,6 +13,9 @@ class TgChatInputBar extends StatelessWidget {
   const TgChatInputBar({
     super.key,
     required this.controller,
+    this.focusNode,
+    this.onInputTap,
+    this.includeBottomInset = true,
     required this.hasText,
     required this.sending,
     required this.recording,
@@ -22,6 +25,7 @@ class TgChatInputBar extends StatelessWidget {
     required this.onToggleVoice,
     required this.onCancelVoice,
     required this.onClearPendingFile,
+    required this.onToggleStickers,
   });
 
   /// 输入岛本体 44dp + 离底 9dp + 顶部余量 4dp + 安全区。
@@ -29,6 +33,9 @@ class TgChatInputBar extends StatelessWidget {
       57 + MediaQuery.viewPaddingOf(context).bottom;
 
   final TextEditingController controller;
+  final FocusNode? focusNode;
+  final VoidCallback? onInputTap;
+  final bool includeBottomInset;
   final bool hasText;
   final bool sending;
   final bool recording;
@@ -38,11 +45,13 @@ class TgChatInputBar extends StatelessWidget {
   final VoidCallback onToggleVoice;
   final VoidCallback onCancelVoice;
   final VoidCallback onClearPendingFile;
+  final VoidCallback onToggleStickers;
 
   @override
   Widget build(BuildContext context) {
     final showSend = hasText || pendingFileName != null;
-    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final bottomInset =
+        includeBottomInset ? MediaQuery.viewPaddingOf(context).bottom : 0.0;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(7, 0, 7, 9 + bottomInset),
@@ -179,6 +188,8 @@ class TgChatInputBar extends StatelessWidget {
                         Expanded(
                           child: TextField(
                             controller: controller,
+                            focusNode: focusNode,
+                            onTap: onInputTap,
                             minLines: 1,
                             maxLines: 6,
                             cursorColor: TelegramColors.accent,
@@ -229,6 +240,21 @@ class TgChatInputBar extends StatelessWidget {
                                   ),
                                 ),
                         ),
+                        Tooltip(
+                          message: '贴纸表情',
+                          child: InkResponse(
+                            onTap: onToggleStickers,
+                            radius: 22,
+                            child: SizedBox.square(
+                              dimension: 40,
+                              child: Icon(
+                                Icons.emoji_emotions_outlined,
+                                color: TelegramColors.glassIcon,
+                                size: 22,
+                              ),
+                            ),
+                          ),
+                        ),
                         Padding(
                           padding: const EdgeInsets.only(right: 4, bottom: 4),
                           child: PressableScale(
@@ -242,15 +268,15 @@ class TgChatInputBar extends StatelessWidget {
                                 switchOutCurve: Curves.easeIn,
                                 transitionBuilder: (child, anim) =>
                                     FadeTransition(
-                                      opacity: anim,
-                                      child: ScaleTransition(
-                                        scale: Tween<double>(
-                                          begin: 0.55,
-                                          end: 1.0,
-                                        ).animate(anim),
-                                        child: child,
-                                      ),
-                                    ),
+                                  opacity: anim,
+                                  child: ScaleTransition(
+                                    scale: Tween<double>(
+                                      begin: 0.55,
+                                      end: 1.0,
+                                    ).animate(anim),
+                                    child: child,
+                                  ),
+                                ),
                                 child: showSend
                                     ? Material(
                                         key: const ValueKey<String>('fab-send'),
@@ -266,13 +292,14 @@ class TgChatInputBar extends StatelessWidget {
                                                     height: 16,
                                                     child:
                                                         CircularProgressIndicator(
-                                                          strokeWidth: 2,
-                                                          color: Colors.white,
-                                                        ),
+                                                      strokeWidth: 2,
+                                                      color: Colors.white,
+                                                    ),
                                                   )
                                                 : const CustomPaint(
                                                     size: Size(20, 20),
-                                                    painter: _SendGlyphPainter(),
+                                                    painter:
+                                                        _SendGlyphPainter(),
                                                   ),
                                           ),
                                         ),

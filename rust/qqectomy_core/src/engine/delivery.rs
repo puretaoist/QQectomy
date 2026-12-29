@@ -377,8 +377,10 @@ impl SendContext {
             } else {
                 None
             };
+            let mut nonce = [0u8; 8];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
             let msg = Message {
-                id: format!("self:{now}:{}", &sha256_hex(trimmed.as_bytes())[..12]),
+                id: format!("self:{now}:{}", hex::encode(nonce)),
                 conversation_id: conv.id.clone(),
                 sender_id: kp.pubkey_hex(),
                 sender_name: display_name,
@@ -434,16 +436,29 @@ impl SendContext {
                     .unwrap_or_else(|| "file.bin".to_string())
             });
             let sha = sha256_hex(&bytes);
-            if existing_id.is_some()
-                && Path::new(p).file_stem().and_then(|s| s.to_str()) != Some(sha.as_str())
-            {
-                return Err("原附件内容校验失败，请重新选择文件".into());
+            if existing_id.is_some() {
+                let stem = Path::new(p)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let sticker_stem = format!("sticker_{sha}");
+                if stem != sha && stem != sticker_stem {
+                    return Err("原附件内容校验失败，请重新选择文件".into());
+                }
+            }
+            let is_new_sticker =
+                crate::models::is_sticker_attachment_name(&name) && existing_id.is_none();
+            if is_new_sticker && name.get(8..72) != Some(sha.as_str()) {
+                return Err("贴纸文件名与内容哈希不一致".into());
             }
             let mime = infer_mime_type(&name);
             let saved = {
                 let store = self.storage.guard();
                 if store.media_dir() != account_media.as_path() {
                     return Err("账号已切换，停止发送".into());
+                }
+                if is_new_sticker {
+                    let _ = store.touch_sticker_use(&sha, now);
                 }
                 store
                     .store_media_blob(&name, &bytes, now)

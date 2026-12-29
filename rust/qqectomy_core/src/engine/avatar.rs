@@ -55,7 +55,7 @@ struct PartialAvatar {
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    partial: HashMap<Target, PartialAvatar>,
+    partial: HashMap<(Target, usize), PartialAvatar>,
     recent: HashMap<Target, (Instant, u8)>,
 }
 
@@ -274,12 +274,13 @@ impl Inbox {
         if bytes.len() != width.min(size - index * width) {
             return None;
         }
-        if !self.partial.contains_key(&target) {
+        let key = (target.clone(), size);
+        if !self.partial.contains_key(&key) {
             if self.partial.len() >= 32 {
                 return None;
             }
             self.partial.insert(
-                target.clone(),
+                key.clone(),
                 PartialAvatar {
                     started: Instant::now(),
                     size,
@@ -287,7 +288,7 @@ impl Inbox {
                 },
             );
         }
-        let item = self.partial.get_mut(&target)?;
+        let item = self.partial.get_mut(&key)?;
         if item.size != size || item.parts.len() != size.div_ceil(width) {
             return None;
         }
@@ -295,7 +296,8 @@ impl Inbox {
         if item.parts.iter().any(Option::is_none) {
             return None;
         }
-        let complete = self.partial.remove(&target)?;
+        let complete = self.partial.remove(&key)?;
+        self.partial.retain(|(t, _), _| t != &target);
         let bytes: Vec<u8> = complete.parts.into_iter().flatten().flatten().collect();
         if sha256_hex(&bytes) != target.hash || validate_avatar_png(&bytes).is_err() {
             return None;
@@ -357,19 +359,25 @@ fn current_profile(
     if contact.trust_state != "mutual" || storage.is_blocked_sender(Some(peer), None).ok()? {
         return None;
     }
-    let hash = current_hash(storage)?;
-    let mime = (!hash.is_empty()).then(|| AVATAR_MIME_PNG.to_owned());
-    sign_profile_update_with_avatar(
-        keys,
-        next_profile_version(storage).ok()?,
-        storage.get_meta("display_name").ok()?.unwrap_or_default(),
-        Some(hash),
-        mime,
+    let hash = current_hash(storage);
+    let has_avatar = hash.as_deref().is_some_and(|h| !h.is_empty());
+    let mime = has_avatar.then(|| AVATAR_MIME_PNG.to_owned());
+    let avatar_size = if has_avatar {
         storage
             .get_meta("avatar_size")
             .ok()
             .flatten()
-            .and_then(|raw| raw.parse().ok()),
+            .and_then(|raw| raw.parse().ok())
+    } else {
+        None
+    };
+    sign_profile_update_with_avatar(
+        keys,
+        next_profile_version(storage).ok()?,
+        storage.get_meta("display_name").ok()?.unwrap_or_default(),
+        hash,
+        mime,
+        avatar_size,
         None,
         now_unix_secs(),
     )
@@ -643,7 +651,8 @@ impl EchoEngine {
         let group_refs = storage
             .has_active_group_avatar(sha, exclude_conversation_id)
             .unwrap_or(true);
-        if !own_refs && !contact_refs && !group_refs {
+        let sticker_refs = storage.sticker_exists(sha);
+        if !own_refs && !contact_refs && !group_refs && !sticker_refs {
             let _ = storage.set_media_pinned(sha, false, now);
             let _ = storage.prune_media_to_quota();
         }

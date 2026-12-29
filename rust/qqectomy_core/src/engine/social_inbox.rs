@@ -164,6 +164,10 @@ pub(super) fn handle_social_control(
             ts,
         } => {
             if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+                // 仅允许已发出好友邀请（或已是双向好友）的联系人确认互信，防止任意本地备注单方面升格 mutual
+                if c.trust_state != "invited" && c.trust_state != "mutual" {
+                    return;
+                }
                 if c.profile_version == 0 {
                     EchoEngine::apply_contact_avatar(
                         &st,
@@ -177,12 +181,26 @@ pub(super) fn handle_social_control(
                 if c.profile_version == 0 && !display_name.trim().is_empty() {
                     c.public_name = display_name.trim().to_string();
                 }
-                if let Some(ref em) = email_claim {
-                    if c.email.as_deref() == Some(em.as_str()) {
-                        c.email_verified = true;
-                    } else if c.email.is_none() {
-                        c.email = Some(em.clone());
-                        c.email_verified = true;
+                if let Some(ref raw_em) = email_claim {
+                    let cleaned = crate::email::sanitize_email_address(raw_em, None).to_lowercase();
+                    if crate::email::parse_mailbox(&cleaned, None, "好友邮箱").is_ok() {
+                        if c.email
+                            .as_deref()
+                            .is_some_and(|existing| existing.eq_ignore_ascii_case(&cleaned))
+                        {
+                            c.email_verified = true;
+                        } else if c.email.is_none() {
+                            let taken = st
+                                .find_contact_by_email(&cleaned)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|other| other.id != c.id);
+                            if !taken {
+                                c.email = Some(cleaned);
+                                // 对方单方面声明的新邮箱未经过邮件通道确认，保持未验证状态
+                                c.email_verified = false;
+                            }
+                        }
                     }
                 }
                 c.updated_at = ts.max(now);
@@ -495,13 +513,20 @@ pub(super) fn handle_social_control(
             conv.group_version = version;
             let still_member = !disbanded && members.iter().any(|m| m == my_pk);
             conv.members = if disbanded { Vec::new() } else { members };
-            conv.left_or_removed = !still_member;
             if disbanded {
+                conv.left_or_removed = true;
                 conv.last_message = "群主已解散该群".to_string();
             } else if !still_member {
+                conv.left_or_removed = true;
                 conv.last_message = "你已被群主移出该群".to_string();
             } else if was_removed {
-                conv.last_message = "你已被重新加入群聊".to_string();
+                // 用户曾主动退群或被移出：重新拉回必须进入待确认邀请，不得静默恢复已接受状态
+                conv.left_or_removed = false;
+                conv.request_state = "pending_in".to_string();
+                conv.unread_count = conv.unread_count.max(1);
+                conv.last_message = "邀请你重新加入加密小群".to_string();
+            } else {
+                conv.left_or_removed = false;
             }
             conv.last_time = ts.max(conv.last_time);
             let old_avatar = EchoEngine::apply_group_avatar(

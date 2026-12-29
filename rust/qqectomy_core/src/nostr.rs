@@ -251,9 +251,19 @@ pub fn unwrap_nip17_gift_wrap(
         .map_err(|e| NostrError::Crypto(e.to_string()))?;
     let rumor: NostrRumor = serde_json::from_str(&rumor_json)?;
 
-    // 关键安全校验：Rumor 声称的发送者必须等于已验签的 Seal 发送者
-    if rumor.pubkey != seal.pubkey {
-        return Err(NostrError::Crypto("Rumor 发送者与 Seal 不匹配".to_string()));
+    // 关键安全校验：Rumor 类型必须为 14、发送者等于已验签 Seal 发送者，且 id 与规范哈希一致
+    if rumor.kind != 14 || rumor.pubkey != seal.pubkey {
+        return Err(NostrError::Crypto("Rumor 类型或发送者与 Seal 不匹配".to_string()));
+    }
+    let expected_rumor_id = hex::encode(compute_event_id(
+        &rumor.pubkey,
+        rumor.created_at,
+        rumor.kind,
+        &rumor.tags,
+        &rumor.content,
+    )?);
+    if rumor.id != expected_rumor_id {
+        return Err(NostrError::Crypto("Rumor ID 哈希校验失败".to_string()));
     }
 
     let mut recipients = Vec::new();
@@ -302,7 +312,7 @@ impl NostrPool {
         incoming_tx: mpsc::UnboundedSender<NostrEvent>,
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
     ) -> Self {
-        let (publish_tx, _) = broadcast::channel::<Publication>(256);
+        let (publish_tx, _) = broadcast::channel::<Publication>(512);
         let (stop_tx, _) = broadcast::channel::<()>(8);
         let statuses = Arc::new(Mutex::new(HashMap::new()));
 
@@ -378,7 +388,7 @@ impl NostrPool {
         if relays.is_empty() {
             return Err(NostrError::NoConnectedRelay);
         }
-        let ids: Vec<String> = events
+        let mut ids: Vec<String> = events
             .iter()
             .filter(|event| {
                 !event.tags.iter().any(|tag| {
@@ -388,6 +398,9 @@ impl NostrPool {
             })
             .map(|event| event.id.clone())
             .collect();
+        if ids.is_empty() {
+            ids = events.iter().map(|event| event.id.clone()).collect();
+        }
         if ids.is_empty() {
             return Err(NostrError::NoConnectedRelay);
         }
@@ -486,6 +499,8 @@ fn spawn_relay_worker(
                     } else {
                         let mut disconnect = "连接断开".to_owned();
                         let mut last_notice = None;
+                        let mut pending_auth_id: Option<String> = None;
+                        let mut auth_req_pending = false;
                         let mut retry_iv = tokio::time::interval(Duration::from_secs(1));
                         retry_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut ping_iv = tokio::time::interval(RELAY_PING_INTERVAL);
@@ -555,7 +570,23 @@ fn spawn_relay_worker(
                                             match msg {
                                                 WsMsg::Text(text) => {
                                                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-                                                        if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
+                                                        // NIP-42 AUTH OK 回执：认证通过后立刻重发订阅，避免 auth-required CLOSED 导致永久失联
+                                                        if arr.len() >= 3
+                                                            && arr[0] == "OK"
+                                                            && pending_auth_id
+                                                                .as_deref()
+                                                                .is_some_and(|aid| arr[1].as_str() == Some(aid))
+                                                        {
+                                                            pending_auth_id = None;
+                                                            if arr[2].as_bool() == Some(true) {
+                                                                auth_req_pending = false;
+                                                                let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                                            } else {
+                                                                let reason = arr.get(3).and_then(Value::as_str).unwrap_or("");
+                                                                disconnect = relay_detail("中继认证失败", reason);
+                                                                break;
+                                                            }
+                                                        } else if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
                                                             if last_notice.as_ref() != Some(&issue) {
                                                                 last_notice = Some(issue.clone());
                                                                 update_relay_status(&statuses, &url, true, Some(issue), &on_status);
@@ -565,26 +596,35 @@ fn spawn_relay_worker(
                                                                 let _ = incoming_tx.send(ev);
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "AUTH" {
-                                                            // NIP-42 自动认证（支持 yabu.me / relay.nostr.net 等隐私中继）
+                                                            // NIP-42 自动认证（等待 OK 确认后再重发 REQ）
                                                             if let Some(challenge) = arr[1].as_str() {
                                                                 let tags = vec![
                                                                     vec!["relay".to_string(), url.clone()],
                                                                     vec!["challenge".to_string(), challenge.to_string()],
                                                                 ];
                                                                 if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
+                                                                    let auth_id = auth_ev.id.clone();
                                                                     let auth_wire = json!(["AUTH", auth_ev]).to_string();
                                                                     if write.send(WsMsg::Text(auth_wire.into())).await.is_ok() {
-                                                                        let _ = write.send(WsMsg::Text(build_req().into())).await;
+                                                                        pending_auth_id = Some(auth_id);
                                                                     }
                                                                 }
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "CLOSED" {
                                                             let sub = arr[1].as_str().unwrap_or("");
                                                             let reason = arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
-                                                            // 订阅被中继关闭时重建连接并重新订阅；认证类关闭交给 NIP-42 AUTH 流程处理
-                                                            if sub == "echo_gw" && !reason.to_ascii_lowercase().contains("auth") {
-                                                                disconnect = relay_detail("订阅关闭", reason);
-                                                                break;
+                                                            if sub == "echo_gw" {
+                                                                if reason.to_ascii_lowercase().contains("auth") {
+                                                                    // 若此时无认证在途，说明认证流程未完成或失败，主动重连触发新 challenge
+                                                                    if pending_auth_id.is_none() && auth_req_pending {
+                                                                        disconnect = relay_detail("订阅需要认证", reason);
+                                                                        break;
+                                                                    }
+                                                                    auth_req_pending = true;
+                                                                } else {
+                                                                    disconnect = relay_detail("订阅关闭", reason);
+                                                                    break;
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -610,6 +650,7 @@ fn spawn_relay_worker(
                                 }
                             }
                         }
+                        receipts.fail_all(&url, &disconnect);
                         update_relay_status(
                             &statuses,
                             &url,

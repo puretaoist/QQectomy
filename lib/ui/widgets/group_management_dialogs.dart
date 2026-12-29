@@ -11,33 +11,37 @@ Future<void> showRenameGroupDialog(
   EchoConversation conv,
 ) async {
   final ctl = TextEditingController(text: conv.title);
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (dlgCtx) => AlertDialog(
-      title: const Text('修改群名称（仅群主）'),
-      content: TextField(
-        controller: ctl,
-        autofocus: true,
-        decoration: const InputDecoration(labelText: '新群名称'),
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => Navigator.pop(dlgCtx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(dlgCtx, true),
-          child: const Text('保存并签名广播'),
-        ),
-      ],
-    ),
-  );
-  if (ok != true || !context.mounted) return;
-  final messenger = ScaffoldMessenger.of(context);
   try {
-    await ctrl.renameGroup(conv.id, ctl.text);
-  } on Object catch (e) {
-    messenger.showSnackBar(SnackBar(content: Text('$e')));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        title: const Text('修改群名称（仅群主）'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '新群名称'),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dlgCtx, true),
+            child: const Text('保存并签名广播'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ctrl.renameGroup(conv.id, ctl.text);
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    }
+  } finally {
+    ctl.dispose();
   }
 }
 

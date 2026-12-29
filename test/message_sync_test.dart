@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/ffi/cmd.dart';
@@ -25,6 +27,110 @@ Map<String, dynamic> _msg(
     };
 
 void main() {
+  testWidgets('切换账号后忽略上一账号的在途列表查询', (tester) async {
+    final client = ChatFixture();
+    final controller = EchoController(client);
+    await controller.bootstrap('/tmp/account-resume');
+    final slow = Completer<List<Map<String, dynamic>>>();
+    client.handlers[Cmd.listConversations] = (_) => slow.future;
+    final sync = controller.resumeSync();
+    await tester.pump();
+    client.handlers[Cmd.switchAccount] = (args) {
+      client.identity['pubkey_hex'] = args['pubkey_hex'];
+      return client.identity;
+    };
+    client.handlers[Cmd.listConversations] = (_) => [
+          {'id': 'dm:new', 'title': 'New'},
+        ];
+    await controller.switchAccount('22' * 32);
+    slow.complete([
+      {'id': 'dm:old', 'title': 'Old'}
+    ]);
+    await sync;
+    expect(controller.conversations.single.id, 'dm:new');
+    controller.dispose();
+  });
+
+  testWidgets('并发补收只做一次，旧查询返回时保留实时消息和新回执', (tester) async {
+    final client = ChatFixture();
+    const cid = 'dm:alice';
+    client.conversations.add({'id': cid, 'title': 'Alice'});
+    final initial = _msg('sent', cid, 1, '发送', outgoing: true);
+    client.messages.add(initial);
+    client.handlers[Cmd.listRelays] = (_) => [
+          {'url': 'wss://one.example.org', 'enabled': true, 'connected': false},
+        ];
+    client.handlers[Cmd.getEmailConfig] = (_) => {'enabled': true};
+    client.handlers[Cmd.reconnectRelays] = (_) => throw StateError('offline');
+    client.handlers[Cmd.syncEmailNow] = (_) => {'ok': true};
+    final controller = EchoController(client);
+    await controller.bootstrap('/tmp/foreground');
+    controller.setPrimaryConversation(cid);
+    controller.updateConversationVisibility(
+      conversationId: cid,
+      appInForeground: true,
+      atBottom: true,
+    );
+    await controller.openConversation(cid);
+    final slow = Completer<List<Map<String, dynamic>>>();
+    client.handlers[Cmd.listMessages] = (_) => slow.future;
+    final first = controller.resumeSync();
+    final second = controller.resumeSync();
+    await tester.pump();
+    client.events.addAll([
+      {'type': 'new_message', 'message': _msg('new', cid, 2, '?')},
+      {
+        'type': 'message_updated',
+        'message': {...initial, 'status': 'delivered'}
+      },
+    ]);
+    await tester.pump(const Duration(milliseconds: 450));
+    slow.complete([initial]);
+    await tester.pump();
+    await Future.wait([first, second]);
+    final window = controller.messagesOf(cid);
+    expect(window.map((m) => m.id), ['sent', 'new']);
+    expect(window.first.status.name, 'delivered');
+    expect(
+        client.calls.where((c) => c.cmd == Cmd.reconnectRelays), hasLength(1));
+    expect(client.calls.where((c) => c.cmd == Cmd.syncEmailNow), hasLength(1));
+    controller.dispose();
+  });
+
+  testWidgets('迟到的会话快照不会恢复已读角标', (tester) async {
+    final client = ChatFixture();
+    const cid = 'dm:alice';
+    final unread = <String, dynamic>{
+      'id': cid,
+      'title': 'Alice',
+      'last_time': 10,
+      'unread_count': 1,
+    };
+    client.conversations.add(unread);
+    client.messages.add(_msg('m1', cid, 10, '?'));
+    final controller = EchoController(client);
+    await controller.bootstrap('/tmp/old-snapshot');
+    controller.setPrimaryConversation(cid);
+    await controller.openConversation(cid);
+    final slow = Completer<List<Map<String, dynamic>>>();
+    client.handlers[Cmd.listConversations] = (_) => slow.future;
+    client.events.add({'type': 'conversation_updated', 'conversation': unread});
+    await tester.pump(const Duration(milliseconds: 450));
+    controller.updateConversationVisibility(
+      conversationId: cid,
+      appInForeground: true,
+      atBottom: true,
+      renderedMessageId: 'm1',
+    );
+    await tester.pump();
+    expect(controller.conversations.single.unreadCount, 0);
+    slow.complete([unread]);
+    client.handlers[Cmd.listConversations] = (_) => client.conversations;
+    await tester.pump();
+    expect(controller.conversations.single.unreadCount, 0);
+    controller.dispose();
+  });
+
   testWidgets('同秒分页与并发新消息、回执合并', (tester) async {
     final client = ChatFixture();
     final cid = 'dm:alice';

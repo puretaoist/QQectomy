@@ -68,7 +68,10 @@ impl Receipts {
         }
         let issue = super::relay_issue(frame)?;
         let reason = frame.get(3).and_then(Value::as_str).unwrap_or("");
-        if !pending.retried && (reason.starts_with("rate-limited:") || reason.starts_with("error:"))
+        if !pending.retried
+            && (reason.starts_with("rate-limited:")
+                || reason.starts_with("error:")
+                || reason.starts_with("auth-required:"))
         {
             if !pending.rejected {
                 pending.rejected = true;
@@ -87,6 +90,15 @@ impl Receipts {
         if let Some(pending) = self.0.get_mut(id) {
             pending.retried = true;
             pending.due = now + WAIT;
+        }
+    }
+
+    /// 中继断线或写入失败时，立刻向所有在途 Batch 上报失败，避免卡满 120s 超时。
+    pub(super) fn fail_all(&mut self, relay: &str, reason: &str) {
+        for (id, pending) in self.0.drain() {
+            if let Some(batch) = &pending.event.batch {
+                batch.record(relay, &id, Err(reason.to_owned()));
+            }
         }
     }
 

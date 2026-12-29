@@ -1,9 +1,43 @@
 part of 'echo_controller.dart';
 
 mixin _EchoEvents on _EchoAccounts {
+  int _compareConversations(EchoConversation a, EchoConversation b) {
+    final time = b.lastTime.compareTo(a.lastTime);
+    return time != 0 ? time : a.id.compareTo(b.id);
+  }
+
+  Future<void> _refreshConversations() async {
+    final generation = _accountGeneration;
+    final revision = ++_conversationRevision;
+    final raw = (await client.command(Cmd.listConversations)) as List<dynamic>;
+    if (_disposed || generation != _accountGeneration) return;
+    if (revision != _conversationRevision) {
+      _conversationSyncPending = true;
+      return;
+    }
+    conversations = raw
+        .map((e) => EchoConversation.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false)
+      ..sort(_compareConversations);
+    _conversationSyncPending = false;
+  }
+
+  Future<void> _refreshVisibleWindow() async {
+    final cid = _visibleConversationId;
+    if (cid == null || !_appInForeground || appLocked) return;
+    if (!_listAtBottom) {
+      _tailDropped.add(cid);
+      return;
+    }
+    await refreshLatestMessages(cid);
+  }
+
   @override
   Future<void> _reloadCoreState() async {
+    final generation = _accountGeneration;
+    bool stale() => _disposed || generation != _accountGeneration;
     final idRaw = await client.command(Cmd.getIdentity);
+    if (stale()) return;
     identity = EchoIdentity.fromJson(idRaw as Map<String, dynamic>);
     vaultMode = identity!.vaultMode;
     vaultNotice = identity!.vaultNotice;
@@ -14,6 +48,7 @@ mixin _EchoEvents on _EchoAccounts {
 
     final accRaw =
         (await client.command(Cmd.listAccounts)) as Map<String, dynamic>;
+    if (stale()) return;
     final rawList = (accRaw['accounts'] as List<dynamic>?) ?? const <dynamic>[];
     accounts = rawList
         .whereType<Map<String, dynamic>>()
@@ -29,35 +64,40 @@ mixin _EchoEvents on _EchoAccounts {
       appLockEnabled = accRaw['app_lock_enabled'] as bool;
     }
 
-    final convRaw =
-        (await client.command(Cmd.listConversations)) as List<dynamic>;
-    conversations = convRaw
-        .map((e) => EchoConversation.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    await _refreshConversations();
+    if (stale()) return;
 
     final contactRaw =
         (await client.command(Cmd.listContacts)) as List<dynamic>;
+    if (stale()) return;
     contacts = contactRaw
         .map((e) => EchoContact.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
 
     final relayRaw = (await client.command(Cmd.listRelays)) as List<dynamic>;
+    if (stale()) return;
     relays = relayRaw
         .map((e) => EchoRelayStatus.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
 
     final proxyRaw = await client.command(Cmd.getNostrProxy);
+    if (stale()) return;
     nostrProxy = ((proxyRaw as Map<String, dynamic>)['proxy'] ?? '').toString();
 
     final p2pRaw = await client.command(Cmd.getP2pStatus);
+    if (stale()) return;
     p2pStatus = EchoP2pStatus.fromJson(p2pRaw as Map<String, dynamic>);
 
     final emailRaw = await client.command(Cmd.getEmailConfig);
+    if (stale()) return;
     emailConfig = EchoEmailConfig.fromJson(emailRaw as Map<String, dynamic>);
     emailNote = emailConfig.enabled ? '${emailConfig.email} 等待同步' : '未启用';
 
     final statsRaw = await client.command(Cmd.getStorageStats);
+    if (stale()) return;
     storageStats = EchoStorageStats.fromJson(statsRaw as Map<String, dynamic>);
+    await refreshStickers(notify: false);
+    if (stale()) return;
     unawaited(_requestMissingAvatars());
   }
 
@@ -71,39 +111,59 @@ mixin _EchoEvents on _EchoAccounts {
     try {
       do {
         _drainAgain = false;
-        final account = identity?.pubkeyHex;
-        final events = await client.pollEvents();
-        if (_disposed || identity?.pubkeyHex != account) continue;
+        final generation = _accountGeneration;
+        final List<CoreArgs> events;
+        try {
+          events = await client.pollEvents();
+        } on Object {
+          _conversationSyncPending = true;
+          return;
+        }
+        if (_disposed || _accountGeneration != generation) continue;
+        final switched = events.lastIndexWhere(
+          (ev) => ev['type'] == 'account_switched',
+        );
+        if (switched >= 0 &&
+            events[switched]['pubkey_hex'] != identity?.pubkeyHex) {
+          try {
+            await _reloadAccount();
+          } on Object {
+            _conversationSyncPending = true;
+            return;
+          }
+          _drainAgain = true;
+          continue;
+        }
         var dirty = false;
         var reloadAll = false;
         var contactsDirty = false;
         var avatarsDirty = false;
-        final touched = <String>{};
-        outerLoop:
-        for (final ev in events) {
+        var stickersDirty = false;
+        var syncConversations = _conversationSyncPending || switched >= 0;
+        final previews = <EchoMessage>[];
+        for (final ev in events.skip(switched + 1)) {
           try {
             switch (ev['type']) {
               case 'new_message':
                 final msg = EchoMessage.fromJson(
                   ev['message'] as Map<String, dynamic>,
                 );
-                _insertMessageInMemory(msg);
-                touched.add(msg.conversationId);
-                _applyPreview(msg);
+                if (msg.id.isEmpty || msg.conversationId.isEmpty) continue;
+                if (_insertMessageInMemory(msg)) previews.add(msg);
+                if (!msg.outgoing && isStickerFileName(msg.attachmentName)) {
+                  stickersDirty = true;
+                }
+                syncConversations = true;
                 dirty = true;
               case 'message_updated':
                 final msg = EchoMessage.fromJson(
                   ev['message'] as Map<String, dynamic>,
                 );
                 _upsertMessageInMemory(msg);
-                touched.add(msg.conversationId);
                 dirty = true;
               case 'conversation_updated':
-                final conv = EchoConversation.fromJson(
-                  ev['conversation'] as Map<String, dynamic>,
-                );
-                _upsertConversationInMemory(conv, notify: false);
-                touched.add(conv.id);
+                // 事件可能早于最近一次已读。只用它触发校准，避免旧角标闪回。
+                syncConversations = true;
                 avatarsDirty = true;
                 dirty = true;
               case 'contact_updated':
@@ -143,32 +203,40 @@ mixin _EchoEvents on _EchoAccounts {
               case 'queue_overflow':
                 reloadAll = true;
                 dirty = true;
-              case 'account_switched':
-                await _reloadAccount(notify: false);
-                _drainAgain = true;
-                break outerLoop;
             }
           } on Object {
             continue;
           }
         }
+        _applyPreviews(previews);
+        if (stickersDirty && !_disposed) {
+          await refreshStickers(notify: false);
+        }
         if (dirty && !_disposed) notifyListeners();
         if (reloadAll) {
-          await _reloadCoreState();
-          if (!_disposed && identity?.pubkeyHex == account) {
-            for (final cid in _mountedConversationIds.toList()) {
-              await refreshLatestMessages(cid);
-            }
-            if (_disposed || identity?.pubkeyHex != account) return;
-            await _syncVisibleRead();
-            notifyListeners();
+          try {
+            await _reloadCoreState();
+            if (_disposed || generation != _accountGeneration) continue;
+            await _refreshVisibleWindow();
+          } on Object {
+            _conversationSyncPending = true;
           }
         } else {
+          if (syncConversations) {
+            try {
+              await _refreshConversations();
+              if (_disposed || generation != _accountGeneration) continue;
+              dirty = true;
+              await _syncVisibleRead();
+            } on Object {
+              _conversationSyncPending = true;
+            }
+          }
           if (contactsDirty) {
             try {
               final contactRaw =
                   (await client.command(Cmd.listContacts)) as List<dynamic>;
-              if (!_disposed && identity?.pubkeyHex == account) {
+              if (!_disposed && _accountGeneration == generation) {
                 contacts = contactRaw
                     .map((e) => EchoContact.fromJson(e as Map<String, dynamic>))
                     .toList(growable: false);
@@ -177,26 +245,8 @@ mixin _EchoEvents on _EchoAccounts {
               // 下一轮事件或手动刷新可恢复联系人列表。
             }
           }
-          if (touched.isNotEmpty) {
-            try {
-              final convRaw = (await client.command(Cmd.listConversations))
-                  as List<dynamic>;
-              if (!_disposed && identity?.pubkeyHex == account) {
-                for (final item in convRaw) {
-                  final conv = EchoConversation.fromJson(
-                    item as Map<String, dynamic>,
-                  );
-                  if (touched.contains(conv.id)) {
-                    _upsertConversationInMemory(conv, notify: false);
-                  }
-                }
-                await _syncVisibleRead();
-              }
-            } on Object {
-              // 会话快照失败时保留已应用的实时摘要。
-            }
-          }
         }
+        if (_disposed || generation != _accountGeneration) continue;
         if (avatarsDirty || contactsDirty) {
           unawaited(_requestMissingAvatars());
         }
@@ -207,35 +257,42 @@ mixin _EchoEvents on _EchoAccounts {
     }
   }
 
-  void _applyPreview(EchoMessage msg) {
-    final preview =
-        msg.body.isNotEmpty ? msg.body : '[附件] ${msg.attachmentName ?? ''}';
-    for (final conv in conversations) {
-      if (conv.id == msg.conversationId && msg.createdAt >= conv.lastTime) {
-        conversations = conversations
-            .map(
-              (c) => c.id == msg.conversationId
-                  ? c.copyWith(
-                      lastMessage: preview,
-                      lastTime: msg.createdAt,
-                    )
-                  : c,
-            )
-            .toList(growable: false);
-        break;
-      }
+  void _applyPreviews(List<EchoMessage> messages) {
+    if (messages.isEmpty) return;
+    final byId = {for (final conv in conversations) conv.id: conv};
+    for (final msg in messages) {
+      final conv = byId[msg.conversationId];
+      if (conv == null) continue;
+      final latest = msg.createdAt >= conv.lastTime;
+      final preview = stickerPreviewText(msg.body, msg.attachmentName);
+      byId[conv.id] = conv.copyWith(
+        lastMessage: latest ? preview : null,
+        lastTime: latest ? msg.createdAt : null,
+        unreadCount: conv.unreadCount + (msg.outgoing ? 0 : 1),
+      );
     }
+    conversations = byId.values.toList()..sort(_compareConversations);
+    _conversationRevision++;
   }
 
-  void _insertMessageInMemory(EchoMessage msg) {
-    if (_tailDropped.contains(msg.conversationId)) {
-      return;
-    }
-    final existing = _messages[msg.conversationId] ?? const <EchoMessage>[];
-    final list = mergeMessages(existing, <EchoMessage>[msg]);
-    _messages[msg.conversationId] = list.length > kMaxInMemoryMessagesPerChat
+  List<EchoMessage> _latestMessages(
+      List<EchoMessage> base, List<EchoMessage> changes) {
+    final list = mergeMessages(base, changes);
+    return list.length > kMaxInMemoryMessagesPerChat
         ? list.sublist(list.length - kMaxInMemoryMessagesPerChat)
         : list;
+  }
+
+  bool _insertMessageInMemory(EchoMessage msg) {
+    if (!_recentMessageIds.add(msg.id)) return false;
+    if (_recentMessageIds.length > 512) {
+      _recentMessageIds.remove(_recentMessageIds.first);
+    }
+    final existing = _messages[msg.conversationId] ?? const <EchoMessage>[];
+    if (existing.any((m) => m.id == msg.id)) return false;
+    if (_tailDropped.contains(msg.conversationId)) return true;
+    _messages[msg.conversationId] = _latestMessages(existing, [msg]);
+    return true;
   }
 
   void _upsertMessageInMemory(EchoMessage msg) {
@@ -260,7 +317,8 @@ mixin _EchoEvents on _EchoAccounts {
   }) {
     final next = conversations.where((c) => c.id != conv.id).toList();
     next.add(conv);
-    next.sort((a, b) => b.lastTime.compareTo(a.lastTime));
+    next.sort(_compareConversations);
+    _conversationRevision++;
     conversations = next;
     if (notify && !_disposed) notifyListeners();
   }

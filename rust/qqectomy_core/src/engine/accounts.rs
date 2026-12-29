@@ -287,19 +287,55 @@ impl EchoEngine {
         overwrite_existing: Option<bool>,
         switch_immediately: Option<bool>,
     ) -> Result<Value, String> {
-        let summary = {
+        let overwrite = overwrite_existing.unwrap_or(false);
+        let path = Path::new(file_path.trim());
+        let active_pk = self.registry.guard().active_pubkey_hex.clone();
+        let overwriting_active = if overwrite {
+            let reg = self.registry.guard();
+            preview_account_backup(path, &reg)
+                .map(|p| p.pubkey_hex == active_pk)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        // 覆盖当前活跃账号前，先停网并释放其 SQLite 文件句柄（否则 Windows 下 rename 必报文件占用）
+        if overwriting_active {
+            if let Some(old_p2p) = self.p2p_node.guard().take() {
+                old_p2p.shutdown();
+            }
+            if let Some(old_pool) = self.nostr_pool.guard().take() {
+                old_pool.shutdown();
+            }
+            if let Ok(mem_st) = crate::storage::Storage::open_in_memory() {
+                *self.storage.guard() = mem_st;
+            }
+        }
+
+        let import_res = {
             let mut reg = self.registry.guard();
             import_account_backup(
                 &self.root_dir,
                 &self.vault,
                 &mut reg,
-                Path::new(file_path.trim()),
+                path,
                 &passphrase,
-                overwrite_existing.unwrap_or(false),
+                overwrite,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
         };
-        if switch_immediately.unwrap_or(true) {
+
+        let summary = match import_res {
+            Ok(s) => s,
+            Err(e) => {
+                if overwriting_active {
+                    let _ = self.switch_active_account(&active_pk);
+                }
+                return Err(e);
+            }
+        };
+
+        if overwriting_active || switch_immediately.unwrap_or(true) {
             let id = self.switch_active_account(&summary.pubkey_hex)?;
             Ok(serde_json::to_value(id).unwrap())
         } else {

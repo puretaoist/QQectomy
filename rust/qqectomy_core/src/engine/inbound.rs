@@ -16,7 +16,7 @@ use base64::Engine;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-fn acknowledge_received(
+pub(super) fn acknowledge_received(
     storage: &Mutex<Storage>,
     keys: &EchoKeyPair,
     pool: &Arc<Mutex<Option<NostrPool>>>,
@@ -54,6 +54,7 @@ impl EchoEngine {
         let events = self.events.clone();
         let p2p_node = self.p2p_node.clone();
         let pool = self.nostr_pool.clone();
+        let root_dir = self.root_dir.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
             while let Some(wrap) = rx.recv().await {
@@ -62,15 +63,49 @@ impl EchoEngine {
                     continue;
                 };
                 let my_pk = kp.pubkey_hex();
+                let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
                 let outgoing = dec.sender_pubkey == my_pk;
 
-                // 1. P2P 加密信令控制包（不落库、不进聊天流）
+                // 1. P2P 加密信令控制包（仅放行未拉黑的联系人或同群成员，防陌生人/黑名单探测 IP）
                 if let Some(raw_sig) = dec.content.strip_prefix(P2P_SIGNAL_PREFIX) {
                     if !outgoing {
                         if let Ok(env) = serde_json::from_str::<P2pSignalEnvelope>(raw_sig) {
-                            let node_opt = p2p_node.guard().clone();
-                            if let Some(node) = node_opt {
-                                node.handle_signal(dec.sender_pubkey, env);
+                            let allowed = {
+                                let st = storage.guard();
+                                if st.media_dir() != expected_media.as_path() {
+                                    false
+                                } else if st
+                                    .is_blocked_sender(Some(&dec.sender_pubkey), None)
+                                    .unwrap_or(false)
+                                {
+                                    false
+                                } else {
+                                    let is_contact = st
+                                        .find_contact_by_pubkey(&dec.sender_pubkey)
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                                    let in_shared_group = is_contact
+                                        || st
+                                            .list_conversations()
+                                            .unwrap_or_default()
+                                            .iter()
+                                            .any(|g| {
+                                                g.kind == ConversationKind::Group
+                                                    && g.request_state == "accepted"
+                                                    && !g.left_or_removed
+                                                    && g.members
+                                                        .iter()
+                                                        .any(|m| m == &dec.sender_pubkey)
+                                            });
+                                    is_contact || in_shared_group
+                                }
+                            };
+                            if allowed {
+                                let node_opt = p2p_node.guard().clone();
+                                if let Some(node) = node_opt {
+                                    node.handle_signal(dec.sender_pubkey, env);
+                                }
                             }
                         }
                     }
@@ -80,6 +115,9 @@ impl EchoEngine {
                 // 1.5 无服务器社交控制协议（好友邀请/资料更新/签名群控）
                 if let Some(raw_ctrl) = dec.content.strip_prefix(SOCIAL_CTRL_PREFIX) {
                     if !outgoing {
+                        if storage.guard().media_dir() != expected_media.as_path() {
+                            continue;
+                        }
                         if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
                             avatars.receive(
                                 &storage,
@@ -94,7 +132,7 @@ impl EchoEngine {
                     continue;
                 }
 
-                // 2. 解包小内容加密内嵌（<= 28KB）或大文件加密 manifest
+                // 2. 解包小内容加密内嵌（<= 28KB）或大文件加密 manifest（畸形前缀直接丢弃，不把原始协议 JSON 落库）
                 let mut parsed_body = dec.content.clone();
                 let mut inline_media: Option<(ContentDescriptor, Vec<u8>)> = None;
                 let mut manifest_only: Option<NostrFileManifest> = None;
@@ -104,28 +142,41 @@ impl EchoEngine {
                     .unwrap_or_else(|| dec.rumor_id.clone());
 
                 if let Some(raw_media) = dec.content.strip_prefix(NOSTR_SMALL_MEDIA_PREFIX) {
-                    if let Ok(im) = serde_json::from_str::<NostrInlineMedia>(raw_media) {
-                        if let Ok(bytes) = B64.decode(&im.data_b64) {
-                            if sha256_hex(&bytes) == im.descriptor.sha256 {
-                                unified_mid = im.message_id;
-                                parsed_body = im.body;
-                                inline_media = Some((im.descriptor, bytes));
-                            }
-                        }
+                    let Ok(im) = serde_json::from_str::<NostrInlineMedia>(raw_media) else {
+                        continue;
+                    };
+                    let Ok(bytes) = B64.decode(&im.data_b64) else {
+                        continue;
+                    };
+                    if !crate::social::valid_avatar_sha256(&im.descriptor.sha256)
+                        || sha256_hex(&bytes) != im.descriptor.sha256
+                        || bytes.len() as u64 != im.descriptor.size
+                    {
+                        continue;
                     }
+                    unified_mid = im.message_id;
+                    parsed_body = im.body;
+                    inline_media = Some((im.descriptor, bytes));
                 } else if let Some(raw_mf) = dec.content.strip_prefix(NOSTR_FILE_MANIFEST_PREFIX) {
-                    if let Ok(mf) = serde_json::from_str::<NostrFileManifest>(raw_mf) {
-                        unified_mid = mf.message_id.clone();
-                        parsed_body = if mf.body.is_empty() {
-                            format!(
-                                "[文件清单] {}（{}B，经 {} 投递）",
-                                mf.descriptor.file_name, mf.descriptor.size, mf.delivered_via
-                            )
-                        } else {
-                            mf.body.clone()
-                        };
-                        manifest_only = Some(mf);
+                    let Ok(mf) = serde_json::from_str::<NostrFileManifest>(raw_mf) else {
+                        continue;
+                    };
+                    if !crate::social::valid_avatar_sha256(&mf.descriptor.sha256)
+                        || mf.descriptor.size == 0
+                        || mf.descriptor.size > 256 * 1024 * 1024
+                    {
+                        continue;
                     }
+                    unified_mid = mf.message_id.clone();
+                    parsed_body = if mf.body.is_empty() {
+                        format!(
+                            "[文件清单] {}（{}B，经 {} 投递）",
+                            mf.descriptor.file_name, mf.descriptor.size, mf.delivered_via
+                        )
+                    } else {
+                        mf.body.clone()
+                    };
+                    manifest_only = Some(mf);
                 }
 
                 let complete_payload = !dec.content.starts_with(NOSTR_FILE_MANIFEST_PREFIX)
@@ -166,6 +217,9 @@ impl EchoEngine {
 
                 let inserted = {
                     let st = storage.guard();
+                    if st.media_dir() != expected_media.as_path() {
+                        continue;
+                    }
                     if !outgoing
                         && st
                             .is_blocked_sender(Some(&dec.sender_pubkey), None)
@@ -251,13 +305,18 @@ impl EchoEngine {
                             && mf.descriptor.size > 0
                             && mf.descriptor.size <= 256 * 1024 * 1024
                         {
-                            let _ = st.record_attachment_manifest(
-                                &mf.message_id,
-                                &conv_id,
-                                &dec.sender_pubkey,
-                                &mf.descriptor.sha256,
-                                mf.descriptor.size,
-                            );
+                            let accepted = st
+                                .record_attachment_manifest(
+                                    &mf.message_id,
+                                    &conv_id,
+                                    &dec.sender_pubkey,
+                                    &mf.descriptor.sha256,
+                                    mf.descriptor.size,
+                                )
+                                .unwrap_or(false);
+                            if !accepted {
+                                continue;
+                            }
                         }
                         (
                             Some(mf.descriptor.file_name.clone()),
@@ -289,27 +348,32 @@ impl EchoEngine {
                     };
                     let inserted_id = msg.id.clone();
                     let is_manifest = manifest_only.is_some();
-                    match st.insert_message(&msg) {
-                        Ok(true) => match st.complete_from_manifest(&inserted_id).ok().flatten() {
-                            Some(updated) => {
-                                Some((false, updated, st.get_conversation(&conv_id).ok().flatten()))
-                            }
-                            None => {
-                                Some((false, msg, st.get_conversation(&conv_id).ok().flatten()))
-                            }
-                        },
-                        Ok(false) if is_manifest => {
-                            match st.complete_from_manifest(&inserted_id).ok().flatten() {
-                                Some(updated) => Some((
-                                    true,
-                                    updated,
-                                    st.get_conversation(&conv_id).ok().flatten(),
-                                )),
-                                None => continue,
-                            }
-                        }
-                        Ok(false) => continue,
+                    let had_missing_file = st
+                        .message_by_id(&inserted_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| {
+                            m.attachment_name.is_some() && m.attachment_path.is_none()
+                        });
+                    let newly_inserted = match st.insert_message(&msg) {
+                        Ok(inserted) => inserted,
                         Err(_) => continue,
+                    };
+                    let completed_now = st.complete_from_manifest(&inserted_id).ok().flatten();
+                    match (newly_inserted, completed_now) {
+                        (true, Some(updated)) => {
+                            super::stickers::auto_save_from_message(&st, &updated);
+                            Some((false, updated, st.get_conversation(&conv_id).ok().flatten()))
+                        }
+                        (true, None) => {
+                            super::stickers::auto_save_from_message(&st, &msg);
+                            Some((false, msg, st.get_conversation(&conv_id).ok().flatten()))
+                        }
+                        (false, Some(updated)) if is_manifest || had_missing_file => {
+                            super::stickers::auto_save_from_message(&st, &updated);
+                            Some((true, updated, st.get_conversation(&conv_id).ok().flatten()))
+                        }
+                        (false, _) => continue,
                     }
                 };
 
@@ -429,6 +493,13 @@ impl EchoEngine {
                                             && g.members.iter().any(|m| m == &peer_pubkey) => {}
                                     _ => continue,
                                 }
+                            } else if st
+                                .get_conversation(&conv_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|ex| ex.request_state == "rejected")
+                            {
+                                continue;
                             }
                             if st.get_conversation(&conv_id).ok().flatten().is_none() {
                                 let known = st.find_contact_by_pubkey(&peer_pubkey).ok().flatten();
@@ -494,17 +565,10 @@ impl EchoEngine {
                             final_path,
                             stored_file_name,
                         } => {
-                            let _ = st.register_verified_media_file(
-                                &offer.descriptor.sha256,
-                                &stored_file_name,
-                                offer.descriptor.size,
-                                offer.created_at,
-                            );
-                            let attachment_path = st
-                                .find_media_by_sha256(&offer.descriptor.sha256)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(final_path);
+                            // 切号防串库：若文件落盘目录不属于当前活跃账号，直接丢弃
+                            if final_path.parent() != Some(st.media_dir()) {
+                                continue;
+                            }
                             let (conv_id, conv_kind, title) = if let Some(ref gid) = offer.group_id
                             {
                                 (
@@ -540,7 +604,25 @@ impl EchoEngine {
                                             && g.members.iter().any(|m| m == &peer_pubkey) => {}
                                     _ => continue,
                                 }
+                            } else if st
+                                .get_conversation(&conv_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|ex| ex.request_state == "rejected")
+                            {
+                                continue;
                             }
+                            let _ = st.register_verified_media_file(
+                                &offer.descriptor.sha256,
+                                &stored_file_name,
+                                offer.descriptor.size,
+                                offer.created_at,
+                            );
+                            let attachment_path = st
+                                .find_media_by_sha256(&offer.descriptor.sha256)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(final_path);
                             if st.get_conversation(&conv_id).ok().flatten().is_none() {
                                 let known = st.find_contact_by_pubkey(&peer_pubkey).ok().flatten();
                                 let _ = st.upsert_conversation(&Conversation {
@@ -597,7 +679,10 @@ impl EchoEngine {
                                 fallback_reason: None,
                             };
                             match st.insert_message(&m) {
-                                Ok(true) => Some((m, st.get_conversation(&conv_id).ok().flatten())),
+                                Ok(true) => {
+                                    super::stickers::auto_save_from_message(&st, &m);
+                                    Some((m, st.get_conversation(&conv_id).ok().flatten()))
+                                }
                                 _ => None,
                             }
                         }

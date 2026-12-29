@@ -96,6 +96,16 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    pub fn cancel_outbox_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<usize, StorageError> {
+        Ok(self.conn.execute(
+            "DELETE FROM outbox_tasks WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?)
+    }
 }
 
 fn now_unix() -> i64 {

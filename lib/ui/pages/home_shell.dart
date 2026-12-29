@@ -5,6 +5,8 @@
 /// - 窄屏右滑推入 ChatPane + ≥600dp 平板/Windows 桌面双栏常驻分栏
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -34,7 +36,8 @@ class HomeShell extends ConsumerStatefulWidget {
   ConsumerState<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends ConsumerState<HomeShell> {
+class _HomeShellState extends ConsumerState<HomeShell>
+    with WidgetsBindingObserver {
   int _tab = 0;
   String? _selectedConversationId;
   bool _searchOpen = false;
@@ -46,7 +49,21 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   Future<List<EchoMessage>>? _msgSearchFuture;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(ref.read(echoControllerProvider).resumeSync());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pageCtl.dispose();
     _chatsScroll.dispose();
     _searchCtl.dispose();
@@ -146,17 +163,6 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     });
   }
 
-  Future<void> _onRefresh(EchoController ctrl) async {
-    if (ctrl.connectedRelayCount == 0 && ctrl.enabledRelayCount > 0) {
-      await ctrl.reconnectRelays();
-    }
-    if (ctrl.emailConfig.enabled) {
-      try {
-        await ctrl.syncEmailNow();
-      } on Object catch (_) {}
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     applyThemePalette(ref);
@@ -167,7 +173,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     final listBottomReserve = MainTabBar.wrapperHeight + bottomInset + 8;
 
-    final unreadTotal = ctrl.conversations.fold<int>(
+    final unreadTotal = ctrl.acceptedConversations.fold<int>(
       0,
       (sum, c) => sum + ((!c.muted && c.unreadCount > 0) ? c.unreadCount : 0),
     );
@@ -253,6 +259,21 @@ class _HomeShellState extends ConsumerState<HomeShell> {
       ],
     );
 
+    // 若当前打开的会话已被删除（例如删联系人同时清空记录），自动清理选中态避免残留孤儿 ChatPane
+    final selectedExists = _selectedConversationId != null &&
+        (!ctrl.initialized ||
+            ctrl.conversations.any((c) => c.id == _selectedConversationId));
+    if (_selectedConversationId != null && !selectedExists) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (_selectedConversationId != null &&
+            ctrl.conversations.every((c) => c.id != _selectedConversationId)) {
+          setState(() => _selectedConversationId = null);
+        }
+      });
+    }
+    final activeConversationId = selectedExists ? _selectedConversationId : null;
+
     if (wide) {
       final sidebarWidth = AppBreakpoints.sidebarWidthFor(size.width);
       final showBar = !_searchOpen;
@@ -289,13 +310,13 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                 ),
                 Container(width: 1, color: TelegramColors.divider),
                 Expanded(
-                  child: _selectedConversationId == null
+                  child: activeConversationId == null
                       ? _WideChatPlaceholder(
                           onAdd: () => _showNewChatSheet(context, ctrl),
                         )
                       : ChatPane(
-                          key: ValueKey<String>(_selectedConversationId!),
-                          conversationId: _selectedConversationId!,
+                          key: ValueKey<String>(activeConversationId),
+                          conversationId: activeConversationId,
                         ),
                 ),
               ],
@@ -306,7 +327,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
     }
 
     // 窄屏：左栏常驻保活，打开会话时右滑推入 ChatPane，同时底栏平滑退场
-    final inChat = _tab == 0 && _selectedConversationId != null;
+    final inChat = _tab == 0 && activeConversationId != null;
     final showBar = !inChat && !_searchOpen;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -480,7 +501,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
             Container(height: 0.7, color: TelegramColors.divider),
           Expanded(
             child: RefreshIndicator(
-              onRefresh: () => _onRefresh(ctrl),
+              onRefresh: ctrl.resumeSync,
               color: TelegramColors.accent,
               backgroundColor: TelegramColors.bgHeader,
               child: acceptedConvs.isEmpty && pendingReqs.isEmpty && q.isEmpty

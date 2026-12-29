@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,12 +11,130 @@ import 'package:qqectomy/ui/pages/chat_pane.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
 import 'package:qqectomy/ui/pages/my_profile_page.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
+import 'package:qqectomy/ui/widgets/conversation_row.dart';
+import 'package:qqectomy/ui/widgets/main_tab_bar.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
+import 'package:qqectomy/ui/widgets/message_requests_banner.dart';
 import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
 
 import 'chat_fixture.dart';
 
+Future<EchoController> _mountHome(
+    WidgetTester tester, ChatFixture client) async {
+  final controller = EchoController(client);
+  await controller.bootstrap('/tmp/home-sync');
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        echoCoreClientProvider.overrideWithValue(client),
+        echoControllerProvider.overrideWith((_) => controller),
+      ],
+      child: MaterialApp(
+        theme: buildTelegramTheme(palette: TelegramPalette.dark),
+        home: const HomeShell(),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return controller;
+}
+
 void main() {
+  testWidgets('首页先展示问号、排序和角标，迟到的旧快照和重复消息不回滚', (tester) async {
+    final client = ChatFixture();
+    final alice = <String, dynamic>{
+      'id': 'dm:alice',
+      'kind': 'direct',
+      'title': 'Alice',
+      'last_time': 1,
+    };
+    client.conversations.addAll([
+      {'id': 'dm:bob', 'title': 'Bob', 'last_time': 2},
+      alice,
+    ]);
+    final controller = await _mountHome(tester, client);
+    final rows = find.byType(ConversationRow);
+    void checkPreview() {
+      expect(tester.widget<ConversationRow>(rows.first).conversation.id,
+          'dm:alice');
+      expect(find.descendant(of: rows.first, matching: find.text('?')),
+          findsOneWidget);
+      expect(find.descendant(of: rows.first, matching: find.text('1')),
+          findsOneWidget);
+      expect(tester.widget<MainTabBar>(find.byType(MainTabBar)).unreadTotal, 1);
+    }
+
+    final slow = Completer<List<Map<String, dynamic>>>();
+    client.handlers[Cmd.listConversations] = (_) => slow.future;
+    final message = <String, dynamic>{
+      'id': 'q1',
+      'conversation_id': 'dm:alice',
+      'created_at': 10,
+      'body': '?',
+      'outgoing': false,
+    };
+    final event = {'type': 'new_message', 'message': message};
+    client.messages.add(message);
+    client.events.addAll([event, event]);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    checkPreview();
+    client.conversations[1] = {
+      ...alice,
+      'last_time': 10,
+      'last_message': '?',
+      'unread_count': 1,
+    };
+    client.handlers[Cmd.listConversations] = (_) => client.conversations;
+    slow.complete(client.conversations);
+    await tester.pump();
+    final stale = {'type': 'conversation_updated', 'conversation': alice};
+    client.events.addAll([stale, event, stale]);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    checkPreview();
+    expect(controller.messagesOf('dm:alice'), hasLength(1));
+    final own = {...message, 'id': 'q2', 'outgoing': true, 'body': '收到'};
+    client.messages.add(own);
+    client.conversations[1] = {
+      ...client.conversations[1],
+      'last_message': '收到'
+    };
+    client.events.addAll([
+      {'type': 'new_message', 'message': own},
+      {'type': 'conversation_updated', 'conversation': client.conversations[1]},
+    ]);
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(find.descendant(of: rows.first, matching: find.text('收到')),
+        findsOneWidget);
+    expect(tester.widget<MainTabBar>(find.byType(MainTabBar)).unreadTotal, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('首页恢复前台刷新列表，静音和消息请求不计入底栏', (tester) async {
+    final client = ChatFixture();
+    await _mountHome(tester, client);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    client.conversations.addAll([
+      {'id': 'dm:quiet', 'title': 'Quiet', 'muted': true, 'unread_count': 4},
+      {
+        'id': 'dm:pending',
+        'title': 'Request',
+        'request_state': 'pending_in',
+        'unread_count': 3
+      },
+      {'id': 'dm:alice', 'title': 'Alice', 'unread_count': 2, 'last_time': 8},
+    ]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(MessageRequestsBanner), findsOneWidget);
+    expect(find.byType(ConversationRow), findsNWidgets(2));
+    expect(tester.widget<MainTabBar>(find.byType(MainTabBar)).unreadTotal, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   test('classifyMediaKind 正确区分图片/视频/语音/通用附件', () {
     expect(classifyMediaKind('photo.webp'), MediaKind.image);
     expect(classifyMediaKind('clip.mkv'), MediaKind.video);
@@ -85,7 +205,8 @@ void main() {
     expect(find.text('你好，Nostr 主力通道'), findsOneWidget);
 
     final composer = find.byType(TgChatInputBar);
-    final field = find.descendant(of: composer, matching: find.byType(TextField));
+    final field =
+        find.descendant(of: composer, matching: find.byType(TextField));
     final lastMessage = find.descendant(
       of: find.byType(ChatPane),
       matching: find.text('大文件通过 QQ 邮箱兜底'),
@@ -174,8 +295,9 @@ void main() {
     final first = Map<String, dynamic>.of(fakeClient.identity);
     fakeClient.handlers[Cmd.createAccount] = (args) {
       fakeClient.identity.addAll({...args, 'pubkey_hex': '22' * 32});
-      fakeClient.handlers[Cmd.listAccounts] =
-          (_) => {'accounts': [first, fakeClient.identity]};
+      fakeClient.handlers[Cmd.listAccounts] = (_) => {
+            'accounts': [first, fakeClient.identity]
+          };
     };
     fakeClient.handlers[Cmd.switchAccount] =
         (args) => fakeClient.identity.addAll(first);
@@ -230,9 +352,9 @@ void main() {
       Cmd.leaveGroup: (_) => throw const EchoCoreException('群主不能退群'),
       Cmd.disbandGroup: (_) => group['left_or_removed'] = true,
       Cmd.updateContact: (args) => fakeClient.contacts.single.addAll({
-        'name': args['local_alias'],
-        'favorite': args['favorite'],
-      }),
+            'name': args['local_alias'],
+            'favorite': args['favorite'],
+          }),
     });
     final grp = await ctrl.createGroupChat(
       title: '测试小群',
@@ -261,7 +383,8 @@ void main() {
     );
 
     final alice = ctrl.contacts.firstWhere((c) => c.id == conv.id);
-    await ctrl.updateContact(id: alice.id, localAlias: 'Alice 备注', favorite: true);
+    await ctrl.updateContact(
+        id: alice.id, localAlias: 'Alice 备注', favorite: true);
     final aliceAfter = ctrl.contacts.firstWhere((c) => c.id == conv.id);
     expect(aliceAfter.name, 'Alice 备注');
     expect(aliceAfter.favorite, isTrue);

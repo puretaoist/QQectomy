@@ -47,28 +47,169 @@ class MessageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final outgoing = message.outgoing;
     final bg = outgoing ? TelegramColors.bubbleOut : TelegramColors.bubbleIn;
-    final fg = outgoing
-        ? TelegramColors.bubbleOutText
-        : TelegramColors.bubbleInText;
-    final metaColor = outgoing
-        ? TelegramColors.bubbleOutTime
-        : TelegramColors.bubbleInTime;
+    final fg =
+        outgoing ? TelegramColors.bubbleOutText : TelegramColors.bubbleInText;
+    final metaColor =
+        outgoing ? TelegramColors.bubbleOutTime : TelegramColors.bubbleInTime;
 
     final maxW = math.min(
       MediaQuery.sizeOf(context).width * 0.78,
       AppBreakpoints.bubbleMaxWidth,
     );
-
+    final sticker = isStickerFileName(message.attachmentName);
+    final stickerPath = message.attachmentPath;
     final timeStr = _fmtTime(message.createdAt, withSeconds: timeWithSeconds);
     final showStatus = outgoing &&
         !message.isTryingP2p &&
         message.status != MessageStatus.failed;
+    if (sticker &&
+        stickerPath != null &&
+        stickerPath.isNotEmpty &&
+        File(stickerPath).existsSync()) {
+      final stickerMeta = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (message.status == MessageStatus.failed)
+            Icon(Icons.error_outline,
+                size: 11.5,
+                color: TelegramColors.danger,
+                semanticLabel: '发送失败')
+          else if (message.isTryingP2p)
+            const SizedBox.square(
+              dimension: 11.5,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.5,
+                color: Colors.grey,
+                semanticsLabel: '正在尝试 P2P 直连',
+              ),
+            )
+          else
+            Icon(
+              switch (message.transport) {
+                TransportKind.p2p => Icons.swap_horiz_rounded,
+                TransportKind.nostr => Icons.bolt,
+                TransportKind.email => Icons.mail_outline,
+              },
+              size: 11.5,
+              color: message.deliveredAfterP2pFailure
+                  ? Colors.orangeAccent
+                  : message.transport == TransportKind.p2p
+                      ? TelegramColors.online
+                      : TelegramColors.textSecondary,
+              semanticLabel: message.deliveryDescription,
+            ),
+          const SizedBox(width: 2),
+          Icon(
+            message.encrypted ? Icons.lock : Icons.lock_open,
+            size: 10,
+            color: message.encrypted
+                ? TelegramColors.textSecondary
+                : Colors.orangeAccent,
+          ),
+          const SizedBox(width: 3),
+          Text(
+            timeStr,
+            style: TextStyle(
+              fontSize: 11,
+              color: TelegramColors.textSecondary,
+            ),
+          ),
+          if (showStatus) ...[
+            const SizedBox(width: 3),
+            Icon(
+              switch (message.status) {
+                MessageStatus.sending => Icons.schedule,
+                MessageStatus.delivered => Icons.done_all,
+                MessageStatus.unconfirmed => Icons.help_outline,
+                _ => Icons.done,
+              },
+              semanticLabel: message.deliveryStatusLabel,
+              size: 12,
+              color: TelegramColors.textSecondary,
+            ),
+          ],
+        ],
+      );
+      return Padding(
+        padding: EdgeInsets.only(
+          left: outgoing ? 44 : 10,
+          right: outgoing ? 10 : 44,
+          top: isFirst ? 3 : 0.5,
+          bottom: isLast ? 3 : 0.5,
+        ),
+        child: Row(
+          mainAxisAlignment:
+              outgoing ? MainAxisAlignment.end : MainAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            if (showSender && !outgoing)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: isLast
+                    ? TelegramAvatar(
+                        name: message.senderName,
+                        size: 34,
+                        corners: avatarCorners,
+                        imagePath: avatarPath,
+                      )
+                    : const SizedBox(width: 34),
+              ),
+            GestureDetector(
+              onLongPress: onLongPress,
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => EchoImageViewerPage(
+                      pathOrUrl: stickerPath,
+                      title: '贴纸',
+                    ),
+                  ),
+                );
+              },
+              child: Column(
+                crossAxisAlignment: outgoing
+                    ? CrossAxisAlignment.end
+                    : CrossAxisAlignment.start,
+                children: [
+                  Image.file(
+                    File(stickerPath),
+                    width: 152,
+                    height: 152,
+                    cacheWidth: 384,
+                    fit: BoxFit.contain,
+                  ),
+                  if (message.body.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: maxW),
+                        child: Text(
+                          message.body.trim(),
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: TelegramColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: stickerMeta,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     final metaWidget = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         if (message.status == MessageStatus.failed)
-          Icon(Icons.error_outline, size: 11.5, color: TelegramColors.danger,
-              semanticLabel: '发送失败')
+          Icon(Icons.error_outline,
+              size: 11.5, color: TelegramColors.danger, semanticLabel: '发送失败')
         else if (message.isTryingP2p)
           const SizedBox.square(
             dimension: 11.5,
@@ -170,7 +311,9 @@ class MessageBubble extends StatelessWidget {
             )
           else
             Align(alignment: Alignment.centerRight, child: metaWidget),
-          if (onLongPress == null && message.error != null && message.error!.isNotEmpty)
+          if (onLongPress == null &&
+              message.error != null &&
+              message.error!.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 3),
               child: Text(
@@ -183,17 +326,18 @@ class MessageBubble extends StatelessWidget {
     );
 
     final bubble = GestureDetector(
-      onLongPress: onLongPress ?? (message.body.isEmpty
-          ? null
-          : () {
-              Clipboard.setData(ClipboardData(text: message.body));
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('已复制消息文本'),
-                  duration: Duration(milliseconds: 900),
-                ),
-              );
-            }),
+      onLongPress: onLongPress ??
+          (message.body.isEmpty
+              ? null
+              : () {
+                  Clipboard.setData(ClipboardData(text: message.body));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('已复制消息文本'),
+                      duration: Duration(milliseconds: 900),
+                    ),
+                  );
+                }),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxW),
         child: Material(
@@ -317,6 +461,7 @@ class MessageBubble extends StatelessWidget {
 
     if (kind == MediaKind.audio && hasLocalFile) {
       return EchoAudioPlayerTile(
+        key: ValueKey<String>(path),
         pathOrUrl: path,
         fileName: name,
         sizeBytes: message.attachmentSize,
@@ -358,34 +503,13 @@ class MessageBubble extends StatelessWidget {
   }
 
   Widget _buildRichText(BuildContext context, TextStyle style) {
-    final text = message.body;
-    final matches = _urlRegex.allMatches(text).toList();
-    final spans = <InlineSpan>[];
-    var cursor = 0;
-    for (final m in matches) {
-      if (m.start > cursor) {
-        spans.add(TextSpan(text: text.substring(cursor, m.start)));
-      }
-      final url = m.group(0)!;
-      spans.add(
-        TextSpan(
-          text: url,
-          style: TextStyle(
-            color: message.outgoing
-                ? TelegramColors.bubbleLinkOut
-                : TelegramColors.bubbleLinkIn,
-            decoration: TextDecoration.underline,
-          ),
-          recognizer: TapGestureRecognizer()
-            ..onTap = () => openExternalUrl(context, url),
-        ),
-      );
-      cursor = m.end;
-    }
-    if (cursor < text.length) {
-      spans.add(TextSpan(text: text.substring(cursor)));
-    }
-    return Text.rich(TextSpan(style: style, children: spans));
+    return _LinkifiedText(
+      text: message.body,
+      style: style,
+      linkColor: message.outgoing
+          ? TelegramColors.bubbleLinkOut
+          : TelegramColors.bubbleLinkIn,
+    );
   }
 
   static String _fmtTime(int unixSecs, {bool withSeconds = false}) {
@@ -402,5 +526,70 @@ class MessageBubble extends StatelessWidget {
     if (bytes < 1024) return '${bytes}B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+  }
+}
+
+class _LinkifiedText extends StatefulWidget {
+  const _LinkifiedText({
+    required this.text,
+    required this.style,
+    required this.linkColor,
+  });
+
+  final String text;
+  final TextStyle style;
+  final Color linkColor;
+
+  @override
+  State<_LinkifiedText> createState() => _LinkifiedTextState();
+}
+
+class _LinkifiedTextState extends State<_LinkifiedText> {
+  final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
+
+  void _clearRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _clearRecognizers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _clearRecognizers();
+    final text = widget.text;
+    final matches = MessageBubble._urlRegex.allMatches(text).toList();
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    for (final m in matches) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, m.start)));
+      }
+      final url = m.group(0)!;
+      final rec = TapGestureRecognizer()
+        ..onTap = () => openExternalUrl(context, url);
+      _recognizers.add(rec);
+      spans.add(
+        TextSpan(
+          text: url,
+          style: TextStyle(
+            color: widget.linkColor,
+            decoration: TextDecoration.underline,
+          ),
+          recognizer: rec,
+        ),
+      );
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor)));
+    }
+    return Text.rich(TextSpan(style: widget.style, children: spans));
   }
 }

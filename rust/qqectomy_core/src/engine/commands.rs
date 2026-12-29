@@ -201,6 +201,15 @@ enum CommandRequest {
         quota_mb: u64,
     },
     ClearMediaCache,
+    ListStickers {
+        limit: Option<usize>,
+    },
+    SaveSticker {
+        data_b64: String,
+    },
+    DeleteSticker {
+        sha256: String,
+    },
 }
 
 impl EchoEngine {
@@ -380,6 +389,9 @@ impl EchoEngine {
             CommandRequest::GetStorageStats => self.cmd_get_storage_stats(),
             CommandRequest::SetMediaQuotaMb { quota_mb } => self.cmd_set_media_quota_mb(quota_mb),
             CommandRequest::ClearMediaCache => self.cmd_clear_media_cache(),
+            CommandRequest::ListStickers { limit } => self.cmd_list_stickers(limit),
+            CommandRequest::SaveSticker { data_b64 } => self.cmd_save_sticker(data_b64),
+            CommandRequest::DeleteSticker { sha256 } => self.cmd_delete_sticker(sha256),
         }
     }
 }

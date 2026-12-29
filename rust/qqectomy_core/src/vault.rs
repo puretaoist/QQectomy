@@ -244,20 +244,27 @@ impl SecretVault {
             let dpapi_path = root_dir.join(".vault_master.dpapi");
             if dpapi_path.exists() {
                 let blob = fs::read(&dpapi_path).map_err(|e| VaultError::Io(e.to_string()))?;
-                if let Ok(plain) = dpapi::unprotect(&blob) {
-                    if plain.len() == 32 {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&plain);
-                        return Ok((
-                            key,
-                            VaultProtectionInfo {
-                                mode: "windows_dpapi".to_string(),
-                                hardware_backed: true,
-                                notice: "已启用 Windows DPAPI 用户凭据保护，私钥与授权码已加密存储，不以明文落盘。".to_string(),
-                            },
-                        ));
-                    }
+                let plain = dpapi::unprotect(&blob).map_err(|e| {
+                    VaultError::Crypto(format!(
+                        "Windows DPAPI 无法解密现有保险箱主密钥（已阻止覆盖，请确认当前 Windows 用户上下文未改变）: {e}"
+                    ))
+                })?;
+                if plain.len() != 32 {
+                    return Err(VaultError::Crypto(
+                        "Windows DPAPI 主密钥文件长度异常，已阻止覆盖以保护现有账号凭据"
+                            .to_string(),
+                    ));
                 }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&plain);
+                return Ok((
+                    key,
+                    VaultProtectionInfo {
+                        mode: "windows_dpapi".to_string(),
+                        hardware_backed: true,
+                        notice: "已启用 Windows DPAPI 用户凭据保护，私钥与授权码已加密存储，不以明文落盘。".to_string(),
+                    },
+                ));
             }
             let mut key = [0u8; 32];
             OsRng.fill_bytes(&mut key);

@@ -1,28 +1,36 @@
 /// L3 纯 Dart 数据模型（与 Rust `rust/echo_core/src/models.dart` 一一对应）。
 library;
 
+bool isStickerFileName(String? name) {
+  if (name == null || !name.startsWith('sticker_') || !name.endsWith('.png')) {
+    return false;
+  }
+  if (name.length != 76) return false;
+  return RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(name.substring(8, 72));
+}
+
 enum TransportKind {
   p2p,
   nostr,
   email;
 
   static TransportKind fromWire(String? s) => switch (s) {
-    'p2p' => TransportKind.p2p,
-    'email' => TransportKind.email,
-    _ => TransportKind.nostr,
-  };
+        'p2p' => TransportKind.p2p,
+        'email' => TransportKind.email,
+        _ => TransportKind.nostr,
+      };
 
   String get wire => switch (this) {
-    TransportKind.p2p => 'p2p',
-    TransportKind.nostr => 'nostr',
-    TransportKind.email => 'email',
-  };
+        TransportKind.p2p => 'p2p',
+        TransportKind.nostr => 'nostr',
+        TransportKind.email => 'email',
+      };
 
   String get label => switch (this) {
-    TransportKind.p2p => 'P2P 直连',
-    TransportKind.nostr => 'Nostr 中继',
-    TransportKind.email => '邮箱',
-  };
+        TransportKind.p2p => 'P2P 直连',
+        TransportKind.nostr => 'Nostr 中继',
+        TransportKind.email => '邮箱',
+      };
 }
 
 enum RoutePreference {
@@ -31,22 +39,22 @@ enum RoutePreference {
   forceEmail;
 
   static RoutePreference fromWire(String? s) => switch (s) {
-    'force_nostr' => RoutePreference.forceNostr,
-    'force_email' => RoutePreference.forceEmail,
-    _ => RoutePreference.auto,
-  };
+        'force_nostr' => RoutePreference.forceNostr,
+        'force_email' => RoutePreference.forceEmail,
+        _ => RoutePreference.auto,
+      };
 
   String get wire => switch (this) {
-    RoutePreference.auto => 'auto',
-    RoutePreference.forceNostr => 'force_nostr',
-    RoutePreference.forceEmail => 'force_email',
-  };
+        RoutePreference.auto => 'auto',
+        RoutePreference.forceNostr => 'force_nostr',
+        RoutePreference.forceEmail => 'force_email',
+      };
 
   String get label => switch (this) {
-    RoutePreference.auto => '自动',
-    RoutePreference.forceNostr => '仅 Nostr',
-    RoutePreference.forceEmail => '仅邮箱',
-  };
+        RoutePreference.auto => '自动',
+        RoutePreference.forceNostr => '仅 Nostr',
+        RoutePreference.forceEmail => '仅邮箱',
+      };
 }
 
 enum ConversationKind {
@@ -66,13 +74,13 @@ enum MessageStatus {
   failed;
 
   static MessageStatus fromWire(String? s) => switch (s) {
-    'sending' => MessageStatus.sending,
-    'relay_accepted' => MessageStatus.relayAccepted,
-    'delivered' => MessageStatus.delivered,
-    'unconfirmed' => MessageStatus.unconfirmed,
-    'failed' => MessageStatus.failed,
-    _ => MessageStatus.sent,
-  };
+        'sending' => MessageStatus.sending,
+        'relay_accepted' => MessageStatus.relayAccepted,
+        'delivered' => MessageStatus.delivered,
+        'unconfirmed' => MessageStatus.unconfirmed,
+        'failed' => MessageStatus.failed,
+        _ => MessageStatus.sent,
+      };
 }
 
 class EchoIdentity {
@@ -101,17 +109,17 @@ class EchoIdentity {
   });
 
   factory EchoIdentity.fromJson(Map<String, dynamic> j) => EchoIdentity(
-    pubkeyHex: (j['pubkey_hex'] ?? '') as String,
-    npub: (j['npub'] ?? '') as String,
-    displayName: (j['display_name'] ?? '我') as String,
-    localNote: (j['local_note'] ?? '') as String,
-    accountDir: (j['account_dir'] ?? '') as String,
-    vaultMode: (j['vault_mode'] ?? '') as String,
-    vaultNotice: (j['vault_notice'] ?? '') as String,
-    appLockEnabled: (j['app_lock_enabled'] as bool?) ?? false,
-    avatarSha256: j['avatar_sha256'] as String?,
-    avatarPath: j['avatar_path'] as String?,
-  );
+        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
+        npub: (j['npub'] ?? '') as String,
+        displayName: (j['display_name'] ?? '我') as String,
+        localNote: (j['local_note'] ?? '') as String,
+        accountDir: (j['account_dir'] ?? '') as String,
+        vaultMode: (j['vault_mode'] ?? '') as String,
+        vaultNotice: (j['vault_notice'] ?? '') as String,
+        appLockEnabled: (j['app_lock_enabled'] as bool?) ?? false,
+        avatarSha256: j['avatar_sha256'] as String?,
+        avatarPath: j['avatar_path'] as String?,
+      );
 }
 
 class EchoAccountSummary {
@@ -224,27 +232,28 @@ class EchoContact {
   bool get isBlocked => trustState == 'blocked';
 
   String get trustLabel => switch (trustState) {
-    'mutual' => '双向联系人',
-    'invited' => '已发邀请',
-    'blocked' => '已拉黑',
-    _ => hasEmail && !emailVerified ? '未验证邮箱' : '本地备注',
-  };
+        'mutual' => '双向联系人',
+        'invited' => '已发邀请',
+        'request' => '消息请求',
+        'blocked' => '已拉黑',
+        _ => hasEmail && !emailVerified ? '未验证邮箱' : '本地备注',
+      };
 
   factory EchoContact.fromJson(Map<String, dynamic> j) => EchoContact(
-    id: (j['id'] ?? '') as String,
-    name: (j['name'] ?? '') as String,
-    localAlias: (j['local_alias'] ?? '') as String,
-    publicName: (j['public_name'] ?? '') as String,
-    pubkeyHex: j['pubkey_hex'] as String?,
-    npub: j['npub'] as String?,
-    email: j['email'] as String?,
-    emailVerified: (j['email_verified'] as bool?) ?? false,
-    trustState: (j['trust_state'] ?? 'local') as String,
-    favorite: (j['favorite'] as bool?) ?? false,
-    muted: (j['muted'] as bool?) ?? false,
-    avatarSha256: j['avatar_sha256'] as String?,
-    avatarPath: j['avatar_path'] as String?,
-  );
+        id: (j['id'] ?? '') as String,
+        name: (j['name'] ?? '') as String,
+        localAlias: (j['local_alias'] ?? '') as String,
+        publicName: (j['public_name'] ?? '') as String,
+        pubkeyHex: j['pubkey_hex'] as String?,
+        npub: j['npub'] as String?,
+        email: j['email'] as String?,
+        emailVerified: (j['email_verified'] as bool?) ?? false,
+        trustState: (j['trust_state'] ?? 'local') as String,
+        favorite: (j['favorite'] as bool?) ?? false,
+        muted: (j['muted'] as bool?) ?? false,
+        avatarSha256: j['avatar_sha256'] as String?,
+        avatarPath: j['avatar_path'] as String?,
+      );
 }
 
 class EchoConversation {
@@ -298,26 +307,27 @@ class EchoConversation {
       members.any((m) => m.contains('@'));
 
   factory EchoConversation.fromJson(Map<String, dynamic> j) => EchoConversation(
-    id: (j['id'] ?? '') as String,
-    kind: ConversationKind.fromWire(j['kind'] as String?),
-    title: (j['title'] ?? '') as String,
-    peerPubkey: j['peer_pubkey'] as String?,
-    peerEmail: j['peer_email'] as String?,
-    members: ((j['members'] as List<dynamic>?) ?? const <dynamic>[])
-        .map((e) => e.toString())
-        .toList(growable: false),
-    lastMessage: (j['last_message'] ?? '') as String,
-    lastTime: (j['last_time'] as num?)?.toInt() ?? 0,
-    unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
-    preferredRoute: RoutePreference.fromWire(j['preferred_route'] as String?),
-    requestState: (j['request_state'] ?? 'accepted') as String,
-    groupOwner: j['group_owner'] as String?,
-    groupVersion: (j['group_version'] as num?)?.toInt() ?? 1,
-    leftOrRemoved: (j['left_or_removed'] as bool?) ?? false,
-    muted: (j['muted'] as bool?) ?? false,
-    avatarSha256: j['avatar_sha256'] as String?,
-    avatarPath: j['avatar_path'] as String?,
-  );
+        id: (j['id'] ?? '') as String,
+        kind: ConversationKind.fromWire(j['kind'] as String?),
+        title: (j['title'] ?? '') as String,
+        peerPubkey: j['peer_pubkey'] as String?,
+        peerEmail: j['peer_email'] as String?,
+        members: ((j['members'] as List<dynamic>?) ?? const <dynamic>[])
+            .map((e) => e.toString())
+            .toList(growable: false),
+        lastMessage: (j['last_message'] ?? '') as String,
+        lastTime: (j['last_time'] as num?)?.toInt() ?? 0,
+        unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
+        preferredRoute:
+            RoutePreference.fromWire(j['preferred_route'] as String?),
+        requestState: (j['request_state'] ?? 'accepted') as String,
+        groupOwner: j['group_owner'] as String?,
+        groupVersion: (j['group_version'] as num?)?.toInt() ?? 1,
+        leftOrRemoved: (j['left_or_removed'] as bool?) ?? false,
+        muted: (j['muted'] as bool?) ?? false,
+        avatarSha256: j['avatar_sha256'] as String?,
+        avatarPath: j['avatar_path'] as String?,
+      );
 
   EchoConversation copyWith({
     String? title,
@@ -330,25 +340,26 @@ class EchoConversation {
     bool? muted,
     String? avatarSha256,
     String? avatarPath,
-  }) => EchoConversation(
-    id: id,
-    kind: kind,
-    title: title ?? this.title,
-    peerPubkey: peerPubkey,
-    peerEmail: peerEmail,
-    members: members,
-    lastMessage: lastMessage ?? this.lastMessage,
-    lastTime: lastTime ?? this.lastTime,
-    unreadCount: unreadCount ?? this.unreadCount,
-    preferredRoute: preferredRoute ?? this.preferredRoute,
-    requestState: requestState ?? this.requestState,
-    groupOwner: groupOwner,
-    groupVersion: groupVersion,
-    leftOrRemoved: leftOrRemoved ?? this.leftOrRemoved,
-    muted: muted ?? this.muted,
-    avatarSha256: avatarSha256 ?? this.avatarSha256,
-    avatarPath: avatarPath ?? this.avatarPath,
-  );
+  }) =>
+      EchoConversation(
+        id: id,
+        kind: kind,
+        title: title ?? this.title,
+        peerPubkey: peerPubkey,
+        peerEmail: peerEmail,
+        members: members,
+        lastMessage: lastMessage ?? this.lastMessage,
+        lastTime: lastTime ?? this.lastTime,
+        unreadCount: unreadCount ?? this.unreadCount,
+        preferredRoute: preferredRoute ?? this.preferredRoute,
+        requestState: requestState ?? this.requestState,
+        groupOwner: groupOwner,
+        groupVersion: groupVersion,
+        leftOrRemoved: leftOrRemoved ?? this.leftOrRemoved,
+        muted: muted ?? this.muted,
+        avatarSha256: avatarSha256 ?? this.avatarSha256,
+        avatarPath: avatarPath ?? this.avatarPath,
+      );
 }
 
 class EchoMessage {
@@ -369,7 +380,9 @@ class EchoMessage {
   final String? fallbackReason;
 
   bool get isTryingP2p =>
-      outgoing && status == MessageStatus.sending && transport == TransportKind.p2p;
+      outgoing &&
+      status == MessageStatus.sending &&
+      transport == TransportKind.p2p;
 
   bool get deliveredAfterP2pFailure {
     if (!outgoing ||
@@ -422,22 +435,22 @@ class EchoMessage {
   });
 
   factory EchoMessage.fromJson(Map<String, dynamic> j) => EchoMessage(
-    id: (j['id'] ?? '') as String,
-    conversationId: (j['conversation_id'] ?? '') as String,
-    senderId: (j['sender_id'] ?? '') as String,
-    senderName: (j['sender_name'] ?? '') as String,
-    body: (j['body'] ?? '') as String,
-    transport: TransportKind.fromWire(j['transport'] as String?),
-    encrypted: (j['encrypted'] as bool?) ?? false,
-    outgoing: (j['outgoing'] as bool?) ?? false,
-    status: MessageStatus.fromWire(j['status'] as String?),
-    createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
-    attachmentName: j['attachment_name'] as String?,
-    attachmentPath: j['attachment_path'] as String?,
-    attachmentSize: (j['attachment_size'] as num?)?.toInt() ?? 0,
-    error: j['error'] as String?,
-    fallbackReason: j['fallback_reason'] as String?,
-  );
+        id: (j['id'] ?? '') as String,
+        conversationId: (j['conversation_id'] ?? '') as String,
+        senderId: (j['sender_id'] ?? '') as String,
+        senderName: (j['sender_name'] ?? '') as String,
+        body: (j['body'] ?? '') as String,
+        transport: TransportKind.fromWire(j['transport'] as String?),
+        encrypted: (j['encrypted'] as bool?) ?? false,
+        outgoing: (j['outgoing'] as bool?) ?? false,
+        status: MessageStatus.fromWire(j['status'] as String?),
+        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+        attachmentName: j['attachment_name'] as String?,
+        attachmentPath: j['attachment_path'] as String?,
+        attachmentSize: (j['attachment_size'] as num?)?.toInt() ?? 0,
+        error: j['error'] as String?,
+        fallbackReason: j['fallback_reason'] as String?,
+      );
 }
 
 class EchoEmailConfig {
@@ -464,28 +477,28 @@ class EchoEmailConfig {
   });
 
   factory EchoEmailConfig.fromJson(Map<String, dynamic> j) => EchoEmailConfig(
-    enabled: (j['enabled'] as bool?) ?? false,
-    email: (j['email'] ?? '') as String,
-    authCode: (j['auth_code'] ?? '') as String,
-    imapHost: (j['imap_host'] ?? 'imap.qq.com') as String,
-    imapPort: (j['imap_port'] as num?)?.toInt() ?? 993,
-    smtpHost: (j['smtp_host'] ?? 'smtp.qq.com') as String,
-    smtpPort: (j['smtp_port'] as num?)?.toInt() ?? 465,
-    chatFolder: (j['chat_folder'] ?? 'QQectomy') as String,
-    lastUid: (j['last_uid'] as num?)?.toInt() ?? 0,
-  );
+        enabled: (j['enabled'] as bool?) ?? false,
+        email: (j['email'] ?? '') as String,
+        authCode: (j['auth_code'] ?? '') as String,
+        imapHost: (j['imap_host'] ?? 'imap.qq.com') as String,
+        imapPort: (j['imap_port'] as num?)?.toInt() ?? 993,
+        smtpHost: (j['smtp_host'] ?? 'smtp.qq.com') as String,
+        smtpPort: (j['smtp_port'] as num?)?.toInt() ?? 465,
+        chatFolder: (j['chat_folder'] ?? 'QQectomy') as String,
+        lastUid: (j['last_uid'] as num?)?.toInt() ?? 0,
+      );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-    'enabled': enabled,
-    'email': email,
-    'auth_code': authCode,
-    'imap_host': imapHost,
-    'imap_port': imapPort,
-    'smtp_host': smtpHost,
-    'smtp_port': smtpPort,
-    'chat_folder': chatFolder,
-    'last_uid': lastUid,
-  };
+        'enabled': enabled,
+        'email': email,
+        'auth_code': authCode,
+        'imap_host': imapHost,
+        'imap_port': imapPort,
+        'smtp_host': smtpHost,
+        'smtp_port': smtpPort,
+        'chat_folder': chatFolder,
+        'last_uid': lastUid,
+      };
 }
 
 class EchoRelayStatus {
@@ -502,11 +515,11 @@ class EchoRelayStatus {
   });
 
   factory EchoRelayStatus.fromJson(Map<String, dynamic> j) => EchoRelayStatus(
-    url: (j['url'] ?? '') as String,
-    enabled: (j['enabled'] as bool?) ?? true,
-    connected: (j['connected'] as bool?) ?? false,
-    lastError: j['last_error'] as String?,
-  );
+        url: (j['url'] ?? '') as String,
+        enabled: (j['enabled'] as bool?) ?? true,
+        connected: (j['connected'] as bool?) ?? false,
+        lastError: j['last_error'] as String?,
+      );
 }
 
 class EchoStorageStats {
@@ -525,13 +538,37 @@ class EchoStorageStats {
   });
 
   factory EchoStorageStats.fromJson(Map<String, dynamic> j) => EchoStorageStats(
-    dbBytes: (j['db_bytes'] as num?)?.toInt() ?? 0,
-    mediaBytes: (j['media_bytes'] as num?)?.toInt() ?? 0,
-    mediaQuotaBytes:
-        (j['media_quota_bytes'] as num?)?.toInt() ?? 128 * 1024 * 1024,
-    messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
-    conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
-  );
+        dbBytes: (j['db_bytes'] as num?)?.toInt() ?? 0,
+        mediaBytes: (j['media_bytes'] as num?)?.toInt() ?? 0,
+        mediaQuotaBytes:
+            (j['media_quota_bytes'] as num?)?.toInt() ?? 128 * 1024 * 1024,
+        messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
+        conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class EchoStickerItem {
+  final String sha256;
+  final String mime;
+  final String? path;
+  final int uses;
+  final int lastUsed;
+
+  const EchoStickerItem({
+    required this.sha256,
+    required this.mime,
+    this.path,
+    this.uses = 0,
+    this.lastUsed = 0,
+  });
+
+  factory EchoStickerItem.fromJson(Map<String, dynamic> j) => EchoStickerItem(
+        sha256: (j['sha256'] ?? '') as String,
+        mime: (j['mime'] ?? 'image/png') as String,
+        path: j['path'] as String?,
+        uses: (j['uses'] as num?)?.toInt() ?? 0,
+        lastUsed: (j['last_used'] as num?)?.toInt() ?? 0,
+      );
 }
 
 class EchoP2pPeerStatus {
@@ -582,20 +619,20 @@ class EchoP2pStatus {
   }
 
   factory EchoP2pStatus.fromJson(Map<String, dynamic> j) => EchoP2pStatus(
-    enabled: (j['enabled'] as bool?) ?? true,
-    blockedByProxy: (j['blocked_by_proxy'] as bool?) ?? false,
-    blockReason: j['block_reason'] as String?,
-    localCandidates:
-        ((j['local_candidates'] as List<dynamic>?) ?? const <dynamic>[])
-            .map((e) => e.toString())
-            .toList(growable: false),
-    publicCandidate: j['public_candidate'] as String?,
-    activePeers:
-        ((j['active_peers'] as List<dynamic>?) ?? const <dynamic>[])
-            .whereType<Map<String, dynamic>>()
-            .map(EchoP2pPeerStatus.fromJson)
-            .toList(growable: false),
-  );
+        enabled: (j['enabled'] as bool?) ?? true,
+        blockedByProxy: (j['blocked_by_proxy'] as bool?) ?? false,
+        blockReason: j['block_reason'] as String?,
+        localCandidates:
+            ((j['local_candidates'] as List<dynamic>?) ?? const <dynamic>[])
+                .map((e) => e.toString())
+                .toList(growable: false),
+        publicCandidate: j['public_candidate'] as String?,
+        activePeers:
+            ((j['active_peers'] as List<dynamic>?) ?? const <dynamic>[])
+                .whereType<Map<String, dynamic>>()
+                .map(EchoP2pPeerStatus.fromJson)
+                .toList(growable: false),
+      );
 }
 
 class EchoP2pTransferProgress {
@@ -621,9 +658,8 @@ class EchoP2pTransferProgress {
     this.error,
   });
 
-  double get fraction => totalBytes <= 0
-      ? 0
-      : (transferredBytes / totalBytes).clamp(0.0, 1.0);
+  double get fraction =>
+      totalBytes <= 0 ? 0 : (transferredBytes / totalBytes).clamp(0.0, 1.0);
 
   factory EchoP2pTransferProgress.fromJson(Map<String, dynamic> j) =>
       EchoP2pTransferProgress(

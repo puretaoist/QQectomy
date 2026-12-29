@@ -314,14 +314,20 @@ class MyProfilePage extends ConsumerWidget {
                                       final messenger = ScaffoldMessenger.of(
                                         context,
                                       );
-                                      await ctrl.switchAccount(acc.pubkeyHex);
-                                      messenger.showSnackBar(
-                                        SnackBar(
-                                          content: Text(
-                                            '已切换到账号：${acc.displayName}',
+                                      try {
+                                        await ctrl.switchAccount(acc.pubkeyHex);
+                                        messenger.showSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              '已切换到账号：${acc.displayName}',
+                                            ),
                                           ),
-                                        ),
-                                      );
+                                        );
+                                      } on Object catch (e) {
+                                        messenger.showSnackBar(
+                                          SnackBar(content: Text('$e')),
+                                        );
+                                      }
                                     },
                                     child: const Text('切换'),
                                   ),
@@ -464,29 +470,33 @@ class MyProfilePage extends ConsumerWidget {
     String current,
   ) async {
     final ctl = TextEditingController(text: current);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('修改显示昵称'),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '昵称'),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('修改显示昵称'),
+          content: TextField(
+            controller: ctl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '昵称'),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && ctl.text.trim().isNotEmpty) {
-      await ctrl.setDisplayName(ctl.text.trim());
+      );
+      if (ok == true && ctl.text.trim().isNotEmpty) {
+        await ctrl.setDisplayName(ctl.text.trim());
+      }
+    } finally {
+      ctl.dispose();
     }
   }
 
@@ -496,109 +506,118 @@ class MyProfilePage extends ConsumerWidget {
     EchoController ctrl,
   ) async {
     final pinCtl = TextEditingController();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('二次确认：导出账号私钥（nsec）'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            const Text(
-              '⚠️ 谁持有 nsec 谁就完全控制该账号，且丢失后无法找回。\n'
-              '仅导出 nsec 不会包含聊天记录或媒体附件；如需迁移完整数据请使用 .qqebackup 加密备份。',
-              style: TextStyle(fontSize: 13),
-            ),
-            if (ctrl.appLockEnabled) ...<Widget>[
-              const SizedBox(height: 12),
-              TextField(
-                controller: pinCtl,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '请输入应用锁 PIN 验证'),
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('二次确认：导出账号私钥（nsec）'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              const Text(
+                '⚠️ 谁持有 nsec 谁就完全控制该账号，且丢失后无法找回。\n'
+                '仅导出 nsec 不会包含聊天记录或媒体附件；如需迁移完整数据请使用 .qqebackup 加密备份。',
+                style: TextStyle(fontSize: 13),
               ),
+              if (ctrl.appLockEnabled) ...<Widget>[
+                const SizedBox(height: 12),
+                TextField(
+                  controller: pinCtl,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '请输入应用锁 PIN 验证'),
+                ),
+              ],
             ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('确认导出'),
+            ),
           ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('确认导出'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final nsec = await ctrl.exportNsec(
-        confirm: true,
-        pin: ctrl.appLockEnabled ? pinCtl.text : null,
       );
-      if (!context.mounted) return;
-      var revealed = false;
-      await showDialog<void>(
-        context: context,
-        builder: (dlgCtx) => StatefulBuilder(
-          builder: (ctx, setState) => AlertDialog(
-            title: const Text('账号私钥（请勿截屏或发给他人）'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(8),
+      if (confirmed != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        final nsec = await ctrl.exportNsec(
+          confirm: true,
+          pin: ctrl.appLockEnabled ? pinCtl.text : null,
+        );
+        if (!context.mounted) return;
+        final maskedNsec = nsec.length >= 14
+            ? '${nsec.substring(0, 8)}${'•' * 40}${nsec.substring(nsec.length - 6)}'
+            : '•' * nsec.length;
+        var revealed = false;
+        await showDialog<void>(
+          context: context,
+          builder: (dlgCtx) => StatefulBuilder(
+            builder: (ctx, setState) => AlertDialog(
+              title: const Text('账号私钥（请勿截屏或发给他人）'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: SelectableText(
+                      revealed ? nsec : maskedNsec,
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
                   ),
-                  child: SelectableText(
-                    revealed
-                        ? nsec
-                        : '${nsec.substring(0, 8)}${'•' * 40}${nsec.substring(nsec.length - 6)}',
-                    style: const TextStyle(fontSize: 12.5),
+                  const SizedBox(height: 8),
+                  TextButton.icon(
+                    onPressed: () => setState(() => revealed = !revealed),
+                    icon: Icon(
+                      revealed ? Icons.visibility_off : Icons.visibility,
+                      size: 17,
+                    ),
+                    label: Text(revealed ? '隐藏私钥' : '显示明文私钥'),
                   ),
+                ],
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: nsec));
+                    messenger.showSnackBar(
+                      const SnackBar(
+                        content: Text('已复制私钥，请粘贴到密码管理器；60 秒后将自动清空剪贴板'),
+                      ),
+                    );
+                    Timer(const Duration(seconds: 60), () async {
+                      final cur = await Clipboard.getData(Clipboard.kTextPlain);
+                      if (cur?.text == nsec) {
+                        await Clipboard.setData(const ClipboardData(text: ''));
+                      }
+                    });
+                  },
+                  child: const Text('复制私钥（60秒后清空）'),
                 ),
-                const SizedBox(height: 8),
-                TextButton.icon(
-                  onPressed: () => setState(() => revealed = !revealed),
-                  icon: Icon(
-                    revealed ? Icons.visibility_off : Icons.visibility,
-                    size: 17,
-                  ),
-                  label: Text(revealed ? '隐藏私钥' : '显示明文私钥'),
+                FilledButton(
+                  onPressed: () => Navigator.pop(dlgCtx),
+                  child: const Text('关闭'),
                 ),
               ],
             ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: nsec));
-                  messenger.showSnackBar(
-                    const SnackBar(
-                      content: Text('已复制私钥，请粘贴到密码管理器；60 秒后将自动清空剪贴板'),
-                    ),
-                  );
-                  Timer(const Duration(seconds: 60), () {
-                    Clipboard.setData(const ClipboardData(text: ''));
-                  });
-                },
-                child: const Text('复制私钥（60秒后清空）'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dlgCtx),
-                child: const Text('关闭'),
-              ),
-            ],
           ),
-        ),
-      );
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+        );
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      pinCtl.clear();
+      pinCtl.dispose();
     }
   }
 
@@ -608,45 +627,50 @@ class MyProfilePage extends ConsumerWidget {
   ) async {
     final nameCtl = TextEditingController();
     final noteCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('新建独立本地账号'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            TextField(
-              controller: nameCtl,
-              decoration: const InputDecoration(labelText: '显示昵称'),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('新建独立本地账号'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              TextField(
+                controller: nameCtl,
+                decoration: const InputDecoration(labelText: '显示昵称'),
+              ),
+              TextField(
+                controller: noteCtl,
+                decoration: const InputDecoration(labelText: '本地备注（如 工作号/小号，可选）'),
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
             ),
-            TextField(
-              controller: noteCtl,
-              decoration: const InputDecoration(labelText: '本地备注（如 工作号/小号，可选）'),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('创建并切换'),
             ),
           ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('创建并切换'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ctrl.createAccount(
-        displayName: nameCtl.text.trim().isEmpty ? '新账号' : nameCtl.text.trim(),
-        localNote: noteCtl.text.trim(),
       );
-      messenger.showSnackBar(const SnackBar(content: Text('已创建并切换到新隔离账号')));
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+      if (ok != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        await ctrl.createAccount(
+          displayName: nameCtl.text.trim().isEmpty ? '新账号' : nameCtl.text.trim(),
+          localNote: noteCtl.text.trim(),
+        );
+        messenger.showSnackBar(const SnackBar(content: Text('已创建并切换到新隔离账号')));
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      nameCtl.dispose();
+      noteCtl.dispose();
     }
   }
 
@@ -657,73 +681,80 @@ class MyProfilePage extends ConsumerWidget {
     final nsecCtl = TextEditingController();
     final nameCtl = TextEditingController();
     final noteCtl = TextEditingController();
-    var switchNow = true;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: const Text('导入已有 nsec（独立账号目录）'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                const Text(
-                  '导入会在独立目录创建账号，不会覆盖或混用当前账号的聊天记录与配置。',
-                  style: TextStyle(fontSize: 12.5),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: nsecCtl,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'nsec1... 或 64 位 hex 私钥',
-                  ),
-                ),
-                TextField(
-                  controller: nameCtl,
-                  decoration: const InputDecoration(labelText: '显示昵称（可选）'),
-                ),
-                TextField(
-                  controller: noteCtl,
-                  decoration: const InputDecoration(labelText: '本地备注（可选）'),
-                ),
-                CheckboxListTile(
-                  value: switchNow,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('导入后立即切换到该账号', style: TextStyle(fontSize: 13.5)),
-                  onChanged: (v) => setState(() => switchNow = v ?? true),
-                ),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('导入'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
     try {
-      await ctrl.importAccount(
-        nsec: nsecCtl.text,
-        displayName: nameCtl.text,
-        localNote: noteCtl.text,
-        switchImmediately: switchNow,
+      var switchNow = true;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => StatefulBuilder(
+          builder: (ctx, setState) => AlertDialog(
+            title: const Text('导入已有 nsec（独立账号目录）'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text(
+                    '导入会在独立目录创建账号，不会覆盖或混用当前账号的聊天记录与配置。',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: nsecCtl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'nsec1... 或 64 位 hex 私钥',
+                    ),
+                  ),
+                  TextField(
+                    controller: nameCtl,
+                    decoration: const InputDecoration(labelText: '显示昵称（可选）'),
+                  ),
+                  TextField(
+                    controller: noteCtl,
+                    decoration: const InputDecoration(labelText: '本地备注（可选）'),
+                  ),
+                  CheckboxListTile(
+                    value: switchNow,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('导入后立即切换到该账号', style: TextStyle(fontSize: 13.5)),
+                    onChanged: (v) => setState(() => switchNow = v ?? true),
+                  ),
+                ],
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(dlgCtx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dlgCtx, true),
+                child: const Text('导入'),
+              ),
+            ],
+          ),
+        ),
       );
-      messenger.showSnackBar(
-        SnackBar(content: Text(switchNow ? '已导入并切换到该账号' : '已导入到本地账号列表')),
-      );
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+      if (ok != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        await ctrl.importAccount(
+          nsec: nsecCtl.text,
+          displayName: nameCtl.text,
+          localNote: noteCtl.text,
+          switchImmediately: switchNow,
+        );
+        messenger.showSnackBar(
+          SnackBar(content: Text(switchNow ? '已导入并切换到该账号' : '已导入到本地账号列表')),
+        );
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      nsecCtl.clear();
+      nsecCtl.dispose();
+      nameCtl.dispose();
+      noteCtl.dispose();
     }
   }
 
@@ -733,29 +764,33 @@ class MyProfilePage extends ConsumerWidget {
     EchoAccountSummary acc,
   ) async {
     final ctl = TextEditingController(text: acc.localNote);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('修改本地账号备注'),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '本地备注（仅本机可见）'),
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('修改本地账号备注'),
+          content: TextField(
+            controller: ctl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '本地备注（仅本机可见）'),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      await ctrl.updateAccountNote(acc.pubkeyHex, ctl.text);
+      );
+      if (ok == true) {
+        await ctrl.updateAccountNote(acc.pubkeyHex, ctl.text);
+      }
+    } finally {
+      ctl.dispose();
     }
   }
 
@@ -765,51 +800,55 @@ class MyProfilePage extends ConsumerWidget {
     EchoAccountSummary acc,
   ) async {
     final confirmCtl = TextEditingController();
-    final prefix = acc.npub.length >= 12 ? acc.npub.substring(0, 12) : acc.npub;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('删除本地账号'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              '⚠️ 将永久删除本机上「${acc.displayName}」的密钥保险箱、聊天记录、联系人与媒体。\n'
-              '注意：本地删除不保证删除公共 Relay、对方设备或邮箱中的历史副本。\n\n'
-              '请输入该账号 npub 前 12 位确认：$prefix',
-              style: const TextStyle(fontSize: 13),
+    try {
+      final prefix = acc.npub.length >= 12 ? acc.npub.substring(0, 12) : acc.npub;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          title: const Text('删除本地账号'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                '⚠️ 将永久删除本机上「${acc.displayName}」的密钥保险箱、聊天记录、联系人与媒体。\n'
+                '注意：本地删除不保证删除公共 Relay、对方设备或邮箱中的历史副本。\n\n'
+                '请输入该账号 npub 前 12 位确认：$prefix',
+                style: const TextStyle(fontSize: 13),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: confirmCtl,
+                decoration: InputDecoration(labelText: '输入 $prefix 确认删除'),
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('取消'),
             ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: confirmCtl,
-              decoration: InputDecoration(labelText: '输入 $prefix 确认删除'),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: TelegramColors.danger),
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('确认删除'),
             ),
           ],
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: TelegramColors.danger),
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('确认删除'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ctrl.deleteAccount(
-        pubkeyHex: acc.pubkeyHex,
-        confirmNpubPrefix: confirmCtl.text,
       );
-      messenger.showSnackBar(const SnackBar(content: Text('已删除本地账号')));
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+      if (ok != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        await ctrl.deleteAccount(
+          pubkeyHex: acc.pubkeyHex,
+          confirmNpubPrefix: confirmCtl.text,
+        );
+        messenger.showSnackBar(const SnackBar(content: Text('已删除本地账号')));
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      confirmCtl.dispose();
     }
   }
 
@@ -819,93 +858,100 @@ class MyProfilePage extends ConsumerWidget {
   ) async {
     final passCtl = TextEditingController();
     final pass2Ctl = TextEditingController();
-    var includeMedia = true;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: const Text('导出完整加密备份（.qqebackup）'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                const Text(
-                  '使用强口令（PBKDF2-HMAC-SHA256 + XChaCha20-Poly1305）加密打包当前账号全部数据，文件内不含明文密钥或授权码。',
-                  style: TextStyle(fontSize: 12.5),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: passCtl,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: '设置备份口令（至少 6 位）'),
-                ),
-                TextField(
-                  controller: pass2Ctl,
-                  obscureText: true,
-                  decoration: const InputDecoration(labelText: '再次确认口令'),
-                ),
-                CheckboxListTile(
-                  value: includeMedia,
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('包含本地缓存媒体与附件', style: TextStyle(fontSize: 13.5)),
-                  onChanged: (v) => setState(() => includeMedia = v ?? true),
-                ),
-              ],
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('导出加密备份'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    if (passCtl.text != pass2Ctl.text) {
-      messenger.showSnackBar(const SnackBar(content: Text('两次输入的备份口令不一致')));
-      return;
-    }
     try {
-      final preview = await ctrl.exportAccountBackup(
-        passphrase: passCtl.text,
-        includeMedia: includeMedia,
-      );
-      if (!context.mounted) return;
-      await showDialog<void>(
+      var includeMedia = true;
+      final ok = await showDialog<bool>(
         context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: const Text('加密备份导出成功'),
-          content: SelectableText(
-            '账号：${preview.displayName}\n'
-            '消息：${preview.messageCount} 条  ·  会话：${preview.conversationCount} 个\n'
-            '文件路径：\n${preview.filePath}',
-            style: const TextStyle(fontSize: 13),
+        builder: (dlgCtx) => StatefulBuilder(
+          builder: (ctx, setState) => AlertDialog(
+            title: const Text('导出完整加密备份（.qqebackup）'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Text(
+                    '使用强口令（PBKDF2-HMAC-SHA256 + XChaCha20-Poly1305）加密打包当前账号全部数据，文件内不含明文密钥或授权码。',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: passCtl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: '设置备份口令（至少 6 位）'),
+                  ),
+                  TextField(
+                    controller: pass2Ctl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: '再次确认口令'),
+                  ),
+                  CheckboxListTile(
+                    value: includeMedia,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('包含本地缓存媒体与附件', style: TextStyle(fontSize: 13.5)),
+                    onChanged: (v) => setState(() => includeMedia = v ?? true),
+                  ),
+                ],
+              ),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(dlgCtx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dlgCtx, true),
+                child: const Text('导出加密备份'),
+              ),
+            ],
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () {
-                Clipboard.setData(ClipboardData(text: preview.filePath));
-                messenger.showSnackBar(const SnackBar(content: Text('已复制备份路径')));
-              },
-              child: const Text('复制路径'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx),
-              child: const Text('完成'),
-            ),
-          ],
         ),
       );
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
+      if (ok != true || !context.mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      if (passCtl.text != pass2Ctl.text) {
+        messenger.showSnackBar(const SnackBar(content: Text('两次输入的备份口令不一致')));
+        return;
+      }
+      try {
+        final preview = await ctrl.exportAccountBackup(
+          passphrase: passCtl.text,
+          includeMedia: includeMedia,
+        );
+        if (!context.mounted) return;
+        await showDialog<void>(
+          context: context,
+          builder: (dlgCtx) => AlertDialog(
+            title: const Text('加密备份导出成功'),
+            content: SelectableText(
+              '账号：${preview.displayName}\n'
+              '消息：${preview.messageCount} 条  ·  会话：${preview.conversationCount} 个\n'
+              '文件路径：\n${preview.filePath}',
+              style: const TextStyle(fontSize: 13),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () {
+                  Clipboard.setData(ClipboardData(text: preview.filePath));
+                  messenger.showSnackBar(const SnackBar(content: Text('已复制备份路径')));
+                },
+                child: const Text('复制路径'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dlgCtx),
+                child: const Text('完成'),
+              ),
+            ],
+          ),
+        );
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      passCtl.clear();
+      pass2Ctl.clear();
+      passCtl.dispose();
+      pass2Ctl.dispose();
     }
   }
 
@@ -920,65 +966,70 @@ class MyProfilePage extends ConsumerWidget {
       final preview = await ctrl.previewAccountBackup(path);
       if (!context.mounted) return;
       final passCtl = TextEditingController();
-      var overwrite = false;
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => StatefulBuilder(
-          builder: (ctx, setState) => AlertDialog(
-            title: const Text('备份预览与恢复确认'),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    '账号：${preview.displayName}\n'
-                    'npub：${preview.npub}\n'
-                    '消息：${preview.messageCount} 条 · 会话：${preview.conversationCount} 个\n'
-                    '媒体：${preview.includesMedia ? "${(preview.mediaBytes / 1024).toStringAsFixed(1)} KB" : "未包含"}',
-                    style: const TextStyle(fontSize: 13),
-                  ),
-                  if (preview.conflictExists) ...<Widget>[
-                    const SizedBox(height: 8),
-                    CheckboxListTile(
-                      value: overwrite,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text(
-                        '本地已存在该账号，允许覆盖本地副本',
-                        style: TextStyle(fontSize: 13, color: Colors.orange),
+      try {
+        var overwrite = false;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (dlgCtx) => StatefulBuilder(
+            builder: (ctx, setState) => AlertDialog(
+              title: const Text('备份预览与恢复确认'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      '账号：${preview.displayName}\n'
+                      'npub：${preview.npub}\n'
+                      '消息：${preview.messageCount} 条 · 会话：${preview.conversationCount} 个\n'
+                      '媒体：${preview.includesMedia ? "${(preview.mediaBytes / 1024).toStringAsFixed(1)} KB" : "未包含"}',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    if (preview.conflictExists) ...<Widget>[
+                      const SizedBox(height: 8),
+                      CheckboxListTile(
+                        value: overwrite,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          '本地已存在该账号，允许覆盖本地副本',
+                          style: TextStyle(fontSize: 13, color: Colors.orange),
+                        ),
+                        onChanged: (v) => setState(() => overwrite = v ?? false),
                       ),
-                      onChanged: (v) => setState(() => overwrite = v ?? false),
+                    ],
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: passCtl,
+                      obscureText: true,
+                      decoration: const InputDecoration(labelText: '输入备份加密口令'),
                     ),
                   ],
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: passCtl,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: '输入备份加密口令'),
-                  ),
-                ],
+                ),
               ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.pop(dlgCtx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(dlgCtx, true),
+                  child: const Text('解密并恢复'),
+                ),
+              ],
             ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(dlgCtx, false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dlgCtx, true),
-                child: const Text('解密并恢复'),
-              ),
-            ],
           ),
-        ),
-      );
-      if (ok != true || !context.mounted) return;
-      await ctrl.importAccountBackup(
-        filePath: path,
-        passphrase: passCtl.text,
-        overwriteExisting: overwrite,
-      );
-      messenger.showSnackBar(const SnackBar(content: Text('加密备份恢复成功并已切换账号')));
+        );
+        if (ok != true || !context.mounted) return;
+        await ctrl.importAccountBackup(
+          filePath: path,
+          passphrase: passCtl.text,
+          overwriteExisting: overwrite,
+        );
+        messenger.showSnackBar(const SnackBar(content: Text('加密备份恢复成功并已切换账号')));
+      } finally {
+        passCtl.clear();
+        passCtl.dispose();
+      }
     } on Object catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('$e')));
     }

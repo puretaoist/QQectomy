@@ -19,7 +19,8 @@ Future<EchoConversation?> showAddContactDialog(
   final npubCtl = TextEditingController();
   final emailCtl = TextEditingController();
 
-  final ok = await showDialog<bool>(
+  try {
+    final ok = await showDialog<bool>(
     context: context,
     builder: (dlgCtx) => StatefulBuilder(
       builder: (ctx, setState) {
@@ -149,6 +150,11 @@ Future<EchoConversation?> showAddContactDialog(
     messenger.showSnackBar(SnackBar(content: Text('$e')));
     return null;
   }
+  } finally {
+    nameCtl.dispose();
+    npubCtl.dispose();
+    emailCtl.dispose();
+  }
 }
 
 /// 选人建群对话框：优先从已有联系人搜索多选 + 可选手动粘贴，统一含自己最多 10 人上限。
@@ -162,7 +168,8 @@ Future<EchoConversation?> showCreateGroupDialog(
   final selectedIds = <String>{};
   var showManual = ctrl.contacts.isEmpty;
 
-  final ok = await showDialog<bool>(
+  try {
+    final ok = await showDialog<bool>(
     context: context,
     builder: (dlgCtx) => StatefulBuilder(
       builder: (ctx, setState) {
@@ -312,5 +319,10 @@ Future<EchoConversation?> showCreateGroupDialog(
   } on Object catch (e) {
     messenger.showSnackBar(SnackBar(content: Text('$e')));
     return null;
+  }
+  } finally {
+    titleCtl.dispose();
+    filterCtl.dispose();
+    manualCtl.dispose();
   }
 }
