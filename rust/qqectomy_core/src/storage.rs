@@ -891,6 +891,14 @@ mod tests {
         assert!(s.claim_due_outbox(100, 4).unwrap().is_empty());
         s.reset_stale_outbox(200).unwrap();
         assert!(s.claim_due_outbox(200, 4).unwrap().is_empty());
+        s.reset_stale_outbox(280).unwrap();
+        assert!(s.claim_due_outbox(280, 4).unwrap().is_empty());
+        s.reset_stale_outbox(281).unwrap();
+        let recovered = s.claim_due_outbox(281, 4).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].message_id, msg.id);
+        assert_eq!(recovered[0].attempts, 1);
+        assert!(s.claim_due_outbox(281, 4).unwrap().is_empty());
         s.reset_stale_outbox(500).unwrap();
         let again = s.claim_due_outbox(500, 4).unwrap();
         assert_eq!(again.len(), 1);
