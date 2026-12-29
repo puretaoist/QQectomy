@@ -4,6 +4,8 @@
 /// - 新消息 250ms TG 弹性入场 + 毛玻璃「跳到底部」圆钮 + 单击气泡毛玻璃操作浮层
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -26,16 +28,19 @@ class ChatPane extends ConsumerStatefulWidget {
     super.key,
     required this.conversationId,
     this.onBack,
+    this.active = true,
   });
 
   final String conversationId;
   final VoidCallback? onBack;
+  final bool active;
 
   @override
   ConsumerState<ChatPane> createState() => _ChatPaneState();
 }
 
-class _ChatPaneState extends ConsumerState<ChatPane> {
+class _ChatPaneState extends ConsumerState<ChatPane>
+    with WidgetsBindingObserver {
   final TextEditingController _input = TextEditingController();
   final _composerKey = GlobalKey();
   double? _composerHeight;
@@ -49,6 +54,7 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
       }
     });
   }
+
   final TextEditingController _searchCtl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
@@ -56,11 +62,22 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   PickedFileInfo? _pendingFile;
   bool _sending = false;
   bool _loadingOlder = false;
-  bool _noMoreOlder = false;
+  String? _oldestId;
+  bool get _noMoreOlder {
+    final messages = _controller.messagesOf(widget.conversationId);
+    return messages.isEmpty || messages.first.id == _oldestId;
+  }
   bool _hasText = false;
   bool _atBottom = true;
+  bool _appInForeground = true;
   bool _searching = false;
   String _searchQuery = '';
+  Timer? _draftTimer;
+  late final EchoController _controller;
+  late final String _draftAccount;
+  bool _restoringDraft = false;
+  int _draftGeneration = 0;
+  bool _sentInSession = false;
 
   /// 已展示过的消息 ID，避免翻历史时反复播放入场动画。
   final Set<String> _seenIds = <String>{};
@@ -68,46 +85,159 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   @override
   void initState() {
     super.initState();
+    _controller = ref.read(echoControllerProvider);
+    _draftAccount = _controller.identity?.pubkeyHex ?? '';
+    _controller.updateConversationVisibility(
+          conversationId: widget.conversationId,
+          appInForeground: true,
+          atBottom: true,
+        );
+    WidgetsBinding.instance.addObserver(this);
     _measureComposer();
     _input.addListener(() {
       final nonEmpty = _input.text.trim().isNotEmpty;
-      if (nonEmpty != _hasText) setState(() => _hasText = nonEmpty);
+      if (nonEmpty != _hasText) {
+        setState(() => _hasText = nonEmpty);
+      }
+      if (!_restoringDraft) _scheduleDraftSave();
     });
     _scroll.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ref.read(echoControllerProvider).openConversation(widget.conversationId);
+      unawaited(_initConversation(widget.conversationId));
     });
+  }
+
+  Future<void> _initConversation(String cid) async {
+    final generation = ++_draftGeneration;
+    await ref.read(echoControllerProvider).openConversation(cid);
+    if (!mounted ||
+        widget.conversationId != cid ||
+        _controller.identity?.pubkeyHex != _draftAccount) {
+      return;
+    }
+    final draft = await _controller.getDraft(cid);
+    if (!mounted ||
+        _controller.identity?.pubkeyHex != _draftAccount ||
+        widget.conversationId != cid ||
+        generation != _draftGeneration ||
+        _sentInSession ||
+        _input.text.isNotEmpty) {
+      return;
+    }
+    if (draft.isNotEmpty) {
+      _restoringDraft = true;
+      _input.text = draft;
+      _input.selection = TextSelection.collapsed(offset: draft.length);
+      _restoringDraft = false;
+    }
+  }
+
+  void _scheduleDraftSave() {
+    _draftGeneration++;
+    _draftTimer?.cancel();
+    final cid = widget.conversationId;
+    final text = _input.text;
+    _draftTimer = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted || widget.conversationId != cid) return;
+      unawaited(_controller.setDraft(cid, text, expectedAccount: _draftAccount));
+    });
+  }
+
+  void _flushDraft([String? cid]) {
+    if (_draftTimer?.isActive != true) return;
+    _draftTimer?.cancel();
+    unawaited(_controller.setDraft(cid ?? widget.conversationId, _input.text,
+        expectedAccount: _draftAccount));
   }
 
   @override
   void didUpdateWidget(covariant ChatPane oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.conversationId != widget.conversationId) {
+      _flushDraft(oldWidget.conversationId);
+      _restoringDraft = true;
+      _input.clear();
+      _restoringDraft = false;
+      ref.read(echoControllerProvider).updateConversationVisibility(
+            conversationId: oldWidget.conversationId,
+            attached: false,
+            appInForeground: _appInForeground,
+            atBottom: false,
+          );
+      ref.read(echoControllerProvider).updateConversationVisibility(
+            conversationId: widget.conversationId,
+            appInForeground: _appInForeground,
+            atBottom: true,
+          );
       _pendingFile = null;
-      _noMoreOlder = false;
+      _oldestId = null;
+      _loadingOlder = false;
       _searching = false;
       _searchQuery = '';
       _searchCtl.clear();
       _seenIds.clear();
       _atBottom = true;
+      _sentInSession = false;
+      _draftGeneration++;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        ref
-            .read(echoControllerProvider)
-            .openConversation(widget.conversationId);
+        unawaited(_initConversation(widget.conversationId));
       });
     }
   }
 
   @override
   void dispose() {
+    _flushDraft();
+    _draftTimer?.cancel();
+    _controller.updateConversationVisibility(
+          conversationId: widget.conversationId,
+          attached: false,
+          appInForeground: _appInForeground,
+          atBottom: false,
+        );
+    WidgetsBinding.instance.removeObserver(this);
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
     _input.dispose();
     _searchCtl.dispose();
     _searchFocus.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground == _appInForeground) return;
+    setState(() => _appInForeground = foreground);
+    if (foreground) {
+      unawaited(ref.read(echoControllerProvider).resumeSync());
+      unawaited(_catchUpLatestIfNeeded());
+    }
+    _reportVisibility();
+  }
+
+  Future<void> _catchUpLatestIfNeeded() async {
+    final ctrl = ref.read(echoControllerProvider);
+    if (ctrl.hasDroppedTail(widget.conversationId)) {
+      await ctrl.refreshLatestMessages(widget.conversationId);
+    }
+  }
+
+  void _reportVisibility([List<EchoMessage>? frame]) {
+    if (!mounted) return;
+    final ctrl = ref.read(echoControllerProvider);
+    final visible = widget.active && _atBottom && !_searching &&
+        (ModalRoute.of(context)?.isCurrent ?? true);
+    ctrl.updateConversationVisibility(
+      conversationId: widget.conversationId,
+      appInForeground: _appInForeground,
+      atBottom: visible,
+      renderedMessageIds: visible
+          ? frame?.map((m) => m.id).toList(growable: false)
+          : null,
+    );
   }
 
   void _onScroll() {
@@ -117,6 +247,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     if (atBottom != _atBottom) {
       setState(() => _atBottom = atBottom);
     }
+    if (atBottom) unawaited(_catchUpLatestIfNeeded());
+    _reportVisibility();
     // 反向列表顶端（maxScrollExtent）即更早的历史消息：靠近时自动静默加载
     if (!_loadingOlder &&
         !_noMoreOlder &&
@@ -129,23 +261,30 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   Future<void> _loadOlder() async {
     if (_loadingOlder || _noMoreOlder) return;
     setState(() => _loadingOlder = true);
-    final loaded = await ref
-        .read(echoControllerProvider)
-        .loadOlderMessages(widget.conversationId);
-    if (!mounted) return;
-    setState(() {
-      _loadingOlder = false;
-      if (!loaded) _noMoreOlder = true;
-    });
+    final cid = widget.conversationId;
+    try {
+      final hasMore = await _controller.loadOlderMessages(cid);
+      if (!mounted || widget.conversationId != cid) return;
+      final messages = _controller.messagesOf(cid);
+      if (!hasMore && messages.isNotEmpty) _oldestId = messages.first.id;
+    } finally {
+      if (mounted && widget.conversationId == cid) {
+        setState(() => _loadingOlder = false);
+      }
+    }
   }
 
   void _jumpToLatest() {
     if (!_scroll.hasClients) return;
+    unawaited(_catchUpLatestIfNeeded());
     _scroll.animateTo(
       0,
       duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
     );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _reportVisibility();
+    });
   }
 
   EchoConversation? _findConv(EchoController ctrl) {
@@ -166,18 +305,36 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
   Future<void> _send() async {
     if (_sending) return;
     final text = _input.text.trim();
+    final cid = widget.conversationId;
+    final generation = _draftGeneration;
+    if (_controller.identity?.pubkeyHex != _draftAccount) return;
     final file = _pendingFile;
     if (text.isEmpty && file == null) return;
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _sending = true);
     try {
       await ref.read(echoControllerProvider).sendMessage(
-        conversationId: widget.conversationId,
-        body: text,
-        attachmentPath: file?.path,
-        attachmentName: file?.name,
-      );
+            conversationId: widget.conversationId,
+            body: text,
+            attachmentPath: file?.path,
+            attachmentName: file?.name,
+          );
+      if (!mounted ||
+          cid != widget.conversationId ||
+          _controller.identity?.pubkeyHex != _draftAccount) {
+        return;
+      }
+      _sentInSession = true;
+      if (generation != _draftGeneration) {
+        setState(() => _pendingFile = null);
+        return;
+      }
+      _draftGeneration++;
+      _draftTimer?.cancel();
+      unawaited(_controller.setDraft(cid, '', expectedAccount: _draftAccount));
+      _restoringDraft = true;
       _input.clear();
+      _restoringDraft = false;
       if (mounted) setState(() => _pendingFile = null);
       _jumpToLatest();
     } on Object catch (e) {
@@ -232,18 +389,17 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
             messenger.showSnackBar(const SnackBar(content: Text('已复制消息文本')));
           },
         ),
-      if (msg.status == MessageStatus.failed)
+      if (msg.outgoing &&
+          (msg.status == MessageStatus.failed ||
+              msg.status == MessageStatus.unconfirmed))
         TgPopupAction(
           icon: Icons.refresh_rounded,
-          label: '重新发送',
+          label: msg.status == MessageStatus.unconfirmed
+              ? '重新发送（可能重复）'
+              : '重新发送',
           onTap: () async {
             try {
-              await ctrl.sendMessage(
-                conversationId: widget.conversationId,
-                body: msg.body,
-                attachmentPath: msg.attachmentPath,
-                attachmentName: msg.attachmentName,
-              );
+              await ctrl.retryMessage(msg.id);
             } on Object catch (e) {
               messenger.showSnackBar(SnackBar(content: Text('$e')));
             }
@@ -255,9 +411,9 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
         onTap: () {
           if (!mounted) return;
           final latest = ctrl.messagesOf(msg.conversationId).firstWhere(
-            (item) => item.id == msg.id,
-            orElse: () => msg,
-          );
+                (item) => item.id == msg.id,
+                orElse: () => msg,
+              );
           showMessageInfoSheet(context, latest);
         },
       ),
@@ -278,6 +434,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final ctrl = ref.watch(echoControllerProvider);
     final conv = _findConv(ctrl);
     final allMsgs = ctrl.messagesOf(widget.conversationId);
+    final frameCid = widget.conversationId;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.conversationId == frameCid) {
+        _reportVisibility(allMsgs);
+      }
+    });
     final q = _searchQuery.trim().toLowerCase();
     final msgs = q.isEmpty
         ? allMsgs
@@ -291,7 +453,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
 
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final listTopPad = topInset + TgChatHeader.totalHeight + 8;
-    final listBottomPad = (_composerHeight ?? TgChatInputBar.reserve(context)) + 10;
+    final listBottomPad =
+        (_composerHeight ?? TgChatInputBar.reserve(context)) + 10;
 
     final p2pConnected = ctrl.p2pStatus.isPeerConnected(conv?.peerPubkey);
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
@@ -334,7 +497,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                         return false;
                       },
                       child: ListView.builder(
-                        key: ValueKey<String>('msglist-${widget.conversationId}'),
+                        key: ValueKey<String>(
+                            'msglist-${widget.conversationId}'),
                         controller: _scroll,
                         reverse: true,
                         padding: EdgeInsets.only(
@@ -363,16 +527,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                           final next =
                               idx + 1 < msgs.length ? msgs[idx + 1] : null;
 
-                          final showDateChip =
-                              prev == null ||
+                          final showDateChip = prev == null ||
                               !_sameDay(prev.createdAt, cur.createdAt);
-                          final isFirst =
-                              showDateChip ||
+                          final isFirst = showDateChip ||
                               prev.senderId != cur.senderId ||
                               prev.outgoing != cur.outgoing ||
                               (cur.createdAt - prev.createdAt).abs() > 180;
-                          final isLast =
-                              next == null ||
+                          final isLast = next == null ||
                               !_sameDay(cur.createdAt, next.createdAt) ||
                               next.senderId != cur.senderId ||
                               next.outgoing != cur.outgoing ||
@@ -388,7 +549,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                                 onTap: () => _openBubbleMenu(bCtx, cur, ctrl),
                                 child: MessageBubble(
                                   message: cur,
-                                  onLongPress: () => _openBubbleMenu(bCtx, cur, ctrl),
+                                  onLongPress: () =>
+                                      _openBubbleMenu(bCtx, cur, ctrl),
                                   showSender:
                                       conv?.kind == ConversationKind.group,
                                   isFirst: isFirst,
@@ -465,9 +627,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
               title: conv?.title ?? '对话',
               subtitle: subtitle,
               isGroup: conv?.kind == ConversationKind.group,
-              avatarPath: conv == null
-                  ? null
-                  : ctrl.avatarPathForConversation(conv),
+              avatarPath:
+                  conv == null ? null : ctrl.avatarPathForConversation(conv),
               avatarCorners: prefs.avatarCorners,
               currentRoute: conv?.preferredRoute ?? RoutePreference.auto,
               onBack: widget.onBack,
@@ -626,7 +787,8 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                         onSend: _send,
                         onPickAttachment: _pickFile,
                         onToggleVoice: _toggleVoiceRecord,
-                        onCancelVoice: () => ctrl.stopVoiceRecording(cancel: true),
+                        onCancelVoice: () =>
+                            ctrl.stopVoiceRecording(cancel: true),
                         onClearPendingFile: () =>
                             setState(() => _pendingFile = null),
                       ),

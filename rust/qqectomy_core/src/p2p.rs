@@ -7,7 +7,9 @@
 //! - 文件传输：1100B 分块、滑动窗口流控、累计 ACK 重传、取消、进度回调、`.part` 断点续传、
 //!   完整 SHA-256 校验后原子改名、同哈希并发去重
 
-use crate::crypto::{nip44_conversation_key, parse_pubkey, verify_schnorr, EchoKeyPair};
+use crate::crypto::{
+    compute_file_sha256, nip44_conversation_key, parse_pubkey, verify_schnorr, EchoKeyPair,
+};
 use crate::models::{ContentDescriptor, P2pConfig, P2pPeerStatus, P2pStatus, P2pTransferProgress};
 use crate::nostr::now_unix_secs;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -489,20 +491,6 @@ fn random_session_id() -> [u8; 16] {
     let mut id = [0u8; 16];
     OsRng.fill_bytes(&mut id);
     id
-}
-
-fn compute_file_sha256(path: &Path) -> Result<String, P2pError> {
-    let mut f = File::open(path).map_err(|e| P2pError::Io(e.to_string()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| P2pError::Io(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 struct PeerSession {

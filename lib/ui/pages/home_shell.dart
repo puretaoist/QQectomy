@@ -89,6 +89,9 @@ class _HomeShellState extends ConsumerState<HomeShell> {
         _searchFocus.unfocus();
       }
     });
+    final isWide = AppBreakpoints.isTablet(MediaQuery.sizeOf(context).width);
+    ref.read(echoControllerProvider).setPrimaryConversation(
+        isWide || idx == 0 ? _selectedConversationId : null);
     if (_pageCtl.hasClients) {
       _pageCtl.animateToPage(
         idx,
@@ -99,6 +102,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   void _openConversation(String convId) {
+    ref.read(echoControllerProvider).setPrimaryConversation(convId);
     setState(() {
       _selectedConversationId = convId;
       _tab = 0;
@@ -112,6 +116,7 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   void _closeChat() {
+    ref.read(echoControllerProvider).setPrimaryConversation(null);
     setState(() => _selectedConversationId = null);
   }
 
@@ -276,7 +281,8 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                         left: 0,
                         right: 0,
                         bottom: bottomInset,
-                        child: _animatedTabBar(Center(child: bar), show: showBar),
+                        child:
+                            _animatedTabBar(Center(child: bar), show: showBar),
                       ),
                     ],
                   ),
@@ -369,19 +375,19 @@ class _HomeShellState extends ConsumerState<HomeShell> {
   }
 
   Widget _animatedTabBar(Widget child, {required bool show}) => IgnorePointer(
-    ignoring: !show,
-    child: AnimatedSlide(
-      duration: Motion.fast,
-      curve: Curves.easeOutCubic,
-      offset: show ? Offset.zero : const Offset(0, 0.35),
-      child: AnimatedOpacity(
-        duration: Motion.fast,
-        curve: Curves.easeOutCubic,
-        opacity: show ? 1 : 0,
-        child: child,
-      ),
-    ),
-  );
+        ignoring: !show,
+        child: AnimatedSlide(
+          duration: Motion.fast,
+          curve: Curves.easeOutCubic,
+          offset: show ? Offset.zero : const Offset(0, 0.35),
+          child: AnimatedOpacity(
+            duration: Motion.fast,
+            curve: Curves.easeOutCubic,
+            opacity: show ? 1 : 0,
+            child: child,
+          ),
+        ),
+      );
 
   Widget _buildChatsTab({
     required BuildContext context,
@@ -497,15 +503,16 @@ class _HomeShellState extends ConsumerState<HomeShell> {
                             requests: pendingReqs,
                             onRespond: (cid, action) =>
                                 ctrl.respondMessageRequest(
-                                  conversationId: cid,
-                                  action: action,
-                                ),
+                              conversationId: cid,
+                              action: action,
+                            ),
                           ),
-                        for (int i = 0; i < filteredConvs.length; i++) ...<Widget>[
+                        for (int i = 0;
+                            i < filteredConvs.length;
+                            i++) ...<Widget>[
                           ConversationRow(
                             conversation: filteredConvs[i],
-                            selected:
-                                wide &&
+                            selected: wide &&
                                 filteredConvs[i].id == _selectedConversationId,
                             avatarPath: ctrl.avatarPathForConversation(
                               filteredConvs[i],
@@ -727,40 +734,40 @@ class _EmptyConversations extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Center(
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 28),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Icon(Icons.bolt, size: 54, color: TelegramColors.accent),
-          const SizedBox(height: 12),
-          Text(
-            '零服务器轻量 IM',
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-              color: TelegramColors.textPrimary,
-            ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.bolt, size: 54, color: TelegramColors.accent),
+              const SizedBox(height: 12),
+              Text(
+                '零服务器轻量 IM',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w600,
+                  color: TelegramColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Nostr 主力秒级端到端加密聊天，\n大附件或离线兜底自动走 QQ 邮箱 / 标准邮箱。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 18),
+              FilledButton.icon(
+                onPressed: onAdd,
+                icon: const Icon(Icons.person_add_alt_1),
+                label: const Text('添加第一位联系人'),
+              ),
+            ],
           ),
-          const SizedBox(height: 6),
-          Text(
-            'Nostr 主力秒级端到端加密聊天，\n大附件或离线兜底自动走 QQ 邮箱 / 标准邮箱。',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 13.5,
-              color: TelegramColors.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 18),
-          FilledButton.icon(
-            onPressed: onAdd,
-            icon: const Icon(Icons.person_add_alt_1),
-            label: const Text('添加第一位联系人'),
-          ),
-        ],
-      ),
-    ),
-  );
+        ),
+      );
 }
 
 class _WideChatPlaceholder extends StatelessWidget {
@@ -769,35 +776,35 @@ class _WideChatPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ColoredBox(
-    color: TelegramColors.bgChat,
-    child: Center(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-        decoration: BoxDecoration(
-          color: TelegramColors.isDark
-              ? Colors.black.withValues(alpha: 0.28)
-              : Colors.black.withValues(alpha: 0.08),
-          borderRadius: BorderRadius.circular(18),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              '选择一个对话开始加密聊天',
-              style: TextStyle(
-                fontSize: 14.5,
-                color: TelegramColors.textPrimary,
-              ),
+        color: TelegramColors.bgChat,
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            decoration: BoxDecoration(
+              color: TelegramColors.isDark
+                  ? Colors.black.withValues(alpha: 0.28)
+                  : Colors.black.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(18),
             ),
-            const SizedBox(height: 10),
-            TextButton.icon(
-              onPressed: onAdd,
-              icon: const Icon(Icons.person_add_alt_1, size: 18),
-              label: const Text('或新建私聊 / 加密小群'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  '选择一个对话开始加密聊天',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    color: TelegramColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextButton.icon(
+                  onPressed: onAdd,
+                  icon: const Icon(Icons.person_add_alt_1, size: 18),
+                  label: const Text('或新建私聊 / 加密小群'),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
-      ),
-    ),
-  );
+      );
 }

@@ -168,8 +168,9 @@ impl EchoEngine {
         let kp = self.keys.guard().clone();
         let st = self.storage.clone();
         let evs = self.events.clone();
+        let sync_lock = self.email_sync_lock.clone();
         self.rt.spawn(async move {
-            Self::run_email_sync_once(&st, &evs, &cfg, &kp).await;
+            Self::run_email_sync_once(&st, &evs, &cfg, &kp, &sync_lock).await;
         });
         Ok(json!({ "started": true }))
     }

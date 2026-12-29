@@ -54,7 +54,21 @@ impl Storage {
                 ],
             )?;
             tx.execute("DELETE FROM conversations WHERE id = ?1", params![from_id])?;
+            tx.execute(
+                "UPDATE conversations
+                 SET unread_count = (
+                     SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = ?1 AND outgoing = 0
+                       AND rowid > read_seq
+                 )
+                 WHERE id = ?1 AND read_seq > 0",
+                params![into_id],
+            )?;
         }
+        tx.execute(
+            "UPDATE attachment_manifests SET conversation_id = ?2 WHERE conversation_id = ?1",
+            params![from_id, into_id],
+        )?;
         tx.execute("DELETE FROM contacts WHERE id = ?1", params![from_id])?;
         tx.commit()?;
         Ok(())
@@ -161,10 +175,64 @@ impl Storage {
 
     pub fn mark_conversation_read(&self, id: &str) -> Result<(), StorageError> {
         self.conn.execute(
-            "UPDATE conversations SET unread_count = 0 WHERE id = ?1",
+            "UPDATE conversations
+             SET unread_count = 0,
+                 read_seq = MAX(read_seq, COALESCE((SELECT MAX(rowid) FROM messages WHERE conversation_id = ?1), 0))
+             WHERE id = ?1",
             params![id],
         )?;
         Ok(())
+    }
+
+    pub fn mark_rendered_messages_read(
+        &self,
+        id: &str,
+        rendered_ids: &[String],
+    ) -> Result<Option<Conversation>, StorageError> {
+        // 显示顺序按发送时间，已读水位按这帧中最新的本地入库记录。
+        let newest: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages
+             WHERE conversation_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+             ORDER BY rowid DESC LIMIT 1",
+                params![id, serde_json::to_string(rendered_ids)?],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match newest {
+            Some(mid) => self.mark_conversation_read_through(id, None, Some(&mid)),
+            None => self.get_conversation(id),
+        }
+    }
+
+    pub fn mark_conversation_read_through(
+        &self,
+        id: &str,
+        _up_to_ts: Option<i64>,
+        up_to_id: Option<&str>,
+    ) -> Result<Option<Conversation>, StorageError> {
+        if let Some(msg_id) = up_to_id.filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE conversations
+                 SET read_seq = MAX(read_seq, COALESCE((SELECT rowid FROM messages WHERE id = ?2 AND conversation_id = ?1), read_seq))
+                 WHERE id = ?1",
+                params![id, msg_id],
+            )?;
+            self.conn.execute(
+                "UPDATE conversations
+                 SET unread_count = (
+                     SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = ?1 AND outgoing = 0
+                       AND rowid > read_seq
+                 )
+                 WHERE id = ?1",
+                params![id],
+            )?;
+        } else {
+            self.mark_conversation_read(id)?;
+        }
+        self.get_conversation(id)
     }
 }
 

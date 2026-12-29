@@ -205,6 +205,16 @@ fn multi_account_isolation_and_no_nsec_in_get_identity() {
     assert_eq!(create_b["ok"], true);
     let pk_b = create_b["data"]["pubkey_hex"].as_str().unwrap().to_string();
     assert_ne!(pk_a, pk_b);
+    let draft_id = "dm:shared".to_owned();
+    eng.cmd_set_draft(draft_id.clone(), "B".into(), Some(pk_b.clone()))
+        .unwrap();
+    assert!(eng
+        .cmd_set_draft(draft_id.clone(), "A".into(), Some(pk_a.clone()))
+        .is_err());
+    assert_eq!(
+        eng.cmd_get_draft(draft_id, Some(pk_b.clone())).unwrap()["text"],
+        "B"
+    );
     assert_eq!(create_b["data"]["display_name"], "账号B");
     assert_eq!(
         eng.handle_command(r#"{"cmd":"list_conversations"}"#)["data"]

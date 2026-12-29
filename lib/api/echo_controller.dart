@@ -24,6 +24,31 @@ part 'controller_media.dart';
 /// 内存中每个会话最多保留的消息条数，严格防止长时间聊天内存膨胀。
 const int kMaxInMemoryMessagesPerChat = 200;
 
+int compareMessages(EchoMessage a, EchoMessage b) {
+  final ts = a.createdAt.compareTo(b.createdAt);
+  return ts != 0 ? ts : a.id.compareTo(b.id);
+}
+
+List<EchoMessage> mergeMessages(
+  List<EchoMessage> base,
+  List<EchoMessage> overlay,
+) {
+  final byId = <String, EchoMessage>{};
+  for (final m in base) {
+    byId[m.id] = m;
+  }
+  for (final m in overlay) {
+    final existing = byId[m.id];
+    byId[m.id] = existing != null &&
+            existing.status == MessageStatus.delivered &&
+            m.status != MessageStatus.delivered
+        ? existing
+        : m;
+  }
+  final list = byId.values.toList(growable: false)..sort(compareMessages);
+  return List<EchoMessage>.from(list);
+}
+
 final echoCoreClientProvider = Provider<EchoCoreClient>(
   (_) => NativeEchoCoreClient(),
 );
@@ -71,9 +96,20 @@ abstract class _EchoState extends ChangeNotifier {
 
   final Map<String, List<EchoMessage>> _messages =
       <String, List<EchoMessage>>{};
+  final Set<String> _tailDropped = <String>{};
+  final Map<String, List<String>> _markedThrough = {};
+  final Map<String, List<String>> _renderedIds = {};
   Timer? _pollTimer;
   Timer? _avatarRetry;
   bool _disposed = false;
+  bool _draining = false;
+  bool _drainAgain = false;
+  String? _visibleConversationId;
+  String? _primaryConversationId;
+  final Set<String> _mountedConversationIds = <String>{};
+  bool _appInForeground = true;
+  bool _listAtBottom = true;
+  int _openGeneration = 0;
   final _avatarAttempts = <String, ({int count, DateTime retryAt})>{};
   final _profileRefresh = <String>{};
   AudioRecorder? _recorder;
@@ -83,19 +119,19 @@ abstract class _EchoState extends ChangeNotifier {
   _EchoState(this.client);
 
   Future<void> _reloadCoreState();
+  Future<void> _syncVisibleRead() async {}
+  Future<void> refreshLatestMessages(String conversationId);
 
   int get connectedRelayCount =>
       relays.where((r) => r.enabled && r.connected).length;
 
   int get enabledRelayCount => relays.where((r) => r.enabled).length;
 
-  List<EchoConversation> get acceptedConversations => conversations
-      .where((c) => !c.isPendingRequest)
-      .toList(growable: false);
+  List<EchoConversation> get acceptedConversations =>
+      conversations.where((c) => !c.isPendingRequest).toList(growable: false);
 
-  List<EchoConversation> get pendingRequests => conversations
-      .where((c) => c.isPendingRequest)
-      .toList(growable: false);
+  List<EchoConversation> get pendingRequests =>
+      conversations.where((c) => c.isPendingRequest).toList(growable: false);
 
   List<EchoMessage> messagesOf(String conversationId) =>
       _messages[conversationId] ?? const <EchoMessage>[];
@@ -163,21 +199,25 @@ class EchoController extends _EchoState
   }
 
   Future<void> openConversation(String conversationId) async {
-    final raw =
-        (await client.command(Cmd.listMessages, <String, dynamic>{
-              'conversation_id': conversationId,
-              'limit': 50,
-            }))
-            as List<dynamic>;
-    _messages[conversationId] = raw
+    final generation = ++_openGeneration;
+    final account = identity?.pubkeyHex;
+    final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
+      'conversation_id': conversationId,
+      'limit': 50,
+    })) as List<dynamic>;
+    if (_disposed ||
+        identity?.pubkeyHex != account ||
+        generation != _openGeneration) {
+      return;
+    }
+    final loaded = raw
         .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
-    await client.command(Cmd.markRead, <String, dynamic>{
-      'conversation_id': conversationId,
-    });
-    conversations = conversations
-        .map((c) => c.id == conversationId ? c.copyWith(unreadCount: 0) : c)
-        .toList(growable: false);
+    _tailDropped.remove(conversationId);
+    _messages[conversationId] = mergeMessages(const <EchoMessage>[], loaded);
+    _listAtBottom = true;
+    await _syncVisibleRead();
+    if (_disposed || identity?.pubkeyHex != account) return;
     notifyListeners();
     for (final contact in contacts) {
       if (contact.id != conversationId ||
@@ -193,27 +233,142 @@ class EchoController extends _EchoState
     }
   }
 
+  void setPrimaryConversation(String? conversationId) {
+    if (_primaryConversationId != conversationId) _renderedIds.clear();
+    _primaryConversationId = conversationId;
+    _visibleConversationId = conversationId != null &&
+            _mountedConversationIds.contains(conversationId)
+        ? conversationId
+        : null;
+    unawaited(_syncVisibleRead());
+  }
+
+  void updateConversationVisibility({
+    required String? conversationId,
+    bool attached = true,
+    required bool appInForeground,
+    required bool atBottom,
+    String? renderedMessageId,
+    List<String>? renderedMessageIds,
+  }) {
+    if (conversationId == null) {
+      if (!attached) {
+        _mountedConversationIds.clear();
+      }
+    } else if (attached) {
+      _mountedConversationIds.add(conversationId);
+    } else {
+      _mountedConversationIds.remove(conversationId);
+    }
+    if (!attached) _renderedIds.remove(conversationId);
+    if (conversationId != null && conversationId != _primaryConversationId) {
+      return;
+    }
+    _appInForeground = appInForeground;
+    _listAtBottom = atBottom;
+    _visibleConversationId = attached ? conversationId : null;
+    if (conversationId != null) {
+      if (!attached || !atBottom || !appInForeground) {
+        _renderedIds.remove(conversationId);
+      } else if (renderedMessageIds != null) {
+        _renderedIds[conversationId] = List.unmodifiable(renderedMessageIds);
+      } else if (renderedMessageId != null) {
+        _renderedIds[conversationId] = [renderedMessageId];
+      }
+    }
+    unawaited(_syncVisibleRead());
+  }
+
+  @override
+  Future<void> _syncVisibleRead() async {
+    final cid = _visibleConversationId;
+    if (cid == null ||
+        !_appInForeground ||
+        !_listAtBottom ||
+        appLocked ||
+        _disposed) {
+      return;
+    }
+    final ids = _renderedIds[cid];
+    if (ids == null || ids.isEmpty || _tailDropped.contains(cid)) return;
+    if (listEquals(ids, _markedThrough[cid])) return;
+    final account = identity?.pubkeyHex;
+    _markedThrough[cid] = ids;
+    try {
+      final raw = await client.command(Cmd.markRead, <String, dynamic>{
+        'conversation_id': cid,
+        'up_to_id': ids.last,
+        'rendered_ids': ids,
+      });
+      if (_disposed ||
+          identity?.pubkeyHex != account ||
+          !identical(_markedThrough[cid], ids)) {
+        return;
+      }
+      if (raw is Map<String, dynamic> && raw['id'] != null) {
+        _upsertConversationInMemory(
+          EchoConversation.fromJson(raw),
+          notify: false,
+        );
+      } else {
+        conversations = conversations
+            .map((c) => c.id == cid ? c.copyWith(unreadCount: 0) : c)
+            .toList(growable: false);
+      }
+      notifyListeners();
+    } on Object {
+      if (identical(_markedThrough[cid], ids)) _markedThrough.remove(cid);
+    }
+  }
+
   Future<bool> loadOlderMessages(String conversationId) async {
-    final cur = _messages[conversationId] ?? const <EchoMessage>[];
+    final account = identity?.pubkeyHex;
+    final cur = List<EchoMessage>.from(
+      _messages[conversationId] ?? const <EchoMessage>[],
+    );
     if (cur.isEmpty) return false;
-    final raw =
-        (await client.command(Cmd.listMessages, <String, dynamic>{
-              'conversation_id': conversationId,
-              'before_ts': cur.first.createdAt,
-              'limit': 40,
-            }))
-            as List<dynamic>;
+    final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
+      'conversation_id': conversationId,
+      'before_ts': cur.first.createdAt,
+      'before_id': cur.first.id,
+      'limit': 40,
+    })) as List<dynamic>;
+    if (_disposed || identity?.pubkeyHex != account) return false;
     final older = raw
         .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
     if (older.isEmpty) return false;
-    final merged = <EchoMessage>[...older, ...cur];
-    if (merged.length > kMaxInMemoryMessagesPerChat) {
-      merged.removeRange(kMaxInMemoryMessagesPerChat, merged.length);
+    final latest = _messages[conversationId] ?? const <EchoMessage>[];
+    final merged = mergeMessages(older, latest);
+    final capped = merged.length > kMaxInMemoryMessagesPerChat
+        ? merged.sublist(0, kMaxInMemoryMessagesPerChat)
+        : merged;
+    if (merged.length > capped.length) {
+      _tailDropped.add(conversationId);
     }
-    _messages[conversationId] = merged;
+    _messages[conversationId] = capped;
     notifyListeners();
-    return true;
+    return older.length == 40;
+  }
+
+  bool hasDroppedTail(String conversationId) =>
+      _tailDropped.contains(conversationId);
+
+  @override
+  Future<void> refreshLatestMessages(String conversationId) async {
+    final account = identity?.pubkeyHex;
+    final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
+      'conversation_id': conversationId,
+      'limit': 50,
+    })) as List<dynamic>;
+    if (_disposed || identity?.pubkeyHex != account) return;
+    final loaded = raw
+        .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
+        .toList(growable: false);
+    _tailDropped.remove(conversationId);
+    _messages[conversationId] = mergeMessages(loaded, const <EchoMessage>[]);
+    await _syncVisibleRead();
+    notifyListeners();
   }
 
   Future<EchoConversation> upsertDirectChat({
@@ -345,7 +500,8 @@ class EchoController extends _EchoState
       'route': route.wire,
     });
     conversations = conversations
-        .map((c) => c.id == conversationId ? c.copyWith(preferredRoute: route) : c)
+        .map((c) =>
+            c.id == conversationId ? c.copyWith(preferredRoute: route) : c)
         .toList(growable: false);
     notifyListeners();
   }
@@ -366,9 +522,8 @@ class EchoController extends _EchoState
     });
     final msg = EchoMessage.fromJson(raw as Map<String, dynamic>);
     _insertMessageInMemory(msg);
-    final preview = msg.body.isNotEmpty
-        ? msg.body
-        : '[附件] ${msg.attachmentName ?? ''}';
+    final preview =
+        msg.body.isNotEmpty ? msg.body : '[附件] ${msg.attachmentName ?? ''}';
     conversations = conversations
         .map(
           (c) => c.id == conversationId
@@ -380,13 +535,75 @@ class EchoController extends _EchoState
     return msg;
   }
 
+  Future<EchoMessage> retryMessage(String messageId) async {
+    final raw = (await client.command(Cmd.retryMessage, <String, dynamic>{
+      'message_id': messageId,
+    })) as Map<String, dynamic>;
+    final msg = EchoMessage.fromJson(raw);
+    _upsertMessageInMemory(msg);
+    notifyListeners();
+    return msg;
+  }
+
+  Future<String> getDraft(String conversationId) async {
+    final account = identity?.pubkeyHex;
+    try {
+      final raw = (await client.command(Cmd.getDraft, <String, dynamic>{
+        'conversation_id': conversationId,
+        'expected_account': account,
+      })) as Map<String, dynamic>;
+      if (identity?.pubkeyHex != account) return '';
+      return (raw['text'] ?? '').toString();
+    } on Object {
+      return '';
+    }
+  }
+
+  Future<void> setDraft(String conversationId, String text,
+      {required String expectedAccount}) async {
+    if (_disposed ||
+        expectedAccount.isEmpty ||
+        identity?.pubkeyHex != expectedAccount) {
+      return;
+    }
+    try {
+      await client.command(Cmd.setDraft, <String, dynamic>{
+        'conversation_id': conversationId,
+        'text': text,
+        'expected_account': expectedAccount,
+      });
+    } on Object {
+      // 账号切换后 Rust 端按 expected_account 拒绝写入，不会清空新账号草稿。
+    }
+  }
+
+  Future<void> resumeSync() async {
+    try {
+      await _reloadCoreState();
+    } on Object {
+      // 本地状态照常可读，网络补收失败不影响界面。
+    }
+    if (connectedRelayCount < enabledRelayCount) {
+      try {
+        await client.command(Cmd.reconnectRelays);
+      } on Object {
+        // 中继重连失败由现有状态事件反馈，不阻塞后续邮箱补收。
+      }
+    }
+    if (emailConfig.enabled) {
+      try {
+        await client.command(Cmd.syncEmailNow);
+      } on Object {
+        // 邮箱未配置或临时不可用时保持本地历史可读。
+      }
+    }
+  }
+
   Future<List<EchoMessage>> searchMessages(String query) async {
-    final raw =
-        (await client.command(Cmd.searchMessages, <String, dynamic>{
-              'query': query,
-              'limit': 40,
-            }))
-            as List<dynamic>;
+    final raw = (await client.command(Cmd.searchMessages, <String, dynamic>{
+      'query': query,
+      'limit': 40,
+    })) as List<dynamic>;
     return raw
         .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
         .toList(growable: false);
@@ -458,9 +675,8 @@ class EchoController extends _EchoState
     final raw = await client.command(Cmd.saveEmailConfig, <String, dynamic>{
       'config': cfg.toJson(),
     });
-    final saved = raw is Map<String, dynamic>
-        ? EchoEmailConfig.fromJson(raw)
-        : cfg;
+    final saved =
+        raw is Map<String, dynamic> ? EchoEmailConfig.fromJson(raw) : cfg;
     emailConfig = saved;
     emailNote = saved.enabled ? '${saved.email} 已保存，准备同步' : '未启用';
     notifyListeners();

@@ -19,6 +19,7 @@ impl EchoEngine {
         let keys = self.keys.clone();
         let secrets = self.secrets.clone();
         let events = self.events.clone();
+        let sync_lock = self.email_sync_lock.clone();
         self.rt.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(45));
             loop {
@@ -33,7 +34,7 @@ impl EchoEngine {
                 }
                 cfg.auth_code = auth;
                 let kp = keys.guard().clone();
-                Self::run_email_sync_once(&storage, &events, &cfg, &kp).await;
+                Self::run_email_sync_once(&storage, &events, &cfg, &kp, &sync_lock).await;
             }
         });
     }
@@ -43,18 +44,29 @@ impl EchoEngine {
         events: &Arc<Mutex<VecDeque<CoreEvent>>>,
         cfg: &EmailConfig,
         kp: &EchoKeyPair,
+        lock: &Arc<tokio::sync::Mutex<()>>,
     ) {
+        let Ok(_guard) = lock.try_lock() else {
+            return;
+        };
+        let account_media = storage.guard().media_dir().to_owned();
         match fetch_new_emails(cfg, kp).await {
             Ok((new_uid, emails)) => {
+                for inc in &emails {
+                    if storage.guard().media_dir() != account_media.as_path() {
+                        return;
+                    }
+                    Self::ingest_email(storage, events, cfg, inc.clone());
+                }
                 if new_uid > cfg.last_uid {
                     let mut updated = cfg.clone();
                     updated.last_uid = new_uid;
                     // 绝不把授权码回写明文到 SQLite
                     updated.auth_code = String::new();
-                    let _ = storage.guard().save_email_config(&updated);
-                }
-                for inc in emails {
-                    Self::ingest_email(storage, events, cfg, inc);
+                    let store = storage.guard();
+                    if store.media_dir() == account_media.as_path() {
+                        let _ = store.save_email_config(&updated);
+                    }
                 }
                 Self::push_event(
                     events,
@@ -269,20 +281,35 @@ impl EchoEngine {
             }
         }
 
-        let (att_name, att_path, att_size) = if let Some((name, bytes)) = inc.attachment {
+        let msg_id = inc
+            .echo_msg_id
+            .clone()
+            .unwrap_or_else(|| format!("mail:{}", sha256_hex(inc.message_id.as_bytes())));
+        if let Some((ref name, ref bytes)) = inc.attachment {
+            if st.attachment_manifest(&msg_id).ok().flatten().is_some() {
+                Self::try_complete_manifest_attachment(
+                    &st,
+                    events,
+                    &msg_id,
+                    &conv_id,
+                    &inc,
+                    Some(name.as_str()),
+                    Some(bytes.as_slice()),
+                );
+                return;
+            }
+        }
+        let (att_name, att_path, att_size) = if let Some((name, bytes)) = &inc.attachment {
             let sz = bytes.len() as i64;
             let saved = st
-                .store_media_blob(&name, &bytes, inc.timestamp)
+                .store_media_blob(name, bytes, inc.timestamp)
                 .ok()
                 .map(|p| p.to_string_lossy().to_string());
-            (Some(name), saved, sz)
+            (Some(name.clone()), saved, sz)
         } else {
             (None, None, 0)
         };
 
-        let msg_id = inc
-            .echo_msg_id
-            .unwrap_or_else(|| format!("mail:{}", sha256_hex(inc.message_id.as_bytes())));
         let msg = Message {
             id: msg_id,
             conversation_id: conv_id.clone(),
@@ -309,5 +336,61 @@ impl EchoEngine {
                 );
             }
         }
+    }
+
+    pub(super) fn try_complete_manifest_attachment(
+        st: &Storage,
+        events: &Arc<Mutex<VecDeque<CoreEvent>>>,
+        msg_id: &str,
+        conv_id: &str,
+        inc: &IncomingEmail,
+        file_name: Option<&str>,
+        raw: Option<&[u8]>,
+    ) -> bool {
+        let Some((expected_conv, sender_pk, expected_sha, expected_size)) =
+            st.attachment_manifest(msg_id).ok().flatten()
+        else {
+            return false;
+        };
+        let (Some(file_name), Some(bytes)) = (file_name, raw) else {
+            return false;
+        };
+        if expected_conv != conv_id || conv_id.starts_with("mail:") {
+            return false;
+        }
+        if inc
+            .sender_pubkey_hex
+            .as_deref()
+            .is_some_and(|pk| pk != sender_pk)
+        {
+            return false;
+        }
+        let sender_bound = (inc.encrypted
+            && inc.sender_pubkey_hex.as_deref() == Some(sender_pk.as_str()))
+            || st
+                .find_contact_by_email(&inc.from_email)
+                .ok()
+                .flatten()
+                .is_some_and(|contact| {
+                    contact.pubkey_hex.as_deref() == Some(sender_pk.as_str())
+                        && (contact.email_verified || contact.trust_state == "mutual")
+                });
+        if !sender_bound {
+            return false;
+        }
+        if bytes.len() as u64 != expected_size || sha256_hex(bytes) != expected_sha {
+            return false;
+        }
+        let Ok(saved) = st.store_media_blob(file_name, bytes, inc.timestamp) else {
+            return false;
+        };
+        let path = saved.to_string_lossy().to_string();
+        if let Ok(Some(updated)) =
+            st.complete_message_attachment(msg_id, conv_id, &path, bytes.len() as i64)
+        {
+            Self::push_event(events, CoreEvent::MessageUpdated { message: updated });
+            return true;
+        }
+        true
     }
 }

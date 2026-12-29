@@ -28,12 +28,18 @@ impl EchoEngine {
         &self,
         conversation_id: String,
         before_ts: Option<i64>,
+        before_id: Option<String>,
         limit: Option<usize>,
     ) -> Result<Value, String> {
         let list = self
             .storage
             .guard()
-            .list_messages(&conversation_id, before_ts, limit.unwrap_or(50))
+            .list_messages_page(
+                &conversation_id,
+                before_ts,
+                before_id.as_deref(),
+                limit.unwrap_or(50),
+            )
             .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(list).unwrap())
     }
@@ -51,11 +57,76 @@ impl EchoEngine {
         Ok(serde_json::to_value(list).unwrap())
     }
 
-    pub(super) fn cmd_mark_read(&self, conversation_id: String) -> Result<Value, String> {
-        self.storage
-            .guard()
-            .mark_conversation_read(&conversation_id)
-            .map_err(|e| e.to_string())?;
+    pub(super) fn cmd_mark_read(
+        &self,
+        conversation_id: String,
+        up_to_ts: Option<i64>,
+        up_to_id: Option<String>,
+        rendered_ids: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        let store = self.storage.guard();
+        let updated = match rendered_ids {
+            Some(ids) if ids.len() > 200 => return Err("已读窗口过大".to_owned()),
+            Some(ids) => store.mark_rendered_messages_read(&conversation_id, &ids),
+            None => store.mark_conversation_read_through(
+                &conversation_id,
+                up_to_ts,
+                up_to_id.as_deref(),
+            ),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(serde_json::to_value(updated).unwrap())
+    }
+
+    fn check_draft_account(
+        store: &crate::storage::Storage,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(expected) = expected {
+            let current = store
+                .media_dir()
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|s| s.to_str());
+            if current != Some(expected) {
+                return Err("账号已切换，忽略过期草稿操作".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cmd_get_draft(
+        &self,
+        conversation_id: String,
+        expected_account: Option<String>,
+    ) -> Result<Value, String> {
+        let store = self.storage.guard();
+        Self::check_draft_account(&store, expected_account.as_deref())?;
+        let key = format!("draft:{}", conversation_id.trim());
+        let text = store
+            .get_meta(&key)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        Ok(json!({ "text": text }))
+    }
+
+    pub(super) fn cmd_set_draft(
+        &self,
+        conversation_id: String,
+        text: String,
+        expected_account: Option<String>,
+    ) -> Result<Value, String> {
+        let key = format!("draft:{}", conversation_id.trim());
+        if text.chars().count() > 16_000 {
+            return Err("草稿过长".to_string());
+        }
+        let st = self.storage.guard();
+        Self::check_draft_account(&st, expected_account.as_deref())?;
+        if text.is_empty() {
+            st.delete_meta(&key).map_err(|e| e.to_string())?;
+        } else {
+            st.set_meta(&key, &text).map_err(|e| e.to_string())?;
+        }
         Ok(json!({ "ok": true }))
     }
 }

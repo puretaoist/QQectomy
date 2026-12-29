@@ -17,6 +17,7 @@ mod email_threads;
 mod kv_relays;
 mod media;
 mod messages;
+mod outbox;
 
 /// 默认媒体缓存硬上限：128 MB（防止像传统 IM 一样吃光手机存储）。
 pub const DEFAULT_MEDIA_QUOTA_BYTES: u64 = 128 * 1024 * 1024;
@@ -152,6 +153,26 @@ impl Storage {
                 conversation_id TEXT NOT NULL,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS attachment_manifests (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                sender_pubkey TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS outbox_tasks (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_outbox_due
+                ON outbox_tasks(status, next_attempt_at ASC);
             ",
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
@@ -182,11 +203,24 @@ impl Storage {
         )?;
         self.ensure_column("conversations", "muted", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "avatar_sha256", "TEXT")?;
+        self.ensure_column("conversations", "read_ts", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("conversations", "read_id", "TEXT NOT NULL DEFAULT ''")?;
+        self.ensure_column("conversations", "read_seq", "INTEGER NOT NULL DEFAULT 0")?;
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS message_recipients (
+                message_id TEXT NOT NULL,
+                pubkey TEXT NOT NULL,
+                PRIMARY KEY(message_id, pubkey)
+             );
+             CREATE INDEX IF NOT EXISTS idx_msg_conv_rowid ON messages(conversation_id);",
+        )?;
         self.ensure_column(
-            "media_blobs",
-            "pinned",
+            "message_recipients",
+            "accepted",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column("media_blobs", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.clear_missing_attachment_paths()?;
         Ok(())
     }
 
@@ -212,9 +246,9 @@ impl Storage {
     pub fn stats(&self) -> Result<StorageStats, StorageError> {
         let db_bytes = fs::metadata(&self.db_path).map(|m| m.len()).unwrap_or(0);
         let media_bytes = self.media_bytes()?;
-        let message_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        let message_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         let conversation_count: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
@@ -252,11 +286,19 @@ mod tests {
                 transport, encrypted, outgoing, status, created_at)
              VALUES('new', 'chat', 'self', 'Self', '', 'nostr', 1, 1, 'sending', 1),
                    ('legacy', 'chat', 'self', 'Self', '', 'nostr', 1, 1, 'sent', 2)",
-            [],
-        ).unwrap();
-        let message = storage.update_message_status(
-            "new", MessageStatus::RelayAccepted, TransportKind::Nostr, None, None,
-        ).unwrap().unwrap();
+                [],
+            )
+            .unwrap();
+        let message = storage
+            .update_message_status(
+                "new",
+                MessageStatus::RelayAccepted,
+                TransportKind::Nostr,
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(message.status, MessageStatus::RelayAccepted);
         drop(storage);
         let storage = Storage::open(&dir).unwrap();
@@ -274,18 +316,27 @@ mod tests {
         let bytes = b"shared";
         let sha = sha256_hex(bytes);
         let path = storage.store_media_blob("first.png", bytes, 1).unwrap();
-        assert_eq!(storage.store_media_blob("second.bin", bytes, 2).unwrap(), path);
+        assert_eq!(
+            storage.store_media_blob("second.bin", bytes, 2).unwrap(),
+            path
+        );
         storage.set_meta("avatar_sha256", &sha).unwrap();
-        storage.conn.execute(
-            "INSERT INTO contacts(id, name, updated_at, trust_state, avatar_sha256)
+        storage
+            .conn
+            .execute(
+                "INSERT INTO contacts(id, name, updated_at, trust_state, avatar_sha256)
              VALUES('friend', 'Alice', 1, 'mutual', ?1)",
-            params![sha],
-        ).unwrap();
-        storage.conn.execute(
-            "INSERT INTO conversations(id, kind, title, avatar_sha256)
+                params![sha],
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO conversations(id, kind, title, avatar_sha256)
              VALUES('grp:test', 'group', 'Test', ?1)",
-            params![sha],
-        ).unwrap();
+                params![sha],
+            )
+            .unwrap();
         storage.set_media_pinned(&sha, false, 3).unwrap();
         storage.clear_media_cache().unwrap();
         assert!(path.exists());
@@ -295,31 +346,39 @@ mod tests {
         storage.prune_media_to_quota().unwrap();
         let group = storage.get_conversation("grp:test").unwrap().unwrap();
         assert_eq!(group.avatar_path.as_deref(), path.to_str());
-        storage.insert_message(&Message {
-            id: "sent".into(),
-            conversation_id: group.id.clone(),
-            sender_id: "self".into(),
-            sender_name: "Self".into(),
-            body: String::new(),
-            transport: TransportKind::P2p,
-            encrypted: true,
-            outgoing: true,
-            status: MessageStatus::Sent,
-            created_at: 4,
-            attachment_name: Some("first.png".into()),
-            attachment_path: group.avatar_path,
-            attachment_size: bytes.len() as i64,
-            error: None,
-            fallback_reason: None,
-        }).unwrap();
-        storage.conn.execute(
-            "UPDATE conversations SET left_or_removed = 1 WHERE id = ?1",
-            params![group.id],
-        ).unwrap();
+        storage
+            .insert_message(&Message {
+                id: "sent".into(),
+                conversation_id: group.id.clone(),
+                sender_id: "self".into(),
+                sender_name: "Self".into(),
+                body: String::new(),
+                transport: TransportKind::P2p,
+                encrypted: true,
+                outgoing: true,
+                status: MessageStatus::Sent,
+                created_at: 4,
+                attachment_name: Some("first.png".into()),
+                attachment_path: group.avatar_path,
+                attachment_size: bytes.len() as i64,
+                error: None,
+                fallback_reason: None,
+            })
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "UPDATE conversations SET left_or_removed = 1 WHERE id = ?1",
+                params![group.id],
+            )
+            .unwrap();
         storage.prune_media_to_quota().unwrap();
         storage.clear_media_cache().unwrap();
         assert!(path.exists());
-        storage.conn.execute("DELETE FROM messages WHERE id = 'sent'", []).unwrap();
+        storage
+            .conn
+            .execute("DELETE FROM messages WHERE id = 'sent'", [])
+            .unwrap();
         storage.clear_media_cache().unwrap();
         assert!(!path.exists());
         assert_eq!(storage.avatar_path(Some(&sha)), None);
@@ -380,7 +439,9 @@ mod tests {
         assert_eq!(page1[0].id, "m4");
         assert_eq!(page1[1].id, "m5");
 
-        let page2 = s.list_messages(&conv.id, Some(page1[0].created_at), 2).unwrap();
+        let page2 = s
+            .list_messages(&conv.id, Some(page1[0].created_at), 2)
+            .unwrap();
         assert_eq!(page2.len(), 2);
         assert_eq!(page2[0].id, "m2");
         assert_eq!(page2[1].id, "m3");
@@ -424,6 +485,317 @@ mod tests {
         assert_eq!(latest[0].transport, TransportKind::P2p);
         assert_eq!(latest[0].fallback_reason.as_deref(), Some("P2P 降级测试"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_second_cursor_pagination_and_conditional_read() {
+        let dir = tmp_dir("same_second_page");
+        let mut s = Storage::open(&dir).unwrap();
+        let cid = "dm:alice".to_string();
+        s.upsert_conversation(&Conversation {
+            id: cid.clone(),
+            kind: ConversationKind::Direct,
+            title: "Alice".to_string(),
+            peer_pubkey: Some("aa".repeat(32)),
+            peer_email: None,
+            members: vec![],
+            last_message: String::new(),
+            last_time: 0,
+            unread_count: 0,
+            preferred_route: RoutePreference::Auto,
+            request_state: "accepted".to_string(),
+            group_owner: None,
+            group_version: 1,
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
+        })
+        .unwrap();
+        for i in 0..121 {
+            let msg = Message {
+                id: format!("m{i:03}"),
+                conversation_id: cid.clone(),
+                sender_id: "alice".to_string(),
+                sender_name: "Alice".to_string(),
+                body: format!("body {i}"),
+                transport: TransportKind::Nostr,
+                encrypted: true,
+                outgoing: false,
+                status: MessageStatus::Sent,
+                created_at: 100,
+                attachment_name: None,
+                attachment_path: None,
+                attachment_size: 0,
+                error: None,
+                fallback_reason: None,
+            };
+            assert!(s.insert_message(&msg).unwrap());
+        }
+        let mut seen = Vec::new();
+        let mut cursor: Option<Message> = None;
+        loop {
+            let page = s
+                .list_messages_page(
+                    &cid,
+                    cursor.as_ref().map(|m| m.created_at),
+                    cursor.as_ref().map(|m| m.id.as_str()),
+                    37,
+                )
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.first().cloned();
+            seen.extend(page.into_iter().map(|m| m.id));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 121);
+
+        let c1 = s
+            .mark_conversation_read_through(&cid, Some(100), Some("m050"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.unread_count, 70);
+        s.mark_conversation_read_through(&cid, None, None).unwrap();
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 0);
+        let late = Message {
+            id: "m000-late".to_string(),
+            conversation_id: cid.clone(),
+            sender_id: "alice".to_string(),
+            sender_name: "Alice".to_string(),
+            body: "delayed".to_string(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 50,
+            attachment_name: None,
+            attachment_path: None,
+            attachment_size: 0,
+            error: None,
+            fallback_reason: None,
+        };
+        assert!(s.insert_message(&late).unwrap());
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        s.mark_conversation_read_through(&cid, Some(100), Some("m060"))
+            .unwrap();
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        s.mark_rendered_messages_read(&cid, &["missing".into(), "m120".into()])
+            .unwrap();
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        s.mark_rendered_messages_read(&cid, &[late.id, "m120".into()])
+            .unwrap();
+        assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 0);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_attachment_completion_and_corrupt_blob_repair() {
+        let dir = tmp_dir("manifest_complete");
+        let s = Storage::open(&dir).unwrap();
+        let cid = "dm:bob".to_string();
+        let sender = "bb".repeat(32);
+        s.upsert_conversation(&Conversation {
+            id: cid.clone(),
+            kind: ConversationKind::Direct,
+            title: "Bob".to_string(),
+            peer_pubkey: Some(sender.clone()),
+            peer_email: Some("{{EMAIL_qfspbwpb}}".to_string()),
+            members: vec![],
+            last_message: String::new(),
+            last_time: 0,
+            unread_count: 0,
+            preferred_route: RoutePreference::Auto,
+            request_state: "accepted".to_string(),
+            group_owner: None,
+            group_version: 1,
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
+        })
+        .unwrap();
+        let bytes = b"verified attachment bytes".to_vec();
+        let sha = sha256_hex(&bytes);
+        s.record_attachment_manifest("msg:one", &cid, &sender, &sha, bytes.len() as u64)
+            .unwrap();
+        let placeholder = Message {
+            id: "msg:one".to_string(),
+            conversation_id: cid.clone(),
+            sender_id: sender.clone(),
+            sender_name: "Bob".to_string(),
+            body: "manifest".to_string(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 10,
+            attachment_name: Some("a.bin".to_string()),
+            attachment_path: None,
+            attachment_size: bytes.len() as i64,
+            error: None,
+            fallback_reason: None,
+        };
+        assert!(s.insert_message(&placeholder).unwrap());
+        let saved = s.store_media_blob("a.bin", &bytes, 11).unwrap();
+        assert!(s.complete_from_manifest("msg:one").unwrap().is_some());
+        assert_eq!(
+            s.message_by_id("msg:one")
+                .unwrap()
+                .unwrap()
+                .attachment_path
+                .as_deref(),
+            Some(saved.to_string_lossy().as_ref())
+        );
+        assert!(s.get_conversation(&cid).unwrap().unwrap().unread_count == 1);
+        assert!(s.complete_from_manifest("msg:one").unwrap().is_none());
+
+        fs::write(&saved, b"corrupted").unwrap();
+        assert!(s.find_media_by_sha256(&sha).unwrap().is_none());
+        let repaired = s.store_media_blob("a.bin", &bytes, 12).unwrap();
+        assert_eq!(fs::read(&repaired).unwrap(), bytes);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_size_large_blob_is_repaired_before_reuse() {
+        let dir = tmp_dir("large_blob");
+        let s = Storage::open(&dir).unwrap();
+        let original = vec![3u8; 96 * 1024];
+        let path = s.store_media_blob("a.bin", &original, 10).unwrap();
+        fs::write(&path, vec![4u8; original.len()]).unwrap();
+        let repaired = s.store_media_blob("a.bin", &original, 11).unwrap();
+        assert_eq!(fs::read(repaired).unwrap(), original);
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_claim_retry_and_stale_recovery() {
+        let dir = tmp_dir("outbox_tasks");
+        let s = Storage::open(&dir).unwrap();
+        let msg = Message {
+            id: "msg:outbox1".to_string(),
+            conversation_id: "dm:alice".to_string(),
+            sender_id: "me".to_string(),
+            sender_name: "我".to_string(),
+            body: "retry me".to_string(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: true,
+            status: MessageStatus::Failed,
+            created_at: 10,
+            attachment_name: None,
+            attachment_path: None,
+            attachment_size: 0,
+            error: Some("部分接收者的中继投递未确认：中继拒收 — blocked: spam".to_string()),
+            fallback_reason: None,
+        };
+        s.conn
+            .execute(
+                "INSERT INTO messages(
+                    id, conversation_id, sender_id, sender_name, body,
+                    transport, encrypted, outgoing, status, created_at, attachment_size
+                 ) VALUES(?1,?2,?3,?4,?5,'nostr',1,1,'failed',10,0)",
+                params![
+                    msg.id,
+                    msg.conversation_id,
+                    msg.sender_id,
+                    msg.sender_name,
+                    msg.body
+                ],
+            )
+            .unwrap();
+        s.enqueue_outbox_task(&msg.id, 100).unwrap();
+        let claimed = s.claim_due_outbox(100, 4).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(s.claim_due_outbox(100, 4).unwrap().is_empty());
+        s.reset_stale_outbox(200).unwrap();
+        assert!(s.claim_due_outbox(200, 4).unwrap().is_empty());
+        s.reset_stale_outbox(500).unwrap();
+        let again = s.claim_due_outbox(500, 4).unwrap();
+        assert_eq!(again.len(), 1);
+        s.finish_outbox_task(&msg.id, None, None).unwrap();
+        assert!(s.claim_due_outbox(999, 4).unwrap().is_empty());
+        let group = Message {
+            id: "msg:group".into(),
+            conversation_id: "grp:mixed".into(),
+            status: MessageStatus::Sending,
+            ..msg
+        };
+        let peers = vec!["peer".to_owned()];
+        let mail = vec!["other@example.org".to_owned()];
+        assert!(s.insert_group_message(&group, &peers, &mail).unwrap());
+        assert!(!s
+            .insert_group_message(&group, &["new".into()], &[])
+            .unwrap());
+        assert_eq!(s.pending_recipients(&group.id).unwrap().len(), 2);
+        s.accept_recipient_channel(&group.id, false).unwrap();
+        assert_eq!(s.pending_recipients(&group.id).unwrap(), mail);
+        s.update_message_status(
+            &group.id,
+            MessageStatus::Failed,
+            TransportKind::P2p,
+            Some("smtp failed"),
+            None,
+        )
+        .unwrap();
+        assert!(s.claim_due_outbox(i64::MAX, 4).unwrap().is_empty());
+        s.accept_recipient_channel(&group.id, true).unwrap();
+        assert!(s.pending_recipients(&group.id).unwrap().is_empty());
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outgoing_attachment_survives_cache_eviction_but_incoming_does_not() {
+        let dir = tmp_dir("evict_pins");
+        let mut s = Storage::open(&dir).unwrap();
+        let cid = "dm:alice".to_string();
+        let out_bytes = vec![7u8; 4096];
+        let in_bytes = vec![8u8; 4096];
+        let out_path = s.store_media_blob("keep.pdf", &out_bytes, 10).unwrap();
+        let in_path = s.store_media_blob("drop.pdf", &in_bytes, 11).unwrap();
+        for (id, outgoing, path) in [
+            ("sent_keep", true, &out_path),
+            ("recv_drop", false, &in_path),
+        ] {
+            s.insert_message(&Message {
+                id: id.to_string(),
+                conversation_id: cid.clone(),
+                sender_id: "me".to_string(),
+                sender_name: "me".to_string(),
+                body: String::new(),
+                transport: TransportKind::P2p,
+                encrypted: true,
+                outgoing,
+                status: MessageStatus::Sent,
+                created_at: 10,
+                attachment_name: Some("a.pdf".to_string()),
+                attachment_path: Some(path.to_string_lossy().to_string()),
+                attachment_size: 4096,
+                error: None,
+                fallback_reason: None,
+            })
+            .unwrap();
+        }
+        s.set_media_quota_bytes(16 * 1024 * 1024).unwrap();
+        s.clear_media_cache().unwrap();
+        assert!(out_path.exists());
+        assert!(!in_path.exists());
+        assert_eq!(
+            s.message_by_id("recv_drop")
+                .unwrap()
+                .unwrap()
+                .attachment_path,
+            None
+        );
+        drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -51,6 +51,7 @@ impl Storage {
             )?;
             self.conn
                 .execute("DELETE FROM conversations WHERE id = ?1", params![id])?;
+            let _ = self.delete_meta(&format!("draft:{id}"));
         }
         Ok(())
     }

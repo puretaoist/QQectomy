@@ -63,11 +63,135 @@ impl Storage {
             "UPDATE conversations
              SET last_message = CASE WHEN ?2 >= last_time THEN ?3 ELSE last_message END,
                  last_time = CASE WHEN ?2 >= last_time THEN ?2 ELSE last_time END,
-                 unread_count = unread_count + ?4
+                 unread_count = unread_count + CASE
+                     WHEN ?4 = 0 THEN 0
+                     WHEN (SELECT rowid FROM messages WHERE id = ?5) > read_seq THEN 1
+                     ELSE 0
+                 END
              WHERE id = ?1",
-            params![msg.conversation_id, msg.created_at, preview, unread_inc],
+            params![
+                msg.conversation_id,
+                msg.created_at,
+                preview,
+                unread_inc,
+                msg.id
+            ],
         )?;
         Ok(true)
+    }
+
+    pub fn record_attachment_manifest(
+        &self,
+        message_id: &str,
+        conversation_id: &str,
+        sender_pubkey: &str,
+        sha256: &str,
+        size_bytes: u64,
+    ) -> Result<(), StorageError> {
+        let bound: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT conversation_id FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if bound.as_deref().is_some_and(|cid| cid != conversation_id) {
+            return Ok(());
+        }
+        let existing: Option<(String, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT conversation_id, sender_pubkey, size_bytes
+                 FROM attachment_manifests WHERE message_id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((cid, pk, size)) = existing {
+            if cid != conversation_id || pk != sender_pubkey || size != size_bytes as i64 {
+                return Ok(());
+            }
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO attachment_manifests(
+                message_id, conversation_id, sender_pubkey, sha256, size_bytes
+             ) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                message_id,
+                conversation_id,
+                sender_pubkey,
+                sha256,
+                size_bytes as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_message_attachment(
+        &self,
+        message_id: &str,
+        conversation_id: &str,
+        path: &str,
+        size_bytes: i64,
+    ) -> Result<Option<Message>, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE messages
+             SET attachment_path = ?3, attachment_size = ?4
+             WHERE id = ?1 AND conversation_id = ?2
+               AND attachment_path IS NULL AND outgoing = 0",
+            params![message_id, conversation_id, path, size_bytes],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.message_by_id(message_id)
+    }
+
+    pub fn attachment_manifest(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String, String, u64)>, StorageError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT conversation_id, sender_pubkey, sha256, size_bytes
+             FROM attachment_manifests WHERE message_id = ?1",
+                params![message_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn complete_from_manifest(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<Message>, StorageError> {
+        let Some((conv_id, _, sha256, size)) = self.attachment_manifest(message_id)? else {
+            return Ok(None);
+        };
+        let Some(path) = self.find_media_by_sha256(&sha256)? else {
+            return Ok(None);
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(None);
+        };
+        if bytes.len() as u64 != size || sha256_hex(&bytes) != sha256 {
+            return Ok(None);
+        }
+        self.complete_message_attachment(
+            message_id,
+            &conv_id,
+            &path.to_string_lossy(),
+            bytes.len() as i64,
+        )
     }
 
     pub fn recover_interrupted_messages(&self) -> Result<(), StorageError> {
@@ -119,7 +243,37 @@ impl Storage {
         if changed == 0 {
             return Ok(None);
         }
+        let _ = self.conn.execute(
+            "DELETE FROM outbox_tasks WHERE message_id = ?1",
+            params![id],
+        );
         self.message_by_id(id)
+    }
+
+    fn enqueue_outbox_retry(&self, id: &str, error: &str) {
+        let now = crate::nostr::now_unix_secs();
+        let delay = if error.starts_with("部分接收者的中继投递未确认：中继拒收") {
+            0
+        } else {
+            90
+        };
+        let _ = self.conn.execute(
+            "INSERT INTO outbox_tasks(
+                message_id, conversation_id, attempts, next_attempt_at, status, last_error, updated_at
+             )
+             SELECT id, conversation_id, 0, ?2, 'retry', ?3, ?1
+             FROM messages
+             WHERE id = ?4 AND outgoing = 1 AND status = 'failed' AND attachment_name IS NULL
+               AND transport <> 'email'
+               AND NOT EXISTS (SELECT 1 FROM message_recipients
+                    WHERE message_id = ?4 AND accepted = 0 AND instr(pubkey, '@') > 0)
+             ON CONFLICT(message_id) DO UPDATE SET
+                status = CASE WHEN outbox_tasks.status = 'running' THEN 'running' ELSE 'retry' END,
+                next_attempt_at = excluded.next_attempt_at,
+                last_error = excluded.last_error, updated_at = excluded.updated_at
+             WHERE outbox_tasks.attempts < 3",
+            params![now, now + delay, error, id],
+        );
     }
 
     pub fn update_message_status(
@@ -136,7 +290,9 @@ impl Storage {
                  transport = ?3,
                  error = ?4,
                  fallback_reason = COALESCE(?5, fallback_reason)
-             WHERE id = ?1 AND status <> 'delivered'",
+             WHERE id = ?1 AND status <> 'delivered'
+               AND (status <> 'unconfirmed' OR ?2 <> 'sending')
+               AND (status <> 'relay_accepted' OR ?2 IN ('relay_accepted', 'delivered'))",
             params![
                 id,
                 status_to_str(status),
@@ -148,10 +304,81 @@ impl Storage {
         if changed == 0 {
             return Ok(None);
         }
+        if status == MessageStatus::Failed {
+            if let Some(reason) = error {
+                self.enqueue_outbox_retry(id, reason);
+            }
+        } else if matches!(
+            status,
+            MessageStatus::RelayAccepted | MessageStatus::Sent | MessageStatus::Delivered
+        ) {
+            let _ = self.conn.execute(
+                "DELETE FROM outbox_tasks WHERE message_id = ?1",
+                params![id],
+            );
+        }
         self.message_by_id(id)
     }
 
-    fn message_by_id(&self, id: &str) -> Result<Option<Message>, StorageError> {
+    pub fn prepare_message_retry(
+        &self,
+        id: &str,
+        transport: TransportKind,
+    ) -> Result<Option<Message>, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE messages
+             SET status = 'sending', transport = ?2, error = NULL
+             WHERE id = ?1 AND outgoing = 1 AND status IN ('failed', 'unconfirmed')",
+            params![id, transport_to_str(transport)],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.message_by_id(id)
+    }
+
+    pub fn insert_group_message(
+        &self,
+        message: &Message,
+        peers: &[String],
+        emails: &[String],
+    ) -> Result<bool, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !self.insert_message(message)? {
+            return Ok(false);
+        }
+        for pk in peers.iter().chain(emails) {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_recipients(message_id, pubkey) VALUES(?1, ?2)",
+                params![message.id, pk],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn accept_recipient_channel(
+        &self,
+        message_id: &str,
+        email: bool,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE message_recipients SET accepted = 1
+             WHERE message_id = ?1 AND (instr(pubkey, '@') > 0) = ?2",
+            params![message_id, email],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_recipients(&self, message_id: &str) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey FROM message_recipients WHERE message_id = ?1 AND accepted = 0",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn message_by_id(&self, id: &str) -> Result<Option<Message>, StorageError> {
         Ok(self
             .conn
             .query_row(
@@ -172,9 +399,40 @@ impl Storage {
         before_ts: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Message>, StorageError> {
+        self.list_messages_page(conversation_id, before_ts, None, limit)
+    }
+
+    pub fn list_messages_page(
+        &self,
+        conversation_id: &str,
+        before_ts: Option<i64>,
+        before_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, StorageError> {
         let lim = limit.clamp(1, 200) as i64;
         let mut out = Vec::new();
         if let Some(before) = before_ts {
+            if let Some(before_id) = before_id.filter(|id| !id.is_empty()) {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, conversation_id, sender_id, sender_name, body,
+                            transport, encrypted, outgoing, status, created_at,
+                            attachment_name, attachment_path, attachment_size, error, fallback_reason
+                     FROM messages
+                     WHERE conversation_id = ?1
+                       AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![conversation_id, before, before_id, lim],
+                    row_to_message,
+                )?;
+                for r in rows {
+                    out.push(r?);
+                }
+                out.reverse();
+                return Ok(out);
+            }
             let mut stmt = self.conn.prepare(
                 "SELECT id, conversation_id, sender_id, sender_name, body,
                         transport, encrypted, outgoing, status, created_at,
@@ -221,7 +479,7 @@ impl Storage {
                     attachment_name, attachment_path, attachment_size, error, fallback_reason
              FROM messages
              WHERE body LIKE ?1
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, id DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![like, lim], row_to_message)?;

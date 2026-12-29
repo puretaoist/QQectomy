@@ -20,10 +20,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
 
 type Attachment = (ContentDescriptor, Vec<u8>, PathBuf);
 type Completion = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+fn restrict_group_retry(
+    pending: &[String],
+    peers: &mut Vec<String>,
+    emails: &mut Vec<String>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Err("缺少待投递的原始群成员记录，已停止重试".into());
+    }
+    peers.retain(|pk| pending.contains(pk));
+    emails.retain(|email| pending.contains(email));
+    if peers.is_empty() && emails.is_empty() {
+        return Err("原收件人已不在群内，已停止重试".into());
+    }
+    Ok(())
+}
 
 fn split_completion(completion: Completion) -> (Completion, Completion) {
     let remaining = Arc::new(Mutex::new((2u8, Vec::<String>::new(), Some(completion))));
@@ -97,6 +112,45 @@ pub(super) fn publish_control(
         return false;
     };
     enqueue(pool, &wraps, "Nostr 未就绪").is_ok()
+}
+
+pub(super) fn publish_control_tracked(
+    pool: &Mutex<Option<NostrPool>>,
+    keys: &EchoKeyPair,
+    recipients: &[String],
+    content: &str,
+    on_result: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    let wraps = match build_nip17_gift_wraps_ext(keys, recipients, content, None, None, None, false)
+    {
+        Ok((_, wraps)) => wraps,
+        Err(err) => {
+            on_result(Err(err.to_string()));
+            return;
+        }
+    };
+    let callback = Arc::new(Mutex::new(Some(on_result)));
+    let pending = callback.clone();
+    let publish = pool
+        .guard()
+        .as_ref()
+        .ok_or_else(|| "Nostr 未就绪".to_owned())
+        .and_then(|pool| {
+            pool.publish_message_events(
+                &wraps,
+                Box::new(move |result| {
+                    if let Some(cb) = pending.guard().take() {
+                        cb(result);
+                    }
+                }),
+            )
+            .map_err(|err| err.to_string())
+        });
+    if let Err(err) = publish {
+        if let Some(cb) = callback.guard().take() {
+            cb(Err(err));
+        }
+    }
 }
 
 pub(super) async fn send_control_to_peer(
@@ -193,13 +247,83 @@ impl EchoEngine {
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
     ) -> Result<Value, String> {
+        self.send_message_with_id(
+            conversation_id,
+            body,
+            attachment_path,
+            attachment_name,
+            route_override,
+            None,
+        )
+    }
+
+    pub(super) fn send_message_with_id(
+        &self,
+        conversation_id: String,
+        body: String,
+        attachment_path: Option<String>,
+        attachment_name: Option<String>,
+        route_override: Option<RoutePreference>,
+        existing_id: Option<String>,
+    ) -> Result<Value, String> {
+        self.send_context().send_with_id(
+            conversation_id,
+            body,
+            attachment_path,
+            attachment_name,
+            route_override,
+            existing_id,
+            None,
+        )
+    }
+
+    pub(super) fn send_context(&self) -> SendContext {
+        SendContext {
+            runtime: self.rt.handle().clone(),
+            storage: self.storage.clone(),
+            events: self.events.clone(),
+            last_smtp: self.last_smtp_sent.clone(),
+            nostr_pool: self.nostr_pool.clone(),
+            p2p_node: self.p2p_node.clone(),
+            secrets: self.secrets.clone(),
+            keys: self.keys.clone(),
+        }
+    }
+}
+
+pub(super) struct SendContext {
+    pub runtime: tokio::runtime::Handle,
+    pub storage: Arc<Mutex<Storage>>,
+    pub events: Arc<Mutex<VecDeque<CoreEvent>>>,
+    pub last_smtp: Arc<Mutex<Option<Instant>>>,
+    pub nostr_pool: Arc<Mutex<Option<NostrPool>>>,
+    pub p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
+    pub secrets: Arc<Mutex<crate::vault::AccountSecrets>>,
+    pub keys: Arc<Mutex<EchoKeyPair>>,
+}
+
+impl SendContext {
+    pub fn send_with_id(
+        &self,
+        conversation_id: String,
+        body: String,
+        attachment_path: Option<String>,
+        attachment_name: Option<String>,
+        route_override: Option<RoutePreference>,
+        existing_id: Option<String>,
+        expected_media: Option<&Path>,
+    ) -> Result<Value, String> {
+        let p2p_node_handle = self.p2p_node.guard().clone();
         let trimmed = body.trim().to_string();
         if trimmed.is_empty() && attachment_path.is_none() {
             return Err("消息内容与附件不能同时为空".to_string());
         }
 
-        let (conv, email_cfg, display_name) = {
+        let (conv, email_cfg, display_name, account_media, kp, pending) = {
             let st = self.storage.guard();
+            if expected_media.is_some_and(|expected| st.media_dir() != expected) {
+                return Err("账号已切换，停止重试".into());
+            }
             let conv = st
                 .get_conversation(&conversation_id)
                 .map_err(|e| e.to_string())?
@@ -214,10 +338,16 @@ impl EchoEngine {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "我".to_string());
-            (conv, cfg, dn)
+            let pending = match (&existing_id, conv.kind) {
+                (Some(id), ConversationKind::Group) => {
+                    Some(st.pending_recipients(id).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let keys = self.keys.guard().clone();
+            (conv, cfg, dn, st.media_dir().to_owned(), keys, pending)
         };
 
-        let kp = self.keys.guard().clone();
         let now = now_unix_secs();
 
         if conv.left_or_removed {
@@ -304,12 +434,21 @@ impl EchoEngine {
                     .unwrap_or_else(|| "file.bin".to_string())
             });
             let sha = sha256_hex(&bytes);
+            if existing_id.is_some()
+                && Path::new(p).file_stem().and_then(|s| s.to_str()) != Some(sha.as_str())
+            {
+                return Err("原附件内容校验失败，请重新选择文件".into());
+            }
             let mime = infer_mime_type(&name);
-            let saved = self
-                .storage
-                .guard()
-                .store_media_blob(&name, &bytes, now)
-                .map_err(|e| e.to_string())?;
+            let saved = {
+                let store = self.storage.guard();
+                if store.media_dir() != account_media.as_path() {
+                    return Err("账号已切换，停止发送".into());
+                }
+                store
+                    .store_media_blob(&name, &bytes, now)
+                    .map_err(|e| e.to_string())?
+            };
             let desc = ContentDescriptor {
                 sha256: sha,
                 mime,
@@ -330,7 +469,7 @@ impl EchoEngine {
             .map(|p| p.connected_count() > 0)
             .unwrap_or(false);
 
-        let nostr_recipients: Vec<String> = match conv.kind {
+        let mut nostr_recipients: Vec<String> = match conv.kind {
             ConversationKind::Direct => conv.peer_pubkey.iter().cloned().collect(),
             ConversationKind::Group => conv
                 .members
@@ -339,7 +478,7 @@ impl EchoEngine {
                 .cloned()
                 .collect(),
         };
-        let email_recipients: Vec<String> = match conv.kind {
+        let mut email_recipients: Vec<String> = match conv.kind {
             ConversationKind::Direct => conv.peer_email.iter().cloned().collect(),
             ConversationKind::Group => conv
                 .members
@@ -348,12 +487,23 @@ impl EchoEngine {
                 .cloned()
                 .collect(),
         };
+        if let Some(allowed) = pending {
+            restrict_group_retry(&allowed, &mut nostr_recipients, &mut email_recipients)?;
+        }
+        let preference = route_override.unwrap_or(conv.preferred_route);
+        if conv.kind == ConversationKind::Group {
+            match preference {
+                RoutePreference::ForceNostr => email_recipients.clear(),
+                RoutePreference::ForceEmail => nostr_recipients.clear(),
+                RoutePreference::Auto => {}
+            }
+        }
         let has_peer_pubkey = !nostr_recipients.is_empty();
         let has_peer_email = !email_recipients.is_empty();
         let email_enabled =
             email_cfg.enabled && !email_cfg.email.is_empty() && !email_cfg.auth_code.is_empty();
 
-        let p2p_node_opt = self.p2p_node_handle();
+        let p2p_node_opt = p2p_node_handle;
         let p2p_status = p2p_node_opt
             .as_ref()
             .map(|n| n.status())
@@ -371,11 +521,16 @@ impl EchoEngine {
                 }
             });
 
+        let mixed = conv.kind == ConversationKind::Group && has_peer_pubkey && has_peer_email;
+        if mixed && !email_enabled {
+            return Err("群内有纯邮箱成员，请先配置邮箱或明确选择仅发 Nostr".into());
+        }
+        // 混合群的邮箱地址属于另一批成员，不能当成公钥成员的备用地址。
         let plan = plan_route(
-            route_override.unwrap_or(conv.preferred_route),
+            preference,
             content_kind,
             has_peer_pubkey,
-            has_peer_email,
+            has_peer_email && !mixed,
             p2p_active_session,
             p2p_available,
             nostr_online,
@@ -387,13 +542,17 @@ impl EchoEngine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let unified_mid = format!(
-            "msg:{}",
-            &sha256_hex(format!("{}:{nanos}:{}:{}", conv.id, kp.pubkey_hex(), trimmed).as_bytes())
-                [..24]
-        );
+        let retry = existing_id.is_some();
+        let unified_mid = existing_id.unwrap_or_else(|| {
+            format!(
+                "msg:{}",
+                &sha256_hex(
+                    format!("{}:{nanos}:{}:{}", conv.id, kp.pubkey_hex(), trimmed).as_bytes()
+                )[..24]
+            )
+        });
         let delivery = Delivery {
-            account_media: self.storage.guard().media_dir().to_owned(),
+            account_media,
             storage: self.storage.clone(),
             events: self.events.clone(),
             last_smtp: self.last_smtp_sent.clone(),
@@ -409,17 +568,26 @@ impl EchoEngine {
             now,
             plan,
         };
-        delivery.start(&self.rt, display_name, p2p_node_opt, email_enabled)
+        delivery.start(
+            &self.runtime,
+            display_name,
+            p2p_node_opt,
+            email_enabled,
+            mixed,
+            retry,
+        )
     }
 }
 
 impl Delivery {
     fn start(
         self,
-        runtime: &Runtime,
+        runtime: &tokio::runtime::Handle,
         display_name: String,
         node: Option<Arc<P2pNode>>,
         email_enabled: bool,
+        mixed: bool,
+        retry: bool,
     ) -> Result<Value, String> {
         let transport = self.plan.primary;
         let email = transport == TransportKind::Email;
@@ -455,41 +623,38 @@ impl Delivery {
             error: None,
             fallback_reason: self.plan.fallback_reason_hint.map(str::to_owned),
         };
+        if mixed {
+            message.encrypted = false;
+            message.fallback_reason = Some("混合群聊：分别投递公钥成员和邮箱成员".into());
+            self.insert(&message, retry)?;
+            runtime.spawn(self.send_mixed(node, message.fallback_reason.clone()));
+            return Ok(serde_json::to_value(message).unwrap());
+        }
         match transport {
             TransportKind::P2p => {
                 let node = node.ok_or_else(|| "P2P 模块未就绪".to_string())?;
                 message.fallback_reason = None;
-                self.insert(&message)?;
+                self.insert(&message, retry)?;
                 runtime.spawn(self.send_direct(node));
             }
             TransportKind::Nostr => {
-                let mixed = self.conversation.kind == ConversationKind::Group
+                self.insert(&message, retry)?;
+                let has_email_fallback = self.plan.fallback == Some(TransportKind::Email)
                     && !self.email_recipients.is_empty()
-                    && email_enabled;
-                if mixed {
-                    message.fallback_reason =
-                        Some("混合群聊：投递状态汇总 Nostr 和邮箱两条通道".to_owned());
+                    && email_enabled
+                    && self.conversation.kind == ConversationKind::Direct;
+                if has_email_fallback {
+                    runtime.spawn(
+                        self.send_nostr_with_email_fallback(message.fallback_reason.clone()),
+                    );
+                    return Ok(serde_json::to_value(message).unwrap());
                 }
-                self.insert(&message)?;
                 let completion =
                     self.completion(TransportKind::Nostr, message.fallback_reason.as_deref());
-                let (relay_completion, email_completion) = if mixed {
-                    let (relay, email) = split_completion(completion);
-                    (relay, Some(email))
-                } else {
-                    (completion, None)
-                };
-                self.queue_nostr(relay_completion);
-                if let Some(completion) = email_completion {
-                    runtime.spawn(self.send_email_fallback(
-                        message.fallback_reason.clone(),
-                        false,
-                        Some(completion),
-                    ));
-                }
+                self.queue_nostr(completion);
             }
             TransportKind::Email => {
-                self.insert(&message)?;
+                self.insert(&message, retry)?;
                 let manifest = self.plan.send_nostr_manifest_on_email;
                 runtime.spawn(self.send_email_fallback(
                     message.fallback_reason.clone(),
@@ -501,12 +666,109 @@ impl Delivery {
         Ok(serde_json::to_value(message).unwrap())
     }
 
-    fn insert(&self, message: &Message) -> Result<(), String> {
-        self.storage
-            .guard()
-            .insert_message(message)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+    async fn send_nostr_with_email_fallback(self, reason: Option<String>) {
+        match self.publish_nostr_once().await {
+            Ok(()) => self.finish(TransportKind::Nostr, Ok(()), reason.as_deref()),
+            Err(error) => {
+                // 连接池停止、超时或重试后无回执都属于“可能已送达”，不能自动补邮箱造成重复。
+                // 仅“明确被 Relay OK=false 拒收且重试后仍失败”走确定性降级。
+                let definitive = error.starts_with("部分接收者的中继投递未确认：中继拒收")
+                    && !error.contains("rate-limited")
+                    && !error.contains("error:");
+                if !definitive {
+                    let status = if error.contains("超时") || error.contains("未收到") {
+                        MessageStatus::Unconfirmed
+                    } else {
+                        MessageStatus::Failed
+                    };
+                    let store = self.storage.guard();
+                    if store.media_dir() == self.account_media.as_path() {
+                        if let Ok(Some(updated)) = store.update_message_status(
+                            &self.message_id,
+                            status,
+                            TransportKind::Nostr,
+                            Some(&error),
+                            reason.as_deref(),
+                        ) {
+                            EchoEngine::push_event(
+                                &self.events,
+                                CoreEvent::MessageUpdated { message: updated },
+                            );
+                        }
+                    }
+                    return;
+                }
+                {
+                    let store = self.storage.guard();
+                    if store.media_dir() != self.account_media.as_path() {
+                        return;
+                    }
+                    let Ok(Some(updated)) = store.update_message_status(
+                        &self.message_id,
+                        MessageStatus::Sending,
+                        TransportKind::Email,
+                        None,
+                        Some("Nostr 明确未投递，已自动降级邮箱"),
+                    ) else {
+                        return;
+                    };
+                    EchoEngine::push_event(
+                        &self.events,
+                        CoreEvent::MessageUpdated { message: updated },
+                    );
+                }
+                let manifest = self.plan.send_nostr_manifest_on_email;
+                self.send_email_fallback(
+                    Some("Nostr 明确未投递，已自动降级邮箱".to_string()),
+                    manifest,
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn publish_nostr_once(&self) -> Result<(), String> {
+        let wraps = self.message_wraps()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let guard = self.nostr_pool.guard();
+            let pool = guard.as_ref().ok_or_else(|| "Nostr 未就绪".to_owned())?;
+            pool.publish_message_events(
+                &wraps,
+                Box::new(move |result| {
+                    let _ = tx.send(result);
+                }),
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        tokio::time::timeout(Duration::from_secs(125), rx)
+            .await
+            .map_err(|_| "中继确认超时".to_owned())?
+            .map_err(|_| "Nostr 发布任务中断".to_owned())?
+    }
+
+    fn insert(&self, message: &Message, retry: bool) -> Result<(), String> {
+        let store = self.storage.guard();
+        if store.media_dir() != self.account_media.as_path() {
+            return Err("账号已切换，停止发送".into());
+        }
+        let ready = if retry {
+            store
+                .prepare_message_retry(&message.id, message.transport)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        } else if self.conversation.kind == ConversationKind::Group {
+            store
+                .insert_group_message(message, &self.nostr_recipients, &self.email_recipients)
+                .map_err(|e| e.to_string())?
+        } else {
+            store.insert_message(message).map_err(|e| e.to_string())?
+        };
+        if !ready {
+            return Err("原消息不存在或已在投递，停止重复发送".into());
+        }
+        Ok(())
     }
 
     fn group_id(&self) -> Option<&str> {
@@ -610,7 +872,45 @@ impl Delivery {
         self.completion(transport, reason)(result);
     }
 
-    async fn send_direct(self, node: Arc<P2pNode>) {
+    fn track_channel(&self, email: bool, done: Completion) -> Completion {
+        let storage = self.storage.clone();
+        let media = self.account_media.clone();
+        let id = self.message_id.clone();
+        Box::new(move |result| {
+            let result = result.and_then(|_| {
+                let store = storage.guard();
+                if store.media_dir() != media.as_path() {
+                    return Err("账号已切换".into());
+                }
+                store
+                    .accept_recipient_channel(&id, email)
+                    .map_err(|e| e.to_string())
+            });
+            done(result);
+        })
+    }
+
+    async fn send_mixed(self, node: Option<Arc<P2pNode>>, reason: Option<String>) {
+        let (peers, mail) = split_completion(self.completion(self.plan.primary, reason.as_deref()));
+        let peers = self.track_channel(false, peers);
+        let mail = self.track_channel(true, mail);
+        if self.plan.primary == TransportKind::P2p {
+            let result = match node {
+                Some(node) => self.send_to_peers(&node).await,
+                None => Err("P2P 模块未就绪".into()),
+            };
+            if result.is_err() && self.plan.fallback == Some(TransportKind::Nostr) {
+                self.queue_nostr(peers);
+            } else {
+                peers(result);
+            }
+        } else {
+            self.queue_nostr(peers);
+        }
+        self.send_email_fallback(reason, false, Some(mail)).await;
+    }
+
+    async fn send_to_peers(&self, node: &P2pNode) -> Result<(), String> {
         let mut failure = None;
         for peer in &self.nostr_recipients {
             let result = if let Some((descriptor, _, path)) = &self.attachment {
@@ -646,7 +946,11 @@ impl Delivery {
                 failure = Some(err);
             }
         }
-        let Some(error) = failure else {
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn send_direct(self, node: Arc<P2pNode>) {
+        let Err(error) = self.send_to_peers(&node).await else {
             self.finish(TransportKind::P2p, Ok(()), None);
             return;
         };
@@ -748,7 +1052,7 @@ impl Delivery {
             if store.media_dir() != self.account_media.as_path() {
                 return;
             }
-            if self.plan.primary == TransportKind::P2p {
+            if completion.is_none() && self.plan.primary == TransportKind::P2p {
                 match store.awaiting_p2p_fallback(unified_mid) {
                     Ok(true) => {}
                     Ok(false) => return,
@@ -804,6 +1108,18 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_excludes_new_members_removed_members_and_missing_snapshots() {
+        let mut peers = vec!["old".into(), "new".into()];
+        let mut emails = vec!["old@example.org".into(), "new@example.org".into()];
+        let pending = vec!["old".into(), "gone".into(), "old@example.org".into()];
+        restrict_group_retry(&pending, &mut peers, &mut emails).unwrap();
+        assert_eq!(peers, vec!["old"]);
+        assert_eq!(emails, vec!["old@example.org"]);
+        assert!(restrict_group_retry(&[], &mut peers, &mut emails).is_err());
+        assert!(restrict_group_retry(&["gone".into()], &mut peers, &mut emails).is_err());
+    }
 
     #[test]
     fn mixed_delivery_waits_for_both_channels_and_retains_errors() {

@@ -37,6 +37,9 @@ abstract final class Cmd {
   static const searchMessages = 'search_messages';
   static const markRead = 'mark_read';
   static const sendMessage = 'send_message';
+  static const retryMessage = 'retry_message';
+  static const getDraft = 'get_draft';
+  static const setDraft = 'set_draft';
   static const listRelays = 'list_relays';
   static const addRelay = 'add_relay';
   static const removeRelay = 'remove_relay';

@@ -36,6 +36,7 @@ mod mail_inbox;
 mod media;
 mod messages;
 mod network;
+mod outbox;
 mod profiles;
 mod routing;
 mod social_inbox;
@@ -70,6 +71,7 @@ pub struct EchoEngine {
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     incoming_p2p_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     last_smtp_sent: Arc<Mutex<Option<Instant>>>,
+    email_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EchoEngine {
@@ -244,6 +246,7 @@ impl EchoEngine {
             outbound_signal_tx,
             incoming_p2p_tx,
             last_smtp_sent: Arc::new(Mutex::new(None)),
+            email_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         engine.spawn_nostr_consumer(incoming_nostr_rx);
@@ -252,6 +255,7 @@ impl EchoEngine {
         engine.restart_nostr_pool();
         engine.restart_p2p_node();
         engine.spawn_email_poller();
+        engine.spawn_outbox_worker();
         Ok(engine)
     }
 
@@ -370,7 +374,10 @@ impl EchoEngine {
     fn push_event(events: &Arc<Mutex<VecDeque<CoreEvent>>>, ev: CoreEvent) {
         let mut q = events.guard();
         if q.len() >= 512 {
-            q.pop_front();
+            while q.len() >= 511 {
+                q.pop_front();
+            }
+            q.push_back(CoreEvent::QueueOverflow);
         }
         q.push_back(ev);
     }

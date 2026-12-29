@@ -247,6 +247,18 @@ impl EchoEngine {
                             .map(|p| p.to_string_lossy().to_string());
                         (Some(desc.file_name), saved, desc.size as i64)
                     } else if let Some(ref mf) = manifest_only {
+                        if mf.descriptor.sha256.len() == 64
+                            && mf.descriptor.size > 0
+                            && mf.descriptor.size <= 256 * 1024 * 1024
+                        {
+                            let _ = st.record_attachment_manifest(
+                                &mf.message_id,
+                                &conv_id,
+                                &dec.sender_pubkey,
+                                &mf.descriptor.sha256,
+                                mf.descriptor.size,
+                            );
+                        }
                         (
                             Some(mf.descriptor.file_name.clone()),
                             None,
@@ -272,19 +284,44 @@ impl EchoEngine {
                         attachment_size: att_size,
                         error: None,
                         fallback_reason: manifest_only
+                            .as_ref()
                             .map(|mf| format!("大文件清单（正文经 {} 投递）", mf.delivered_via)),
                     };
+                    let inserted_id = msg.id.clone();
+                    let is_manifest = manifest_only.is_some();
                     match st.insert_message(&msg) {
-                        Ok(true) => Some((msg, st.get_conversation(&conv_id).ok().flatten())),
-                        _ => None,
+                        Ok(true) => match st.complete_from_manifest(&inserted_id).ok().flatten() {
+                            Some(updated) => {
+                                Some((false, updated, st.get_conversation(&conv_id).ok().flatten()))
+                            }
+                            None => {
+                                Some((false, msg, st.get_conversation(&conv_id).ok().flatten()))
+                            }
+                        },
+                        Ok(false) if is_manifest => {
+                            match st.complete_from_manifest(&inserted_id).ok().flatten() {
+                                Some(updated) => Some((
+                                    true,
+                                    updated,
+                                    st.get_conversation(&conv_id).ok().flatten(),
+                                )),
+                                None => continue,
+                            }
+                        }
+                        Ok(false) => continue,
+                        Err(_) => continue,
                     }
                 };
 
-                if let Some((msg, conv_opt)) = inserted {
+                if let Some((was_completed, msg, conv_opt)) = inserted {
                     if complete_payload {
                         acknowledge_received(&storage, &kp, &pool, None, &msg);
                     }
-                    Self::push_event(&events, CoreEvent::NewMessage { message: msg });
+                    if was_completed {
+                        Self::push_event(&events, CoreEvent::MessageUpdated { message: msg });
+                    } else {
+                        Self::push_event(&events, CoreEvent::NewMessage { message: msg });
+                    }
                     if let Some(conv) = conv_opt {
                         Self::push_event(
                             &events,

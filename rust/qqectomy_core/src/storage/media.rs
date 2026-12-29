@@ -21,19 +21,30 @@ impl Storage {
 
     /// 按 SHA-256 查找本地已落盘校验的媒体文件，用于 P2P 并发请求去重与秒传跳过。
     pub fn find_media_by_sha256(&self, sha256: &str) -> Result<Option<PathBuf>, StorageError> {
-        let fname: Option<String> = self
+        let row: Option<(String, i64)> = self
             .conn
             .query_row(
-                "SELECT file_name FROM media_blobs WHERE sha256 = ?1",
+                "SELECT file_name, size_bytes FROM media_blobs WHERE sha256 = ?1",
                 params![sha256],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(name) = fname {
-            let p = self.media_dir.join(name);
-            if p.exists() {
-                return Ok(Some(p));
+        if let Some((name, expected_size)) = row {
+            let p = self.media_dir.join(&name);
+            match fs::metadata(&p) {
+                Ok(meta) => {
+                    if meta.len() == expected_size.max(0) as u64
+                        && crate::crypto::compute_file_sha256(&p)? == sha256
+                    {
+                        return Ok(Some(p));
+                    }
+                    let _ = fs::rename(&p, self.media_dir.join(format!("{name}.corrupt")));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
+            self.conn
+                .execute("DELETE FROM media_blobs WHERE sha256 = ?1", params![sha256])?;
         }
         Ok(None)
     }
@@ -121,9 +132,13 @@ impl Storage {
             .unwrap_or("bin");
         let stored_name = format!("{hash}.{safe_ext}");
         let path = self.media_dir.join(&stored_name);
-        if !path.exists() {
+        let valid_existing = fs::read(&path)
+            .ok()
+            .is_some_and(|existing| sha256_hex(&existing) == hash);
+        if !valid_existing {
             let tmp = self.media_dir.join(format!("{hash}.part"));
             fs::write(&tmp, bytes)?;
+            let _ = fs::remove_file(&path);
             fs::rename(&tmp, &path)?;
         }
         self.register_verified_media_file(&hash, &stored_name, bytes.len() as u64, now_secs)?;
@@ -150,9 +165,23 @@ impl Storage {
             return Ok(());
         }
 
+        let outgoing_files: std::collections::HashSet<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT attachment_path FROM messages
+                 WHERE outgoing = 1 AND attachment_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(|r| r.ok())
+                .filter_map(|p| {
+                    Path::new(&p)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+                .collect()
+        };
         let mut stmt = self.conn.prepare(
             "SELECT sha256, file_name, size_bytes FROM media_blobs
-             WHERE pinned = 0 AND sha256 IS NOT ?2
+             WHERE pinned = 0 AND sha256 IS NOT ?1
                AND sha256 NOT IN (
                    SELECT v FROM kv_meta WHERE k = 'avatar_sha256'
                    UNION ALL
@@ -163,22 +192,20 @@ impl Storage {
                    WHERE kind = 'group' AND request_state = 'accepted'
                      AND left_or_removed = 0 AND avatar_sha256 IS NOT NULL
                )
-               AND (?1 || file_name) NOT IN (
-                   SELECT attachment_path FROM messages
-                   WHERE outgoing = 1 AND attachment_path IS NOT NULL
-               )
              ORDER BY last_used_at ASC",
         )?;
-        let prefix = self.media_dir.join("");
         let rows: Vec<(String, String, u64)> = stmt
-            .query_map(params![prefix.to_string_lossy(), pending], |row| {
+            .query_map(params![pending], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
                     row.get::<_, i64>(2)?.max(0) as u64,
                 ))
             })?
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, filename, _)| !outgoing_files.contains(filename))
+            .collect();
         for (hash, filename, size) in rows {
             if quota.is_some_and(|limit| total <= limit) {
                 break;
@@ -190,7 +217,30 @@ impl Storage {
             }
             self.conn
                 .execute("DELETE FROM media_blobs WHERE sha256 = ?1", params![hash])?;
+            self.conn.execute(
+                "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
+                params![self.media_dir.join(&filename).to_string_lossy()],
+            )?;
             total = total.saturating_sub(size);
+        }
+        Ok(())
+    }
+
+    pub fn clear_missing_attachment_paths(&self) -> Result<(), StorageError> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, attachment_path FROM messages WHERE attachment_path IS NOT NULL",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<_, _>>()?
+        };
+        for (id, path) in rows {
+            if !Path::new(&path).exists() {
+                self.conn.execute(
+                    "UPDATE messages SET attachment_path = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
         }
         Ok(())
     }

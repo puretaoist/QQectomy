@@ -121,9 +121,24 @@ impl Inbox {
                         });
                     }
                     Channel::Relay(pool) => {
-                        if delivery::publish_control(&pool, keys, &[peer.to_owned()], &content) {
-                            let _ = storage.guard().set_meta(&replay_key, &ts.to_string());
-                        }
+                        let storage = storage.clone();
+                        let media_dir = storage.guard().media_dir().to_owned();
+                        delivery::publish_control_tracked(
+                            &pool,
+                            keys,
+                            std::slice::from_ref(&peer.to_owned()),
+                            &content,
+                            move |result| {
+                                if result.is_ok() {
+                                    let store = storage.guard();
+                                    if store.media_dir() == media_dir.as_path()
+                                        && !answered(&store, &replay_key, ts)
+                                    {
+                                        let _ = store.set_meta(&replay_key, &ts.to_string());
+                                    }
+                                }
+                            },
+                        );
                     }
                 }
                 return;
@@ -424,11 +439,19 @@ fn send_chunks(
                     }
                 }
                 Channel::Relay(pool) => {
-                    if !delivery::publish_control(
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    delivery::publish_control_tracked(
                         pool,
                         &keys,
                         std::slice::from_ref(&peer),
                         &content,
+                        move |result| {
+                            let _ = tx.send(result.is_ok());
+                        },
+                    );
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(35), rx).await,
+                        Ok(Ok(true))
                     ) {
                         return;
                     }
@@ -612,10 +635,15 @@ impl EchoEngine {
             .ok()
             .flatten()
             .is_some_and(|own| own == sha);
+        let contact_refs = storage
+            .list_contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .any(|c| c.trust_state == "mutual" && c.avatar_sha256.as_deref() == Some(sha));
         let group_refs = storage
             .has_active_group_avatar(sha, exclude_conversation_id)
             .unwrap_or(true);
-        if !own_refs && !group_refs {
+        if !own_refs && !contact_refs && !group_refs {
             let _ = storage.set_media_pinned(sha, false, now);
             let _ = storage.prune_media_to_quota();
         }

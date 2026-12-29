@@ -2,6 +2,10 @@ part of 'echo_controller.dart';
 
 mixin _EchoAccounts on _EchoMedia {
   Future<void> _reloadAccount({bool notify = true}) async {
+    _markedThrough.clear();
+    _renderedIds.clear();
+    _tailDropped.clear();
+    _visibleConversationId = null;
     _profileRefresh.clear();
     _avatarRetry?.cancel();
     _avatarAttempts.clear();
@@ -17,12 +21,10 @@ mixin _EchoAccounts on _EchoMedia {
 
   /// 显式二次确认导出私钥（普通 `get_identity` 永不返回 `nsec`）。
   Future<String> exportNsec({required bool confirm, String? pin}) async {
-    final raw =
-        (await client.command(Cmd.exportNsec, <String, dynamic>{
-              'confirm': confirm,
-              if (pin != null) 'pin': pin,
-            }))
-            as Map<String, dynamic>;
+    final raw = (await client.command(Cmd.exportNsec, <String, dynamic>{
+      'confirm': confirm,
+      if (pin != null) 'pin': pin,
+    })) as Map<String, dynamic>;
     return (raw['nsec'] ?? '').toString();
   }
 
@@ -100,11 +102,9 @@ mixin _EchoAccounts on _EchoMedia {
   }
 
   Future<bool> unlockAppWithPin(String pin) async {
-    final raw =
-        (await client.command(Cmd.verifyAppLockPin, <String, dynamic>{
-              'pin': pin,
-            }))
-            as Map<String, dynamic>;
+    final raw = (await client.command(Cmd.verifyAppLockPin, <String, dynamic>{
+      'pin': pin,
+    })) as Map<String, dynamic>;
     final ok = (raw['verified'] as bool?) ?? false;
     if (ok) {
       appLocked = false;
@@ -120,21 +120,19 @@ mixin _EchoAccounts on _EchoMedia {
   }) async {
     final raw =
         (await client.command(Cmd.exportAccountBackup, <String, dynamic>{
-              'passphrase': passphrase,
-              'include_media': includeMedia,
-              if (outPath != null && outPath.trim().isNotEmpty)
-                'out_path': outPath.trim(),
-            }))
-            as Map<String, dynamic>;
+      'passphrase': passphrase,
+      'include_media': includeMedia,
+      if (outPath != null && outPath.trim().isNotEmpty)
+        'out_path': outPath.trim(),
+    })) as Map<String, dynamic>;
     return EchoBackupPreview.fromJson(raw);
   }
 
   Future<EchoBackupPreview> previewAccountBackup(String filePath) async {
     final raw =
         (await client.command(Cmd.previewAccountBackup, <String, dynamic>{
-              'file_path': filePath,
-            }))
-            as Map<String, dynamic>;
+      'file_path': filePath,
+    })) as Map<String, dynamic>;
     return EchoBackupPreview.fromJson(raw);
   }
 

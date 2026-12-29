@@ -129,6 +129,8 @@ enum CommandRequest {
     ListMessages {
         conversation_id: String,
         before_ts: Option<i64>,
+        #[serde(default)]
+        before_id: Option<String>,
         limit: Option<usize>,
     },
     SearchMessages {
@@ -137,6 +139,12 @@ enum CommandRequest {
     },
     MarkRead {
         conversation_id: String,
+        #[serde(default)]
+        up_to_ts: Option<i64>,
+        #[serde(default)]
+        up_to_id: Option<String>,
+        #[serde(default)]
+        rendered_ids: Option<Vec<String>>,
     },
     SendMessage {
         conversation_id: String,
@@ -144,6 +152,20 @@ enum CommandRequest {
         attachment_path: Option<String>,
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
+    },
+    RetryMessage {
+        message_id: String,
+    },
+    GetDraft {
+        conversation_id: String,
+        #[serde(default)]
+        expected_account: Option<String>,
+    },
+    SetDraft {
+        conversation_id: String,
+        text: String,
+        #[serde(default)]
+        expected_account: Option<String>,
     },
     ListRelays,
     AddRelay {
@@ -304,12 +326,18 @@ impl EchoEngine {
             CommandRequest::ListMessages {
                 conversation_id,
                 before_ts,
+                before_id,
                 limit,
-            } => self.cmd_list_messages(conversation_id, before_ts, limit),
+            } => self.cmd_list_messages(conversation_id, before_ts, before_id, limit),
             CommandRequest::SearchMessages { query, limit } => {
                 self.cmd_search_messages(query, limit)
             }
-            CommandRequest::MarkRead { conversation_id } => self.cmd_mark_read(conversation_id),
+            CommandRequest::MarkRead {
+                conversation_id,
+                up_to_ts,
+                up_to_id,
+                rendered_ids,
+            } => self.cmd_mark_read(conversation_id, up_to_ts, up_to_id, rendered_ids),
             CommandRequest::SendMessage {
                 conversation_id,
                 body,
@@ -323,6 +351,16 @@ impl EchoEngine {
                 attachment_name,
                 route_override,
             ),
+            CommandRequest::RetryMessage { message_id } => self.cmd_retry_message(message_id),
+            CommandRequest::GetDraft {
+                conversation_id,
+                expected_account,
+            } => self.cmd_get_draft(conversation_id, expected_account),
+            CommandRequest::SetDraft {
+                conversation_id,
+                text,
+                expected_account,
+            } => self.cmd_set_draft(conversation_id, text, expected_account),
             CommandRequest::ListRelays => self.cmd_list_relays(),
             CommandRequest::AddRelay { url } => self.cmd_add_relay(url),
             CommandRequest::RemoveRelay { url } => self.cmd_remove_relay(url),

@@ -27,17 +27,23 @@ mixin _EchoMedia on _EchoState {
             conv.requestState == 'accepted' &&
             conv.id.startsWith('grp:') &&
             conv.avatarPath == null)
-          (peer: conv.groupOwner, hash: conv.avatarSha256, group: conv.id.substring(4)),
+          (
+            peer: conv.groupOwner,
+            hash: conv.avatarSha256,
+            group: conv.id.substring(4)
+          ),
     ];
     for (final target in targets) {
       final peer = target.peer;
       final hash = target.hash;
       if (peer == null || peer.isEmpty || peer == account) continue;
       final profile = hash == null || hash.isEmpty;
-      if (profile && (target.group != null || !_profileRefresh.contains(peer))) {
+      if (profile &&
+          (target.group != null || !_profileRefresh.contains(peer))) {
         continue;
       }
-      final key = '$account:$peer:${target.group ?? ''}:${profile ? 'profile' : hash}';
+      final key =
+          '$account:$peer:${target.group ?? ''}:${profile ? 'profile' : hash}';
       final direct = p2pStatus.isPeerConnected(peer);
       if (!direct && connectedRelayCount == 0) continue;
       pending.add(key);
@@ -56,7 +62,8 @@ mixin _EchoMedia on _EchoState {
         retryAt: now.add(Duration(seconds: delay)),
       );
       try {
-        final result = await client.command(Cmd.requestAvatar, <String, dynamic>{
+        final result =
+            await client.command(Cmd.requestAvatar, <String, dynamic>{
           'peer_pubkey': peer,
           'group_id': target.group,
           'relay_only': relayOnly,
@@ -64,10 +71,15 @@ mixin _EchoMedia on _EchoState {
             'refresh_profile': true,
         });
         if (_disposed || identity?.pubkeyHex != account) return;
-        if (profile && result is Map &&
-            (result['requested'] == true || result['retry_after'] != null)) {
+        if (profile && result is Map && result['requested'] == true) {
           _profileRefresh.remove(peer);
           _avatarAttempts.remove(key);
+        } else if (profile && result is Map && result['retry_after'] != null) {
+          final wait = (result['retry_after'] as num?)?.toInt() ?? 60;
+          _avatarAttempts[key] = (
+            count: count + 1,
+            retryAt: DateTime.now().add(Duration(seconds: wait.clamp(5, 3600))),
+          );
         }
       } on Object {
         if (_disposed || identity?.pubkeyHex != account) return;
@@ -81,7 +93,8 @@ mixin _EchoMedia on _EchoState {
       final next = _avatarAttempts.values
           .map((attempt) => attempt.retryAt)
           .reduce((first, second) => first.isBefore(second) ? first : second);
-      _avatarRetry = Timer(next.difference(DateTime.now()), _requestMissingAvatars);
+      _avatarRetry =
+          Timer(next.difference(DateTime.now()), _requestMissingAvatars);
     }
   }
 

@@ -347,13 +347,34 @@ pub struct StorageStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
-    NewMessage { message: Message },
-    MessageUpdated { message: Message },
-    ConversationUpdated { conversation: Conversation },
-    ContactUpdated { contact: Contact },
-    RelayStatusChanged { relays: Vec<RelayStatus> },
-    EmailStatusChanged { connected: bool, note: String },
-    P2pStatusChanged { status: P2pStatus },
-    P2pTransferProgress { progress: P2pTransferProgress },
-    AccountSwitched { pubkey_hex: String, account_dir: String },
+    NewMessage {
+        message: Message,
+    },
+    MessageUpdated {
+        message: Message,
+    },
+    ConversationUpdated {
+        conversation: Conversation,
+    },
+    ContactUpdated {
+        contact: Contact,
+    },
+    RelayStatusChanged {
+        relays: Vec<RelayStatus>,
+    },
+    EmailStatusChanged {
+        connected: bool,
+        note: String,
+    },
+    P2pStatusChanged {
+        status: P2pStatus,
+    },
+    P2pTransferProgress {
+        progress: P2pTransferProgress,
+    },
+    AccountSwitched {
+        pubkey_hex: String,
+        account_dir: String,
+    },
+    QueueOverflow,
 }
