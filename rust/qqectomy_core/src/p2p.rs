@@ -2441,7 +2441,7 @@ impl P2pActor {
                         } else if env.kind == SignalKind::Candidates
                             && !sess.connected
                             && added_cand
-                            && sess.tx_key.is_some()
+                            && sess.tx_cipher.is_some()
                         {
                             should_probe = true;
                         }
