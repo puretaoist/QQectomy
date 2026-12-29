@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn same_second_cursor_pagination_and_conditional_read() {
         let dir = tmp_dir("same_second_page");
-        let mut s = Storage::open(&dir).unwrap();
+        let s = Storage::open(&dir).unwrap();
         let cid = "dm:alice".to_string();
         s.upsert_conversation(&Conversation {
             id: cid.clone(),

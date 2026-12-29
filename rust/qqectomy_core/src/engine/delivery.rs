@@ -555,7 +555,7 @@ impl SendContext {
             account_media,
             storage: self.storage.clone(),
             events: self.events.clone(),
-            last_smtp: self.last_smtp_sent.clone(),
+            last_smtp: self.last_smtp.clone(),
             nostr_pool: self.nostr_pool.clone(),
             email_cfg,
             keys: kp,
