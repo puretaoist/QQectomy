@@ -164,18 +164,24 @@ pub(crate) fn test_avatar_png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AvatarMeta {
+    #[serde(default, rename = "avatar_sha256")]
+    pub sha256: Option<String>,
+    #[serde(default, rename = "avatar_mime")]
+    pub mime: Option<String>,
+    #[serde(default, rename = "avatar_size")]
+    pub size: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SocialControl {
     FriendInvite {
         display_name: String,
         email_claim: Option<String>,
-        #[serde(default)]
-        avatar_sha256: Option<String>,
-        #[serde(default)]
-        avatar_mime: Option<String>,
-        #[serde(default)]
-        avatar_size: Option<u64>,
+        #[serde(flatten)]
+        avatar: AvatarMeta,
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
@@ -184,12 +190,8 @@ pub enum SocialControl {
     FriendAccept {
         display_name: String,
         email_claim: Option<String>,
-        #[serde(default)]
-        avatar_sha256: Option<String>,
-        #[serde(default)]
-        avatar_mime: Option<String>,
-        #[serde(default)]
-        avatar_size: Option<u64>,
+        #[serde(flatten)]
+        avatar: AvatarMeta,
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
@@ -198,12 +200,8 @@ pub enum SocialControl {
     ProfileUpdate {
         version: i64,
         display_name: String,
-        #[serde(default)]
-        avatar_sha256: Option<String>,
-        #[serde(default)]
-        avatar_mime: Option<String>,
-        #[serde(default)]
-        avatar_size: Option<u64>,
+        #[serde(flatten)]
+        avatar: AvatarMeta,
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
@@ -212,6 +210,9 @@ pub enum SocialControl {
     },
     ProfileRequest {
         ts: i64,
+    },
+    DeliveryReceipt {
+        message_id: String,
     },
     AvatarRequest {
         sha256: String,
@@ -241,12 +242,8 @@ pub enum SocialControl {
         owner_pubkey: String,
         members: Vec<String>,
         version: i64,
-        #[serde(default)]
-        avatar_sha256: Option<String>,
-        #[serde(default)]
-        avatar_mime: Option<String>,
-        #[serde(default)]
-        avatar_size: Option<u64>,
+        #[serde(flatten)]
+        avatar: AvatarMeta,
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
@@ -260,12 +257,8 @@ pub enum SocialControl {
         members: Vec<String>,
         version: i64,
         disbanded: bool,
-        #[serde(default)]
-        avatar_sha256: Option<String>,
-        #[serde(default)]
-        avatar_mime: Option<String>,
-        #[serde(default)]
-        avatar_size: Option<u64>,
+        #[serde(flatten)]
+        avatar: AvatarMeta,
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
@@ -344,9 +337,11 @@ pub fn sign_profile_update_with_avatar(
     Ok(SocialControl::ProfileUpdate {
         version,
         display_name,
-        avatar_sha256,
-        avatar_mime,
-        avatar_size,
+        avatar: AvatarMeta {
+            sha256: avatar_sha256,
+            mime: avatar_mime,
+            size: avatar_size,
+        },
         avatar_data_b64,
         ts,
         sig_hex,
@@ -440,9 +435,11 @@ pub fn sign_group_invite_with_avatar(
         owner_pubkey: owner_pk,
         members,
         version,
-        avatar_sha256,
-        avatar_mime,
-        avatar_size,
+        avatar: AvatarMeta {
+            sha256: avatar_sha256,
+            mime: avatar_mime,
+            size: avatar_size,
+        },
         avatar_data_b64,
         ts,
         sig_hex,
@@ -496,9 +493,11 @@ pub fn sign_group_update_with_avatar(
         members,
         version,
         disbanded,
-        avatar_sha256,
-        avatar_mime,
-        avatar_size,
+        avatar: AvatarMeta {
+            sha256: avatar_sha256,
+            mime: avatar_mime,
+            size: avatar_size,
+        },
         avatar_data_b64,
         ts,
         sig_hex,
@@ -801,7 +800,20 @@ mod tests {
             r#"{"t":"profile_update","version":1,"display_name":"Alice","ts":3,"sig_hex":"00"}"#,
         )
         .unwrap();
-        assert!(matches!(profile, SocialControl::ProfileUpdate { avatar_sha256: None, .. }));
+        let wire = serde_json::to_value(&profile).unwrap();
+        assert_eq!(wire["t"], "profile_update");
+        assert!(wire.get("avatar").is_none());
+        assert!(wire.get("avatar_data_b64").is_none());
+        for key in ["avatar_sha256", "avatar_mime", "avatar_size"] {
+            assert_eq!(wire.get(key), Some(&serde_json::Value::Null));
+        }
+        assert!(matches!(
+            profile,
+            SocialControl::ProfileUpdate {
+                avatar: AvatarMeta { sha256: None, .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -819,13 +831,20 @@ mod tests {
             1700000500,
         )
         .unwrap();
+        let wire = serde_json::to_value(&ctrl).unwrap();
+        assert_eq!(wire["avatar_sha256"], sha.as_str());
+        assert_eq!(wire["avatar_mime"], AVATAR_MIME_PNG);
+        assert_eq!(wire["avatar_size"], 512);
+        let ctrl: SocialControl = serde_json::from_value(wire).unwrap();
         match ctrl {
             SocialControl::ProfileUpdate {
                 version,
                 display_name,
-                avatar_sha256,
-                avatar_mime,
-                avatar_size,
+                avatar: AvatarMeta {
+                    sha256: avatar_sha256,
+                    mime: avatar_mime,
+                    size: avatar_size,
+                },
                 avatar_data_b64,
                 ts,
                 sig_hex,

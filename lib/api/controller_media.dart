@@ -1,0 +1,238 @@
+part of 'echo_controller.dart';
+
+mixin _EchoMedia on _EchoState {
+  static const MethodChannel _fileChannel = MethodChannel(
+    'com.qqectomy.app/file_picker',
+  );
+
+  Future<void> _requestMissingAvatars() async {
+    if (_disposed) return;
+    final account = identity?.pubkeyHex;
+    if (account == null) return;
+    final pending = <String>{};
+    final now = DateTime.now();
+    final targets = [
+      for (final contact in contacts)
+        if (contact.trustState == 'mutual' &&
+            (contact.avatarPath == null ||
+                _profileRefresh.contains(contact.pubkeyHex)))
+          (
+            peer: contact.pubkeyHex,
+            hash: contact.avatarPath == null ? contact.avatarSha256 : null,
+            group: null,
+          ),
+      for (final conv in conversations)
+        if (conv.kind == ConversationKind.group &&
+            !conv.leftOrRemoved &&
+            conv.requestState == 'accepted' &&
+            conv.id.startsWith('grp:') &&
+            conv.avatarPath == null)
+          (peer: conv.groupOwner, hash: conv.avatarSha256, group: conv.id.substring(4)),
+    ];
+    for (final target in targets) {
+      final peer = target.peer;
+      final hash = target.hash;
+      if (peer == null || peer.isEmpty || peer == account) continue;
+      final profile = hash == null || hash.isEmpty;
+      if (profile && (target.group != null || !_profileRefresh.contains(peer))) {
+        continue;
+      }
+      final key = '$account:$peer:${target.group ?? ''}:${profile ? 'profile' : hash}';
+      final direct = p2pStatus.isPeerConnected(peer);
+      if (!direct && connectedRelayCount == 0) continue;
+      pending.add(key);
+      final previous = _avatarAttempts[key];
+      if (previous != null && now.isBefore(previous.retryAt)) continue;
+      final count = previous?.count ?? 0;
+      final relayOnly = connectedRelayCount > 0 && (!direct || count.isOdd);
+      final delay = switch (count) {
+        0 => 15,
+        1 => 45,
+        2 => 120,
+        _ => 600,
+      };
+      _avatarAttempts[key] = (
+        count: count + 1,
+        retryAt: now.add(Duration(seconds: delay)),
+      );
+      try {
+        final result = await client.command(Cmd.requestAvatar, <String, dynamic>{
+          'peer_pubkey': peer,
+          'group_id': target.group,
+          'relay_only': relayOnly,
+          if (profile || (target.group == null && count == 2))
+            'refresh_profile': true,
+        });
+        if (_disposed || identity?.pubkeyHex != account) return;
+        if (profile && result is Map &&
+            (result['requested'] == true || result['retry_after'] != null)) {
+          _profileRefresh.remove(peer);
+          _avatarAttempts.remove(key);
+        }
+      } on Object {
+        if (_disposed || identity?.pubkeyHex != account) return;
+        continue;
+      }
+      if (_disposed || identity?.pubkeyHex != account) return;
+    }
+    _avatarAttempts.removeWhere((key, _) => !pending.contains(key));
+    _avatarRetry?.cancel();
+    if (_avatarAttempts.isNotEmpty && !_disposed) {
+      final next = _avatarAttempts.values
+          .map((attempt) => attempt.retryAt)
+          .reduce((first, second) => first.isBefore(second) ? first : second);
+      _avatarRetry = Timer(next.difference(DateTime.now()), _requestMissingAvatars);
+    }
+  }
+
+  Future<void> pickAndSetAvatar() async {
+    final bytes = await _pickNormalizedAvatar();
+    if (bytes == null) return;
+    await setAvatarFromBytes(bytes);
+  }
+
+  Future<List<int>?> _pickNormalizedAvatar() async {
+    final file = await openFile(
+      acceptedTypeGroups: const <XTypeGroup>[
+        XTypeGroup(
+          label: '头像图片',
+          extensions: <String>['png', 'jpg', 'jpeg', 'webp'],
+        ),
+      ],
+    );
+    if (file == null) return null;
+    return normalizeAvatarFile(file.path);
+  }
+
+  Future<void> setAvatarFromBytes(List<int> bytes) async {
+    await client.command(Cmd.setAvatar, <String, dynamic>{
+      'data_b64': base64Encode(bytes),
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearAvatar() async {
+    await client.command(Cmd.clearAvatar);
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> pickAndSetGroupAvatar(String conversationId) async {
+    final bytes = await _pickNormalizedAvatar();
+    if (bytes == null) return;
+    await setGroupAvatarFromBytes(conversationId, bytes);
+  }
+
+  Future<void> setGroupAvatarFromBytes(
+    String conversationId,
+    List<int> bytes,
+  ) async {
+    await client.command(Cmd.setGroupAvatar, <String, dynamic>{
+      'conversation_id': conversationId,
+      'data_b64': base64Encode(bytes),
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearGroupAvatar(String conversationId) async {
+    await client.command(Cmd.clearGroupAvatar, <String, dynamic>{
+      'conversation_id': conversationId,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> refreshStorageStats() async {
+    final raw = await client.command(Cmd.getStorageStats);
+    storageStats = EchoStorageStats.fromJson(raw as Map<String, dynamic>);
+    notifyListeners();
+  }
+
+  Future<void> setMediaQuotaMb(int mb) async {
+    await client.command(Cmd.setMediaQuotaMb, <String, dynamic>{
+      'quota_mb': mb,
+    });
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  Future<void> clearMediaCache() async {
+    await client.command(Cmd.clearMediaCache);
+    await _reloadCoreState();
+    notifyListeners();
+  }
+
+  /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。
+  Future<PickedFileInfo?> pickAttachment() async {
+    try {
+      final xf = await openFile();
+      if (xf != null) {
+        final len = await xf.length();
+        return PickedFileInfo(path: xf.path, name: xf.name, size: len);
+      }
+      return null;
+    } on MissingPluginException {
+      // 回落到 Android 原生通道
+    } on Object {
+      // 若桌面/移动端取消或异常，尝试回落原生通道
+    }
+    try {
+      final res = await _fileChannel.invokeMapMethod<String, dynamic>(
+        'pickFile',
+      );
+      if (res == null) return null;
+      return PickedFileInfo(
+        path: (res['path'] ?? '').toString(),
+        name: (res['name'] ?? 'attachment.bin').toString(),
+        size: (res['size'] as num?)?.toInt() ?? 0,
+      );
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// 全平台语音录制（`record` 插件，AAC-LC `.m4a` 32kbps，Android/Windows/macOS/iOS 通用）。
+  Future<void> startVoiceRecording() async {
+    if (isRecordingVoice) return;
+    final rec = _recorder ??= AudioRecorder();
+    if (!await rec.hasPermission()) {
+      throw const EchoCoreException('缺少麦克风录音权限');
+    }
+    final tmp = await getTemporaryDirectory();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final path = '${tmp.path}${Platform.pathSeparator}voice_$ts.m4a';
+    await rec.start(
+      const RecordConfig(
+        encoder: AudioEncoder.aacLc,
+        bitRate: 32000,
+        sampleRate: 16000,
+        numChannels: 1,
+      ),
+      path: path,
+    );
+    _recordingPath = path;
+    isRecordingVoice = true;
+    notifyListeners();
+  }
+
+  /// 停止录音并返回录音文件信息（可直接作为语音附件发送）。
+  Future<PickedFileInfo?> stopVoiceRecording({bool cancel = false}) async {
+    if (!isRecordingVoice) return null;
+    final path = await _recorder?.stop() ?? _recordingPath;
+    _recordingPath = null;
+    isRecordingVoice = false;
+    notifyListeners();
+    if (path == null || path.isEmpty) return null;
+    final f = File(path);
+    if (cancel) {
+      if (await f.exists()) await f.delete();
+      return null;
+    }
+    if (!await f.exists()) return null;
+    final size = await f.length();
+    final name = path.split(Platform.pathSeparator).last;
+    return PickedFileInfo(path: path, name: name, size: size);
+  }
+}

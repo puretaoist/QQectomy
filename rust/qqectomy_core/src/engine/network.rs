@@ -1,0 +1,176 @@
+use super::{EchoEngine, EngineLock};
+use crate::crypto::parse_pubkey;
+use crate::email::{
+    default_domain_for_host, parse_mailbox, sanitize_auth_code, sanitize_email_address,
+};
+use crate::models::EmailConfig;
+use crate::nostr::DEFAULT_RELAYS;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+impl EchoEngine {
+    pub(super) fn cmd_list_relays(&self) -> Result<Value, String> {
+        let list = self
+            .nostr_pool
+            .guard()
+            .as_ref()
+            .map(|p| p.statuses())
+            .unwrap_or_else(|| self.storage.guard().list_relays().unwrap_or_default());
+        Ok(serde_json::to_value(list).unwrap())
+    }
+
+    pub(super) fn cmd_add_relay(&self, url: String) -> Result<Value, String> {
+        let u = url.trim();
+        if !u.starts_with("wss://") && !u.starts_with("ws://") {
+            return Err("Relay 地址必须以 wss:// 或 ws:// 开头".to_string());
+        }
+        self.storage
+            .guard()
+            .upsert_relay(u, true)
+            .map_err(|e| e.to_string())?;
+        self.restart_nostr_pool();
+        Ok(json!({ "url": u }))
+    }
+
+    pub(super) fn cmd_remove_relay(&self, url: String) -> Result<Value, String> {
+        self.storage
+            .guard()
+            .remove_relay(&url)
+            .map_err(|e| e.to_string())?;
+        self.restart_nostr_pool();
+        Ok(json!({ "url": url }))
+    }
+
+    pub(super) fn cmd_toggle_relay(&self, url: String, enabled: bool) -> Result<Value, String> {
+        self.storage
+            .guard()
+            .upsert_relay(&url, enabled)
+            .map_err(|e| e.to_string())?;
+        self.restart_nostr_pool();
+        Ok(json!({ "url": url, "enabled": enabled }))
+    }
+
+    pub(super) fn cmd_get_nostr_proxy(&self) -> Result<Value, String> {
+        let proxy = self
+            .storage
+            .guard()
+            .get_meta("nostr_proxy")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Ok(json!({ "proxy": proxy }))
+    }
+
+    pub(super) fn cmd_set_nostr_proxy(&self, proxy: String) -> Result<Value, String> {
+        let clean = proxy.trim();
+        self.storage
+            .guard()
+            .set_meta("nostr_proxy", clean)
+            .map_err(|e| e.to_string())?;
+        self.restart_nostr_pool();
+        self.restart_p2p_node();
+        Ok(json!({ "proxy": clean }))
+    }
+
+    pub(super) fn cmd_get_p2p_status(&self) -> Result<Value, String> {
+        let status = self.p2p_status();
+        Ok(serde_json::to_value(status).unwrap())
+    }
+
+    pub(super) fn cmd_connect_p2p_peer(&self, pubkey_hex: String) -> Result<Value, String> {
+        let pk = hex::encode(parse_pubkey(&pubkey_hex).map_err(|e| e.to_string())?);
+        let node = self
+            .p2p_node_handle()
+            .ok_or_else(|| "P2P 模块未初始化".to_string())?;
+        let st = node.status();
+        if !st.enabled {
+            return Err("当前 P2P 直连不可用".to_string());
+        }
+        if st.blocked_by_proxy {
+            return Err(st
+                .block_reason
+                .unwrap_or_else(|| "当前代理不支持 UDP，已禁止 P2P 直连".to_string()));
+        }
+        self.rt.spawn(async move {
+            let _ = node.connect_peer(pk, Duration::from_secs(4)).await;
+        });
+        Ok(json!({ "started": true }))
+    }
+
+    pub(super) fn cmd_cancel_p2p_transfer(&self, transfer_id: String) -> Result<Value, String> {
+        if let Some(node) = self.p2p_node_handle() {
+            node.cancel_transfer(transfer_id);
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    pub(super) fn cmd_reconnect_relays(&self) -> Result<Value, String> {
+        self.restart_nostr_pool();
+        Ok(json!({ "restarted": true }))
+    }
+
+    pub(super) fn cmd_reset_default_relays(&self) -> Result<Value, String> {
+        {
+            let st = self.storage.guard();
+            let existing = st.list_relays().map_err(|e| e.to_string())?;
+            for r in existing {
+                let _ = st.remove_relay(&r.url);
+            }
+            for r in DEFAULT_RELAYS {
+                st.upsert_relay(r, true).map_err(|e| e.to_string())?;
+            }
+        }
+        self.restart_nostr_pool();
+        Ok(json!({ "relays": DEFAULT_RELAYS }))
+    }
+
+    pub(super) fn cmd_get_email_config(&self) -> Result<Value, String> {
+        let cfg = self.load_hydrated_email_config()?;
+        Ok(serde_json::to_value(cfg).unwrap())
+    }
+
+    pub(super) fn cmd_save_email_config(&self, mut config: EmailConfig) -> Result<Value, String> {
+        config.imap_host = config.imap_host.trim().to_string();
+        config.smtp_host = config.smtp_host.trim().to_string();
+        config.chat_folder = config.chat_folder.trim().to_string();
+        config.auth_code = sanitize_auth_code(&config.auth_code);
+        let dom = default_domain_for_host(&config.smtp_host)
+            .or_else(|| default_domain_for_host(&config.imap_host));
+        config.email = sanitize_email_address(&config.email, dom);
+        if config.enabled {
+            parse_mailbox(&config.email, dom, "发件人邮箱").map_err(|e| e.to_string())?;
+        }
+        // 授权码只写入加密保险箱，SQLite 中存空字符串防止明文落盘
+        {
+            let mut sec = self.secrets.guard();
+            sec.email_auth_code = config.auth_code.clone();
+            let acc_dir = self.active_account_dir.guard().clone();
+            self.vault
+                .save_account_secrets(&acc_dir, &sec)
+                .map_err(|e| e.to_string())?;
+        }
+        let scrubbed = EmailConfig {
+            auth_code: String::new(),
+            ..config.clone()
+        };
+        self.storage
+            .guard()
+            .save_email_config(&scrubbed)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::to_value(config).unwrap())
+    }
+
+    pub(super) fn cmd_sync_email_now(&self) -> Result<Value, String> {
+        let cfg = self.load_hydrated_email_config()?;
+        if !cfg.enabled {
+            return Err("邮箱兜底通道尚未启用".to_string());
+        }
+        let kp = self.keys.guard().clone();
+        let st = self.storage.clone();
+        let evs = self.events.clone();
+        self.rt.spawn(async move {
+            Self::run_email_sync_once(&st, &evs, &cfg, &kp).await;
+        });
+        Ok(json!({ "started": true }))
+    }
+}

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
+import 'package:qqectomy/ffi/cmd.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
 import 'package:qqectomy/ui/pages/chat_pane.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
@@ -10,6 +11,8 @@ import 'package:qqectomy/ui/pages/my_profile_page.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
 import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
+
+import 'chat_fixture.dart';
 
 void main() {
   test('classifyMediaKind 正确区分图片/视频/语音/通用附件', () {
@@ -22,7 +25,7 @@ void main() {
   testWidgets('HomeShell 展示 Telegram 4 槽悬浮胶囊、双通道状态与 Nostr/邮箱路由发送', (
     WidgetTester tester,
   ) async {
-    final fakeClient = InMemoryEchoCoreClient();
+    final fakeClient = ChatFixture();
     final ctrl = EchoController(fakeClient);
     await ctrl.bootstrap('/tmp/echo_test');
 
@@ -65,6 +68,8 @@ void main() {
     expect(m1.transport, TransportKind.nostr);
     expect(m1.encrypted, isTrue);
 
+    fakeClient.handlers[Cmd.sendMessage] =
+        (args) => fakeClient.sent(args, 'email');
     final m2 = await ctrl.sendMessage(
       conversationId: conv.id,
       body: '大文件通过 QQ 邮箱兜底',
@@ -107,6 +112,11 @@ void main() {
     expect(ctrl.p2pStatus.enabled, isTrue);
     expect(ctrl.p2pStatus.blockedByProxy, isFalse);
 
+    fakeClient.handlers[Cmd.setNostrProxy] = (args) {
+      fakeClient.handlers[Cmd.getNostrProxy] = (_) => args;
+      fakeClient.handlers[Cmd.getP2pStatus] =
+          (_) => {'enabled': true, 'blocked_by_proxy': true};
+    };
     await ctrl.setNostrProxy('http://127.0.0.1:7890');
     expect(ctrl.p2pStatus.blockedByProxy, isTrue);
 
@@ -116,6 +126,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('我的 Nostr 名片（扫码加我）'), findsOneWidget);
     expect(find.text('设置头像'), findsOneWidget);
+    fakeClient.handlers[Cmd.setAvatar] =
+        (_) => fakeClient.identity['avatar_sha256'] = 'ab' * 32;
+    fakeClient.handlers[Cmd.clearAvatar] =
+        (_) => fakeClient.identity.remove('avatar_sha256');
     await ctrl.setAvatarFromBytes(<int>[137, 80, 78, 71]);
     await tester.pumpAndSettle();
     expect(ctrl.identity!.avatarSha256, isNotNull);
@@ -144,39 +158,82 @@ void main() {
     expect(find.text('导出完整加密备份（.qqebackup）'), findsOneWidget);
 
     // 7. 验证显式导出私钥、多账号创建切换、应用锁 PIN 与备份预览
+    fakeClient.handlers[Cmd.exportNsec] =
+        (_) => throw const EchoCoreException('需要确认');
     await expectLater(
       ctrl.exportNsec(confirm: false),
       throwsA(isA<EchoCoreException>()),
     );
+    expect(fakeClient.calls.last.args['confirm'], isFalse);
+    fakeClient.handlers[Cmd.exportNsec] = (_) => {'nsec': 'nsec1test'};
     final nsec = await ctrl.exportNsec(confirm: true);
     expect(nsec.startsWith('nsec1'), isTrue);
 
+    expect(fakeClient.calls.last.args['confirm'], isTrue);
     final firstPk = ctrl.identity!.pubkeyHex;
+    final first = Map<String, dynamic>.of(fakeClient.identity);
+    fakeClient.handlers[Cmd.createAccount] = (args) {
+      fakeClient.identity.addAll({...args, 'pubkey_hex': '22' * 32});
+      fakeClient.handlers[Cmd.listAccounts] =
+          (_) => {'accounts': [first, fakeClient.identity]};
+    };
+    fakeClient.handlers[Cmd.switchAccount] =
+        (args) => fakeClient.identity.addAll(first);
     await ctrl.createAccount(displayName: '工作小号', localNote: '测试隔离');
     expect(ctrl.accounts.length, 2);
     expect(ctrl.identity!.displayName, '工作小号');
     await ctrl.switchAccount(firstPk);
     expect(ctrl.identity!.pubkeyHex, firstPk);
 
+    fakeClient.handlers[Cmd.setAppLockPin] =
+        (_) => fakeClient.identity['app_lock_enabled'] = true;
+    fakeClient.handlers[Cmd.clearAppLockPin] =
+        (_) => fakeClient.identity['app_lock_enabled'] = false;
+    fakeClient.handlers[Cmd.verifyAppLockPin] = (_) => {'verified': false};
     await ctrl.setAppLockPin('135790');
     expect(ctrl.appLockEnabled, isTrue);
     expect(await ctrl.unlockAppWithPin('000000'), isFalse);
+    fakeClient.handlers[Cmd.verifyAppLockPin] = (_) => {'verified': true};
     expect(await ctrl.unlockAppWithPin('135790'), isTrue);
     await ctrl.clearAppLockPin('135790');
     expect(ctrl.appLockEnabled, isFalse);
 
+    fakeClient.handlers[Cmd.exportAccountBackup] = (_) => {'version': 1};
     final bak = await ctrl.exportAccountBackup(passphrase: 'Strong#Pass1');
     expect(bak.version, 1);
 
     // 8. 验证文件传输助手、联系人本地备注更新、群成员含自己一致计数与退群
+    fakeClient.handlers[Cmd.openSavedMessages] = (_) => {'id': 'self:$firstPk'};
     final saved = await ctrl.openSavedMessages();
     expect(saved.isSavedMessages, isTrue);
 
+    fakeClient.handlers[Cmd.upsertDirectChat] =
+        (_) => throw const EchoCoreException('不能添加自己');
     await expectLater(
       ctrl.upsertDirectChat(name: '自己', npubOrHex: ctrl.identity!.pubkeyHex),
       throwsA(isA<EchoCoreException>()),
     );
 
+    final group = <String, dynamic>{'id': 'grp:test', 'kind': 'group'};
+    fakeClient.handlers.addAll({
+      Cmd.createGroupChat: (args) {
+        group.addAll({
+          'title': args['title'],
+          'members': [firstPk, ...args['members'] as List<String>],
+        });
+        fakeClient.conversations.add(group);
+        return group;
+      },
+      Cmd.renameGroup: (args) => group['title'] = args['title'],
+      Cmd.setGroupAvatar: (_) => group['avatar_sha256'] = 'cd' * 32,
+      Cmd.clearGroupAvatar: (_) => group.remove('avatar_sha256'),
+      Cmd.leaveGroup: (_) => throw const EchoCoreException('群主不能退群'),
+      Cmd.disbandGroup: (_) => group['left_or_removed'] = true,
+      Cmd.updateContact: (args) => fakeClient.contacts.single.addAll({
+        'name': args['local_alias'],
+        'favorite': args['favorite'],
+      }),
+    });
     final grp = await ctrl.createGroupChat(
       title: '测试小群',
       members: <String>['aa' * 32, 'friend@qq.com'],

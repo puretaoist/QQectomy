@@ -59,11 +59,17 @@ enum ConversationKind {
 
 enum MessageStatus {
   sending,
+  relayAccepted,
+  delivered,
+  unconfirmed,
   sent,
   failed;
 
   static MessageStatus fromWire(String? s) => switch (s) {
     'sending' => MessageStatus.sending,
+    'relay_accepted' => MessageStatus.relayAccepted,
+    'delivered' => MessageStatus.delivered,
+    'unconfirmed' => MessageStatus.unconfirmed,
     'failed' => MessageStatus.failed,
     _ => MessageStatus.sent,
   };
@@ -366,7 +372,11 @@ class EchoMessage {
       outgoing && status == MessageStatus.sending && transport == TransportKind.p2p;
 
   bool get deliveredAfterP2pFailure {
-    if (!outgoing || status != MessageStatus.sent || transport == TransportKind.p2p) {
+    if (!outgoing ||
+        (status != MessageStatus.sent &&
+            status != MessageStatus.relayAccepted &&
+            status != MessageStatus.delivered) ||
+        transport == TransportKind.p2p) {
       return false;
     }
     final reason = fallbackReason?.trimLeft() ?? '';
@@ -376,6 +386,21 @@ class EchoMessage {
   String get deliveryDescription {
     final reason = fallbackReason?.trim() ?? '';
     return reason.isEmpty ? transport.label : '${transport.label}（$reason）';
+  }
+
+  String get deliveryStatusLabel {
+    if (!outgoing) return '已收到';
+    if (conversationId.startsWith('self:')) return '已保存到本机';
+    return switch ((status, transport)) {
+      (MessageStatus.sending, TransportKind.nostr) => '等待中继确认',
+      (MessageStatus.relayAccepted, _) => '中继已接受，未确认好友收到',
+      (MessageStatus.delivered, _) => '已送达好友设备',
+      (MessageStatus.unconfirmed, _) => '投递待确认',
+      (MessageStatus.failed, TransportKind.nostr) => '中继拒收或投递未确认',
+      (MessageStatus.failed, _) => '发送失败',
+      (MessageStatus.sending, _) => '发送中',
+      (MessageStatus.sent, _) => '已发送',
+    };
   }
 
   const EchoMessage({

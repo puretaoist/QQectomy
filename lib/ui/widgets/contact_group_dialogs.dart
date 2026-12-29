@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../theme/telegram_theme.dart';
-import 'telegram_avatar.dart';
+import 'group_member_tile.dart';
 
 final RegExp _hex64Re = RegExp(r'^[0-9a-fA-F]{64}$');
 
@@ -218,25 +218,10 @@ Future<EchoConversation?> showCreateGroupDialog(
                         itemBuilder: (_, i) {
                           final c = available[i];
                           final picked = selectedIds.contains(c.id);
-                          return CheckboxListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            value: picked,
-                            secondary: TelegramAvatar(
-                              name: c.name,
-                              size: 32,
-                              imagePath: c.avatarPath,
-                            ),
-                            title: Text(c.name, maxLines: 1),
-                            subtitle: Text(
-                              [
-                                if (c.hasNostr) '⚡Nostr',
-                                if (c.hasEmail) '✉️${c.email}',
-                              ].join(' · '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11.5),
-                            ),
+                          return GroupMemberTile(
+                            contact: c,
+                            checked: picked,
+                            showAvatar: true,
                             onChanged: (v) {
                               setState(() {
                                 if (v == true) {

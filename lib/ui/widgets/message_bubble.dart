@@ -107,7 +107,13 @@ class MessageBubble extends StatelessWidget {
         if (showStatus) ...<Widget>[
           const SizedBox(width: 3),
           Icon(
-            message.status == MessageStatus.sending ? Icons.schedule : Icons.done,
+            switch (message.status) {
+              MessageStatus.sending => Icons.schedule,
+              MessageStatus.delivered => Icons.done_all,
+              MessageStatus.unconfirmed => Icons.help_outline,
+              _ => Icons.done,
+            },
+            semanticLabel: message.deliveryStatusLabel,
             size: 13,
             color: metaColor,
           ),

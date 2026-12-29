@@ -1,6 +1,10 @@
 //! Nostr 协议主力引擎：NIP-01 事件签名/校验 + NIP-17/NIP-59（Gift Wrap 端到端加密私聊与小群）
 //! + 多 Relay 自动退避连接池。
 
+mod batches;
+mod receipts;
+use self::batches::{Batch, Completion};
+use self::receipts::{Publication, Receipts};
 use crate::crypto::{
     nip44_conversation_key, nip44_decrypt, nip44_encrypt, parse_pubkey, verify_schnorr, EchoKeyPair,
 };
@@ -282,9 +286,11 @@ pub fn unwrap_nip17_gift_wrap(
 
 /// 多 Relay 异步连接池句柄。
 pub struct NostrPool {
-    publish_tx: broadcast::Sender<String>,
+    publish_tx: broadcast::Sender<Publication>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     stop_tx: broadcast::Sender<()>,
+    runtime: tokio::runtime::Handle,
+    my_pubkey: String,
 }
 
 impl NostrPool {
@@ -296,7 +302,7 @@ impl NostrPool {
         incoming_tx: mpsc::UnboundedSender<NostrEvent>,
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
     ) -> Self {
-        let (publish_tx, _) = broadcast::channel::<String>(256);
+        let (publish_tx, _) = broadcast::channel::<Publication>(256);
         let (stop_tx, _) = broadcast::channel::<()>(8);
         let statuses = Arc::new(Mutex::new(HashMap::new()));
 
@@ -321,6 +327,8 @@ impl NostrPool {
             publish_tx,
             statuses,
             stop_tx,
+            runtime: rt.clone(),
+            my_pubkey: my_keys.pubkey_hex(),
         }
     }
 
@@ -345,7 +353,74 @@ impl NostrPool {
         }
         for ev in events {
             let wire = serde_json::to_string(&json!(["EVENT", ev]))?;
-            let _ = self.publish_tx.send(wire);
+            self.publish_tx
+                .send(Publication {
+                    id: ev.id.clone(),
+                    wire: wire.into(),
+                    batch: None,
+                })
+                .map_err(|_| NostrError::NoConnectedRelay)?;
+        }
+        Ok(())
+    }
+
+    pub fn publish_message_events(
+        &self,
+        events: &[NostrEvent],
+        completion: Completion,
+    ) -> Result<(), NostrError> {
+        let relays: Vec<String> = self
+            .statuses()
+            .into_iter()
+            .filter(|relay| relay.enabled && relay.connected)
+            .map(|relay| relay.url)
+            .collect();
+        if relays.is_empty() {
+            return Err(NostrError::NoConnectedRelay);
+        }
+        let ids: Vec<String> = events
+            .iter()
+            .filter(|event| {
+                !event.tags.iter().any(|tag| {
+                    tag.first().map(String::as_str) == Some("p")
+                        && tag.get(1) == Some(&self.my_pubkey)
+                })
+            })
+            .map(|event| event.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Err(NostrError::NoConnectedRelay);
+        }
+        let publications = events
+            .iter()
+            .map(|event| {
+                serde_json::to_string(&json!(["EVENT", event])).map(|wire| (event.id.clone(), wire))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stop = self.stop_tx.subscribe();
+        let batch = Arc::new(Batch::new(ids.clone(), &relays, completion));
+        let pending = batch.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                _ = pending.finished() => {},
+                _ = stop.recv() => pending.cancel("连接池已停止，消息投递未确认"),
+                _ = tokio::time::sleep(Duration::from_secs(120)) => pending.cancel("中继确认超时，消息可能已送达"),
+            }
+        });
+        for (id, wire) in publications {
+            let tracked = ids.contains(&id);
+            if self
+                .publish_tx
+                .send(Publication {
+                    id,
+                    wire: wire.into(),
+                    batch: tracked.then(|| batch.clone()),
+                })
+                .is_err()
+            {
+                batch.cancel("Nostr 发布队列已关闭");
+                return Err(NostrError::NoConnectedRelay);
+            }
         }
         Ok(())
     }
@@ -361,7 +436,7 @@ fn spawn_relay_worker(
     url: String,
     my_keys: EchoKeyPair,
     proxy_url: Option<String>,
-    mut publish_rx: broadcast::Receiver<String>,
+    mut publish_rx: broadcast::Receiver<Publication>,
     mut stop_rx: broadcast::Receiver<()>,
     incoming_tx: mpsc::UnboundedSender<NostrEvent>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
@@ -370,6 +445,7 @@ fn spawn_relay_worker(
     let my_pubkey = my_keys.pubkey_hex();
     rt.spawn(async move {
         let mut backoff = RelayBackoff::new();
+        let mut receipts = Receipts::default();
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
@@ -408,6 +484,10 @@ fn spawn_relay_worker(
                             &on_status,
                         );
                     } else {
+                        let mut disconnect = "连接断开".to_owned();
+                        let mut last_notice = None;
+                        let mut retry_iv = tokio::time::interval(Duration::from_secs(1));
+                        retry_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut ping_iv = tokio::time::interval(RELAY_PING_INTERVAL);
                         ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut health_iv = tokio::time::interval(RELAY_HEALTH_INTERVAL);
@@ -422,6 +502,7 @@ fn spawn_relay_worker(
                                 _ = health_iv.tick() => {
                                     // 半开连接可能长时间不报错也不来任何帧，超时后主动重连
                                     if last_rx.elapsed() > RELAY_STALE_TIMEOUT {
+                                        disconnect = "中继响应超时".to_owned();
                                         break;
                                     }
                                 }
@@ -430,14 +511,38 @@ fn spawn_relay_worker(
                                         break;
                                     }
                                 }
+                                _ = retry_iv.tick() => {
+                                    let (retries, expired) = receipts.poll(tokio::time::Instant::now(), &url);
+                                    if expired > 0 {
+                                        update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), &on_status);
+                                    }
+                                    let mut failed = false;
+                                    for event in retries {
+                                        if write.send(WsMsg::Text(event.wire.to_string().into())).await.is_err() {
+                                            failed = true;
+                                            break;
+                                        }
+                                        receipts.mark_retried(&event.id, tokio::time::Instant::now());
+                                    }
+                                    if failed {
+                                        disconnect = "重试写入失败".to_owned();
+                                        break;
+                                    }
+                                }
                                 pub_res = publish_rx.recv() => {
                                     match pub_res {
-                                        Ok(wire) => {
+                                        Ok(event) => {
+                                            let wire = event.wire.to_string();
+                                            if !receipts.track(event, tokio::time::Instant::now(), &url) {
+                                                update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), &on_status);
+                                            }
                                             if write.send(WsMsg::Text(wire.into())).await.is_err() {
+                                                disconnect = "发布写入失败".to_owned();
                                                 break;
                                             }
                                         }
-                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                                            update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), &on_status);
                                             // 慢消费者丢弃过期事件，后续新事件仍继续投递
                                         }
                                         Err(broadcast::error::RecvError::Closed) => break,
@@ -450,7 +555,12 @@ fn spawn_relay_worker(
                                             match msg {
                                                 WsMsg::Text(text) => {
                                                     if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) {
-                                                        if arr.len() >= 3 && arr[0] == "EVENT" {
+                                                        if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
+                                                            if last_notice.as_ref() != Some(&issue) {
+                                                                last_notice = Some(issue.clone());
+                                                                update_relay_status(&statuses, &url, true, Some(issue), &on_status);
+                                                            }
+                                                        } else if arr.len() >= 3 && arr[0] == "EVENT" {
                                                             if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
                                                                 let _ = incoming_tx.send(ev);
                                                             }
@@ -473,6 +583,7 @@ fn spawn_relay_worker(
                                                             let reason = arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
                                                             // 订阅被中继关闭时重建连接并重新订阅；认证类关闭交给 NIP-42 AUTH 流程处理
                                                             if sub == "echo_gw" && !reason.to_ascii_lowercase().contains("auth") {
+                                                                disconnect = relay_detail("订阅关闭", reason);
                                                                 break;
                                                             }
                                                         }
@@ -484,7 +595,13 @@ fn spawn_relay_worker(
                                                     }
                                                 }
                                                 WsMsg::Pong(_) => {}
-                                                WsMsg::Close(_) => break,
+                                                WsMsg::Close(frame) => {
+                                                    disconnect = frame.map_or_else(
+                                                        || "中继关闭连接".to_owned(),
+                                                        |frame| relay_detail("中继关闭连接", &frame.reason),
+                                                    );
+                                                    break;
+                                                }
                                                 _ => {}
                                             }
                                         }
@@ -497,7 +614,7 @@ fn spawn_relay_worker(
                             &statuses,
                             &url,
                             false,
-                            Some("连接断开，准备重连".to_string()),
+                            Some(format!("{disconnect}，准备重连")),
                             &on_status,
                         );
                         if connected_at.elapsed() >= RELAY_STABLE_RESET {
@@ -781,6 +898,36 @@ async fn connect_ws_with_optional_proxy(
     Ok(ws_stream)
 }
 
+fn relay_detail(label: &str, reason: &str) -> String {
+    let detail: String = reason
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    if detail.trim().is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} — {}", detail.trim())
+    }
+}
+
+fn relay_issue(frame: &[Value]) -> Option<String> {
+    match frame.first()?.as_str()? {
+        "OK" if !frame.get(2)?.as_bool()? => {
+            let id = frame.get(1)?.as_str()?;
+            if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(relay_detail(
+                "中继拒收",
+                frame.get(3).and_then(Value::as_str).unwrap_or(""),
+            ))
+        }
+        "NOTICE" => Some(relay_detail("中继通知", frame.get(1)?.as_str()?)),
+        _ => None,
+    }
+}
+
 fn update_relay_status(
     statuses: &Arc<Mutex<HashMap<String, RelayStatus>>>,
     url: &str,
@@ -851,6 +998,30 @@ mod tests {
         assert_eq!(
             parse_proxy_url("socks5://127.0.0.1:7891").unwrap(),
             ProxyTarget::Socks5("127.0.0.1".to_string(), 7891)
+        );
+    }
+
+    #[test]
+    fn relay_diagnostics_distinguish_rejections_and_notices() {
+        let issue = |frame: Value| relay_issue(frame.as_array().unwrap());
+        let id = "a".repeat(64);
+        assert_eq!(issue(json!(["OK", id, true, ""])), None);
+        assert_eq!(issue(json!(["OK", id, "false", "bad"])), None);
+        assert_eq!(issue(json!(["OK", "bad", false, ""])), None);
+        assert_eq!(
+            issue(json!(["OK", id, false, "blocked"])).as_deref(),
+            Some("中继拒收 — blocked")
+        );
+        assert_eq!(
+            issue(json!(["NOTICE", "hello\nworld"])).as_deref(),
+            Some("中继通知 — helloworld")
+        );
+        assert_eq!(
+            issue(json!(["NOTICE", "字".repeat(500)]))
+                .unwrap()
+                .chars()
+                .count(),
+            127
         );
     }
 

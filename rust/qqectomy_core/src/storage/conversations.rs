@@ -1,0 +1,214 @@
+use super::*;
+
+impl Storage {
+    /// 事务合并重复会话（例如旧 `mail:<email>` 与新绑定 `dm:<pubkey>` 合并，不丢消息/线程/未读）。
+    pub fn merge_conversations_tx(&self, from_id: &str, into_id: &str) -> Result<(), StorageError> {
+        if from_id == into_id {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(old_conv) = tx
+            .query_row(
+                "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
+                        last_message, last_time, unread_count, preferred_route,
+                        request_state, group_owner, group_version, left_or_removed, muted,
+                        avatar_sha256
+                 FROM conversations WHERE id = ?1",
+                params![from_id],
+                row_to_conversation,
+            )
+            .optional()?
+        {
+            tx.execute(
+                "UPDATE messages SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE messages_fts SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE email_threads SET conversation_id = ?2 WHERE conversation_id = ?1",
+                params![from_id, into_id],
+            )?;
+            tx.execute(
+                "UPDATE conversations
+                 SET peer_email = COALESCE(peer_email, ?2),
+                     last_message = CASE
+                         WHEN last_message = '' THEN ?4
+                         WHEN ?3 > last_time THEN ?4
+                         ELSE last_message
+                     END,
+                     last_time = CASE
+                         WHEN last_time = 0 OR ?3 > last_time THEN ?3
+                         ELSE last_time
+                     END,
+                     unread_count = unread_count + ?5
+                 WHERE id = ?1",
+                params![
+                    into_id,
+                    old_conv.peer_email,
+                    old_conv.last_time,
+                    old_conv.last_message,
+                    old_conv.unread_count,
+                ],
+            )?;
+            tx.execute("DELETE FROM conversations WHERE id = ?1", params![from_id])?;
+        }
+        tx.execute("DELETE FROM contacts WHERE id = ?1", params![from_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_conversation(&self, c: &Conversation) -> Result<(), StorageError> {
+        let kind = match c.kind {
+            ConversationKind::Direct => "direct",
+            ConversationKind::Group => "group",
+        };
+        let route = route_to_str(c.preferred_route);
+        let members_json = serde_json::to_string(&c.members)?;
+        self.conn.execute(
+            "INSERT INTO conversations(
+                id, kind, title, peer_pubkey, peer_email, members_json,
+                last_message, last_time, unread_count, preferred_route,
+                request_state, group_owner, group_version, left_or_removed, muted,
+                avatar_sha256
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             ON CONFLICT(id) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
+                peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
+                peer_email = COALESCE(excluded.peer_email, conversations.peer_email),
+                members_json = excluded.members_json,
+                preferred_route = excluded.preferred_route,
+                request_state = excluded.request_state,
+                group_owner = COALESCE(excluded.group_owner, conversations.group_owner),
+                group_version = MAX(conversations.group_version, excluded.group_version),
+                left_or_removed = excluded.left_or_removed,
+                muted = excluded.muted,
+                avatar_sha256 = excluded.avatar_sha256",
+            params![
+                c.id,
+                kind,
+                c.title,
+                c.peer_pubkey,
+                c.peer_email,
+                members_json,
+                c.last_message,
+                c.last_time,
+                c.unread_count,
+                route,
+                c.request_state,
+                c.group_owner,
+                c.group_version,
+                if c.left_or_removed { 1 } else { 0 },
+                if c.muted { 1 } else { 0 },
+                c.avatar_sha256,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
+        let mut conv = self
+            .conn
+            .query_row(
+                "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
+                        last_message, last_time, unread_count, preferred_route,
+                        request_state, group_owner, group_version, left_or_removed, muted,
+                        avatar_sha256
+                 FROM conversations WHERE id = ?1",
+                params![id],
+                row_to_conversation,
+            )
+            .optional()?;
+        if let Some(ref mut c) = conv {
+            c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
+        }
+        Ok(conv)
+    }
+
+    pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
+                    last_message, last_time, unread_count, preferred_route,
+                    request_state, group_owner, group_version, left_or_removed, muted,
+                    avatar_sha256
+             FROM conversations
+             WHERE request_state != 'rejected'
+             ORDER BY last_time DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_conversation)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let mut conv = r?;
+            conv.avatar_path = self.avatar_path(conv.avatar_sha256.as_deref());
+            out.push(conv);
+        }
+        Ok(out)
+    }
+
+    pub fn set_conversation_route(
+        &self,
+        id: &str,
+        route: RoutePreference,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE conversations SET preferred_route = ?2 WHERE id = ?1",
+            params![id, route_to_str(route)],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_conversation_read(&self, id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE conversations SET unread_count = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+}
+
+fn route_to_str(r: RoutePreference) -> &'static str {
+    match r {
+        RoutePreference::Auto => "auto",
+        RoutePreference::ForceNostr => "force_nostr",
+        RoutePreference::ForceEmail => "force_email",
+    }
+}
+
+fn str_to_route(s: &str) -> RoutePreference {
+    match s {
+        "force_nostr" => RoutePreference::ForceNostr,
+        "force_email" => RoutePreference::ForceEmail,
+        _ => RoutePreference::Auto,
+    }
+}
+
+fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    let kind_s: String = r.get(1)?;
+    let members_raw: String = r.get(5)?;
+    let route_s: String = r.get(9)?;
+    Ok(Conversation {
+        id: r.get(0)?,
+        kind: if kind_s == "group" {
+            ConversationKind::Group
+        } else {
+            ConversationKind::Direct
+        },
+        title: r.get(2)?,
+        peer_pubkey: r.get(3)?,
+        peer_email: r.get(4)?,
+        members: serde_json::from_str(&members_raw).unwrap_or_default(),
+        last_message: r.get(6)?,
+        last_time: r.get(7)?,
+        unread_count: r.get(8)?,
+        preferred_route: str_to_route(&route_s),
+        request_state: r.get(10)?,
+        group_owner: r.get(11)?,
+        group_version: r.get(12)?,
+        left_or_removed: r.get::<_, i64>(13)? != 0,
+        muted: r.get::<_, i64>(14)? != 0,
+        avatar_sha256: r.get(15)?,
+        avatar_path: None,
+    })
+}

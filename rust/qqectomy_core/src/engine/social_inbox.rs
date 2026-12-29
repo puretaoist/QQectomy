@@ -1,0 +1,555 @@
+use super::{EchoEngine, EngineLock};
+use crate::models::{Conversation, ConversationKind, CoreEvent, RoutePreference};
+use crate::nostr::now_unix_secs;
+use crate::social::{
+    valid_group_state_members, verify_group_state_sig_with_avatar, verify_profile_update,
+    AvatarMeta, SocialControl,
+};
+use crate::storage::Storage;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+pub(super) fn allows_receipt(store: &Storage, account: &str, peer: &str, message_id: &str) -> bool {
+    if peer == account
+        || !message_id
+            .strip_prefix("msg:")
+            .is_some_and(|id| id.len() == 24 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || store.is_blocked_sender(Some(peer), None).unwrap_or(true)
+    {
+        return false;
+    }
+    store.has_mutual_chat(peer).unwrap_or(false)
+}
+
+pub(super) fn handle_social_control(
+    storage: &Arc<Mutex<Storage>>,
+    events: &Arc<Mutex<VecDeque<CoreEvent>>>,
+    my_pk: &str,
+    sender_pk: &str,
+    ctrl: SocialControl,
+) {
+    let st = storage.guard();
+    if st.is_blocked_sender(Some(sender_pk), None).unwrap_or(false) {
+        return;
+    }
+    let now = now_unix_secs();
+    match ctrl {
+        SocialControl::DeliveryReceipt { message_id } => {
+            if !allows_receipt(&st, my_pk, sender_pk, &message_id) {
+                return;
+            }
+            if let Ok(Some(message)) = st.confirm_direct_delivery(&message_id, my_pk, sender_pk) {
+                EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
+            }
+        }
+        SocialControl::FriendInvite {
+            display_name,
+            email_claim,
+            avatar,
+            avatar_data_b64,
+            ts,
+        } => {
+            let conv_id = format!("dm:{sender_pk}");
+            let existing_contact = st.find_contact_by_pubkey(sender_pk).ok().flatten();
+            let existing_conv = st.get_conversation(&conv_id).ok().flatten();
+            if let Some(mut c) = existing_contact {
+                if c.profile_version == 0 {
+                    EchoEngine::apply_contact_avatar(
+                        &st,
+                        &mut c,
+                        &avatar,
+                        avatar_data_b64.as_deref(),
+                        now,
+                    );
+                }
+                if c.profile_version == 0 && !display_name.trim().is_empty() {
+                    c.public_name = display_name.trim().to_string();
+                }
+                // 对方主动经 E2EE 通道声明的邮箱可作为未验证补充（双方互相确认后才标 verified）
+                if c.email.is_none() {
+                    c.email = email_claim.clone();
+                }
+                let became_mutual = c.trust_state == "invited";
+                if became_mutual {
+                    c.trust_state = "mutual".to_string();
+                }
+                c.updated_at = ts.max(now);
+                let _ = st.upsert_contact(&c);
+                EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
+                if became_mutual {
+                    if let Some(mut conv) = existing_conv {
+                        conv.request_state = "accepted".to_string();
+                        if c.local_alias.is_empty() && !c.public_name.is_empty() {
+                            conv.title = c.public_name.clone();
+                        }
+                        conv.last_time = ts.max(conv.last_time);
+                        let _ = st.upsert_conversation(&conv);
+                        EchoEngine::push_event(
+                            events,
+                            CoreEvent::ConversationUpdated { conversation: conv },
+                        );
+                    }
+                }
+            } else {
+                let pending_avatar = EchoEngine::resolve_contact_avatar(
+                    &st,
+                    None,
+                    &avatar,
+                    avatar_data_b64.as_deref(),
+                    now,
+                );
+                let pending_key = format!("pending_avatar_sha:{sender_pk}");
+                if let Some(ref sha) = pending_avatar {
+                    let _ = st.set_meta(&pending_key, sha);
+                } else {
+                    let _ = st.delete_meta(&pending_key);
+                }
+                if let Some(mut conv) = existing_conv {
+                    if conv.request_state == "pending_in" {
+                        if !display_name.trim().is_empty() {
+                            conv.title = display_name.trim().to_string();
+                        }
+                        if conv.peer_email.is_none() {
+                            conv.peer_email = email_claim;
+                        }
+                        conv.last_message = "请求添加你为好友".to_string();
+                        if conv.unread_count < 1 {
+                            conv.unread_count = 1;
+                        }
+                        conv.last_time = ts.max(conv.last_time);
+                        let _ = st.upsert_conversation(&conv);
+                        EchoEngine::push_event(
+                            events,
+                            CoreEvent::ConversationUpdated { conversation: conv },
+                        );
+                    }
+                } else {
+                    let title = if display_name.trim().is_empty() {
+                        format!("{}…", &sender_pk[..8.min(sender_pk.len())])
+                    } else {
+                        display_name.trim().to_string()
+                    };
+                    let conv = Conversation {
+                        id: conv_id.clone(),
+                        kind: ConversationKind::Direct,
+                        title,
+                        peer_pubkey: Some(sender_pk.to_string()),
+                        peer_email: email_claim,
+                        members: vec![],
+                        last_message: "请求添加你为好友".to_string(),
+                        last_time: ts.max(now),
+                        unread_count: 1,
+                        preferred_route: RoutePreference::Auto,
+                        request_state: "pending_in".to_string(),
+                        group_owner: None,
+                        group_version: 1,
+                        left_or_removed: false,
+                        muted: false,
+                        avatar_sha256: None,
+                        avatar_path: None,
+                    };
+                    let _ = st.upsert_conversation(&conv);
+                    EchoEngine::push_event(
+                        events,
+                        CoreEvent::ConversationUpdated { conversation: conv },
+                    );
+                }
+            }
+        }
+        SocialControl::FriendAccept {
+            display_name,
+            email_claim,
+            avatar,
+            avatar_data_b64,
+            ts,
+        } => {
+            if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+                if c.profile_version == 0 {
+                    EchoEngine::apply_contact_avatar(
+                        &st,
+                        &mut c,
+                        &avatar,
+                        avatar_data_b64.as_deref(),
+                        now,
+                    );
+                }
+                c.trust_state = "mutual".to_string();
+                if c.profile_version == 0 && !display_name.trim().is_empty() {
+                    c.public_name = display_name.trim().to_string();
+                }
+                if let Some(ref em) = email_claim {
+                    if c.email.as_deref() == Some(em.as_str()) {
+                        c.email_verified = true;
+                    } else if c.email.is_none() {
+                        c.email = Some(em.clone());
+                        c.email_verified = true;
+                    }
+                }
+                c.updated_at = ts.max(now);
+                let _ = st.upsert_contact(&c);
+                EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
+                // 仅当用户未手改本地备注时，同步刷新会话标题
+                if c.local_alias.is_empty() && !c.public_name.is_empty() {
+                    if let Some(mut conv) = st.get_conversation(&c.id).ok().flatten() {
+                        conv.title = c.public_name.clone();
+                        let _ = st.upsert_conversation(&conv);
+                        EchoEngine::push_event(
+                            events,
+                            CoreEvent::ConversationUpdated { conversation: conv },
+                        );
+                    }
+                }
+            }
+        }
+        SocialControl::ProfileUpdate {
+            version,
+            display_name,
+            avatar,
+            avatar_data_b64,
+            ts,
+            sig_hex,
+        } => {
+            if !verify_profile_update(
+                sender_pk,
+                version,
+                &display_name,
+                avatar.sha256.as_deref(),
+                ts,
+                &sig_hex,
+            ) {
+                return;
+            }
+            if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+                if version <= c.profile_version {
+                    return; // 拒绝旧版本资料回滚
+                }
+                c.profile_version = version;
+                if !display_name.trim().is_empty() {
+                    c.public_name = display_name.trim().to_string();
+                }
+                EchoEngine::apply_contact_avatar(
+                    &st,
+                    &mut c,
+                    &avatar,
+                    avatar_data_b64.as_deref(),
+                    now,
+                );
+                c.updated_at = ts.max(now);
+                // upsert_contact 保证永不覆盖用户手改的 local_alias
+                let _ = st.upsert_contact(&c);
+                EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
+                if c.local_alias.is_empty() && !c.public_name.is_empty() {
+                    if let Some(mut conv) = st.get_conversation(&c.id).ok().flatten() {
+                        conv.title = c.public_name.clone();
+                        let _ = st.upsert_conversation(&conv);
+                        EchoEngine::push_event(
+                            events,
+                            CoreEvent::ConversationUpdated { conversation: conv },
+                        );
+                    }
+                }
+            }
+        }
+        SocialControl::ProfileRequest { .. }
+        | SocialControl::AvatarRequest { .. }
+        | SocialControl::AvatarChunk { .. } => {}
+        SocialControl::AvatarResponse {
+            sha256,
+            avatar_mime,
+            avatar_size,
+            avatar_data_b64,
+            group_id,
+            ts,
+        } => {
+            if let Some(gid) = group_id {
+                if let Some(mut conv) = st.get_conversation(&format!("grp:{gid}")).ok().flatten() {
+                    if conv.kind != ConversationKind::Group
+                        || conv.group_owner.as_deref() != Some(sender_pk)
+                        || conv.request_state != "accepted"
+                        || conv.left_or_removed
+                        || conv.avatar_sha256.as_deref() != Some(sha256.as_str())
+                    {
+                        return;
+                    }
+                    let old_avatar = EchoEngine::apply_group_avatar(
+                        &st,
+                        &mut conv,
+                        &AvatarMeta {
+                            sha256: Some(sha256),
+                            mime: Some(avatar_mime),
+                            size: Some(avatar_size),
+                        },
+                        Some(avatar_data_b64.as_str()),
+                        ts.max(now),
+                    );
+                    if conv.avatar_path.is_none() {
+                        return;
+                    }
+                    let _ = st.upsert_conversation(&conv);
+                    EchoEngine::release_avatar_pin_if_unused(&st, old_avatar.as_deref(), None, now);
+                    EchoEngine::push_event(
+                        events,
+                        CoreEvent::ConversationUpdated { conversation: conv },
+                    );
+                }
+                return;
+            }
+            if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+                if c.avatar_sha256.as_deref() != Some(sha256.as_str()) {
+                    return;
+                }
+                EchoEngine::apply_contact_avatar(
+                    &st,
+                    &mut c,
+                    &AvatarMeta {
+                        sha256: Some(sha256),
+                        mime: Some(avatar_mime),
+                        size: Some(avatar_size),
+                    },
+                    Some(avatar_data_b64.as_str()),
+                    ts.max(now),
+                );
+                let _ = st.upsert_contact(&c);
+                EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c });
+            }
+        }
+        SocialControl::GroupInvite {
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            avatar,
+            avatar_data_b64,
+            ts,
+            sig_hex,
+        } => {
+            if !verify_group_state_sig_with_avatar(
+                sender_pk,
+                &group_id,
+                &title,
+                &owner_pubkey,
+                &members,
+                version,
+                false,
+                avatar.sha256.as_deref(),
+                ts,
+                &sig_hex,
+            ) {
+                return;
+            }
+            if !valid_group_state_members(&owner_pubkey, &members, false) {
+                return;
+            }
+            if !members.iter().any(|m| m == my_pk) {
+                return;
+            }
+            let conv_id = format!("grp:{group_id}");
+            let existing = st.get_conversation(&conv_id).ok().flatten();
+            if let Some(ref ex) = existing {
+                if ex
+                    .group_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != owner_pubkey.as_str())
+                {
+                    return;
+                }
+                if version <= ex.group_version {
+                    return;
+                }
+            }
+            let (req_state, unread_count, last_message, left_or_removed) = match existing.as_ref() {
+                Some(c) if c.left_or_removed || c.request_state == "rejected" => (
+                    "pending_in".to_string(),
+                    1,
+                    "邀请你重新加入加密小群".to_string(),
+                    false,
+                ),
+                Some(c) => (
+                    c.request_state.clone(),
+                    c.unread_count,
+                    c.last_message.clone(),
+                    c.left_or_removed,
+                ),
+                None => (
+                    "pending_in".to_string(),
+                    1,
+                    "邀请你加入加密小群".to_string(),
+                    false,
+                ),
+            };
+            let mut conv = Conversation {
+                id: conv_id,
+                kind: ConversationKind::Group,
+                title,
+                peer_pubkey: None,
+                peer_email: None,
+                members,
+                last_message,
+                last_time: ts.max(now),
+                unread_count,
+                preferred_route: existing
+                    .as_ref()
+                    .map(|c| c.preferred_route)
+                    .unwrap_or(RoutePreference::Auto),
+                request_state: req_state,
+                group_owner: Some(owner_pubkey),
+                group_version: version,
+                left_or_removed,
+                muted: existing.as_ref().map(|c| c.muted).unwrap_or(false),
+                avatar_sha256: existing.as_ref().and_then(|c| c.avatar_sha256.clone()),
+                avatar_path: existing.as_ref().and_then(|c| c.avatar_path.clone()),
+            };
+            let old_avatar = EchoEngine::apply_group_avatar(
+                &st,
+                &mut conv,
+                &avatar,
+                avatar_data_b64.as_deref(),
+                now,
+            );
+            let _ = st.upsert_conversation(&conv);
+            EchoEngine::release_avatar_pin_if_unused(&st, old_avatar.as_deref(), None, now);
+            EchoEngine::push_event(
+                events,
+                CoreEvent::ConversationUpdated { conversation: conv },
+            );
+        }
+        SocialControl::GroupUpdate {
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            disbanded,
+            avatar,
+            avatar_data_b64,
+            ts,
+            sig_hex,
+        } => {
+            if !verify_group_state_sig_with_avatar(
+                sender_pk,
+                &group_id,
+                &title,
+                &owner_pubkey,
+                &members,
+                version,
+                disbanded,
+                avatar.sha256.as_deref(),
+                ts,
+                &sig_hex,
+            ) {
+                return;
+            }
+            if !valid_group_state_members(&owner_pubkey, &members, disbanded) {
+                return;
+            }
+            let conv_id = format!("grp:{group_id}");
+            let Some(mut conv) = st.get_conversation(&conv_id).ok().flatten() else {
+                if disbanded || !members.iter().any(|m| m == my_pk) {
+                    return;
+                }
+                let mut invited = Conversation {
+                    id: conv_id,
+                    kind: ConversationKind::Group,
+                    title,
+                    peer_pubkey: None,
+                    peer_email: None,
+                    members,
+                    last_message: "邀请你加入加密小群".to_string(),
+                    last_time: ts.max(now),
+                    unread_count: 1,
+                    preferred_route: RoutePreference::Auto,
+                    request_state: "pending_in".to_string(),
+                    group_owner: Some(owner_pubkey),
+                    group_version: version,
+                    left_or_removed: false,
+                    muted: false,
+                    avatar_sha256: None,
+                    avatar_path: None,
+                };
+                let _ = EchoEngine::apply_group_avatar(
+                    &st,
+                    &mut invited,
+                    &avatar,
+                    avatar_data_b64.as_deref(),
+                    now,
+                );
+                let _ = st.upsert_conversation(&invited);
+                EchoEngine::push_event(
+                    events,
+                    CoreEvent::ConversationUpdated {
+                        conversation: invited,
+                    },
+                );
+                return;
+            };
+            // 严格权限与版本校验：必须是当前群主签名且版本严格递增
+            if conv.group_owner.as_deref() != Some(owner_pubkey.as_str()) {
+                return;
+            }
+            if version <= conv.group_version {
+                return;
+            }
+            let was_removed = conv.left_or_removed;
+            conv.title = title;
+            conv.group_version = version;
+            let still_member = !disbanded && members.iter().any(|m| m == my_pk);
+            conv.members = if disbanded { Vec::new() } else { members };
+            conv.left_or_removed = !still_member;
+            if disbanded {
+                conv.last_message = "群主已解散该群".to_string();
+            } else if !still_member {
+                conv.last_message = "你已被群主移出该群".to_string();
+            } else if was_removed {
+                conv.last_message = "你已被重新加入群聊".to_string();
+            }
+            conv.last_time = ts.max(conv.last_time);
+            let old_avatar = EchoEngine::apply_group_avatar(
+                &st,
+                &mut conv,
+                &avatar,
+                avatar_data_b64.as_deref(),
+                now,
+            );
+            let _ = st.upsert_conversation(&conv);
+            EchoEngine::release_avatar_pin_if_unused(&st, old_avatar.as_deref(), None, now);
+            if conv.left_or_removed {
+                EchoEngine::release_avatar_pin_if_unused(
+                    &st,
+                    conv.avatar_sha256.as_deref(),
+                    Some(&conv.id),
+                    now,
+                );
+            }
+            EchoEngine::push_event(
+                events,
+                CoreEvent::ConversationUpdated { conversation: conv },
+            );
+        }
+        SocialControl::GroupLeave {
+            group_id,
+            member_pubkey,
+            ts,
+        } => {
+            if member_pubkey != sender_pk {
+                return;
+            }
+            let conv_id = format!("grp:{group_id}");
+            if let Some(mut conv) = st.get_conversation(&conv_id).ok().flatten() {
+                if conv.group_owner.as_deref() == Some(member_pubkey.as_str()) {
+                    return;
+                }
+                if !conv.members.iter().any(|m| m == &member_pubkey) {
+                    return;
+                }
+                conv.members.retain(|m| m != &member_pubkey);
+                conv.last_time = ts.max(conv.last_time);
+                let _ = st.upsert_conversation(&conv);
+                EchoEngine::push_event(
+                    events,
+                    CoreEvent::ConversationUpdated { conversation: conv },
+                );
+            }
+        }
+    }
+}

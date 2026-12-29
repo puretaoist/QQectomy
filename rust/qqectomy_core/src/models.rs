@@ -178,6 +178,9 @@ pub struct Conversation {
 #[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
     Sending,
+    RelayAccepted,
+    Delivered,
+    Unconfirmed,
     Sent,
     Failed,
 }
