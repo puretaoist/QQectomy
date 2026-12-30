@@ -245,6 +245,16 @@ pub enum SocialControl {
     DeliveryReceipt {
         message_id: String,
     },
+    /// 统一媒体补发请求：`missing_chunks` 为 `None` 时请求完整媒体（乐观引用未命中），
+    /// 为 `Some(indices)` 时仅选择性补发缺失分片。
+    MediaFetch {
+        message_id: String,
+        sha256: String,
+        #[serde(default)]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        missing_chunks: Option<Vec<u16>>,
+        ts: i64,
+    },
     AvatarRequest {
         sha256: String,
         #[serde(default)]

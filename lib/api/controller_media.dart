@@ -11,6 +11,7 @@ mixin _EchoMedia on _EchoState {
     String? attachmentPath,
     String? attachmentName,
     RoutePreference? routeOverride,
+    bool sendOriginal = false,
   });
 
   Future<void> _requestMissingAvatars() async {
@@ -187,7 +188,7 @@ mixin _EchoMedia on _EchoState {
       acceptedTypeGroups: const <XTypeGroup>[
         XTypeGroup(
           label: '贴纸图片',
-          extensions: <String>['png', 'jpg', 'jpeg', 'webp'],
+          extensions: <String>['png', 'jpg', 'jpeg', 'webp', 'gif'],
         ),
       ],
     );
@@ -196,9 +197,9 @@ mixin _EchoMedia on _EchoState {
   }
 
   Future<EchoStickerItem?> importStickerFromPath(String path) async {
-    final png = await normalizeStickerFile(path);
+    // 交由 Rust 内核按 EXIF 方向校正、动图直通、透明 PNG / 照片 JPEG Q90→Q85 智能预处理
     final raw = await client.command(Cmd.saveSticker, <String, dynamic>{
-      'data_b64': base64Encode(png),
+      'file_path': path,
     });
     await refreshStickers();
     return raw is Map<String, dynamic> ? EchoStickerItem.fromJson(raw) : null;
@@ -219,11 +220,12 @@ mixin _EchoMedia on _EchoState {
     if (path == null || !File(path).existsSync()) {
       throw const EchoCoreException('贴纸文件已不存在，请重新导入');
     }
+    final ext = stickerFileExtension(sticker.mime);
     final msg = await sendMessage(
       conversationId: conversationId,
       body: '',
       attachmentPath: path,
-      attachmentName: 'sticker_${sticker.sha256}.png',
+      attachmentName: 'sticker_${sticker.sha256}.$ext',
     );
     return msg;
   }

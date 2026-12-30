@@ -2,7 +2,7 @@ use super::*;
 
 const NOSTR_MEDIA_CHUNK_TTL_SECS: i64 = 24 * 3600;
 const NOSTR_MEDIA_MAX_PARTIALS: usize = 64;
-const NOSTR_MEDIA_MAX_CHUNKS: usize = 32;
+const NOSTR_MEDIA_MAX_CHUNKS: usize = 48;
 
 impl Storage {
     /// 持久化暂存 Nostr 小内容分片；收齐全部合法分片后重组校验 SHA-256 并清理暂存表。
@@ -156,6 +156,95 @@ impl Storage {
             chunk.descriptor.clone(),
             combined,
         )))
+    }
+
+    /// 查询某条未收齐分片消息的缺失分片索引列表（用于缺片位图与选择性补发）。
+    pub fn missing_nostr_media_chunks(
+        &self,
+        sender_pubkey: &str,
+        message_id: &str,
+    ) -> Result<Option<(String, u16, Vec<u16>)>, StorageError> {
+        let meta: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT sha256, total_chunks FROM nostr_media_chunks
+                 WHERE sender_pubkey = ?1 AND message_id = ?2 LIMIT 1",
+                params![sender_pubkey, message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((sha256, total_i64)) = meta else {
+            return Ok(None);
+        };
+        let Ok(total) = u16::try_from(total_i64) else {
+            return Ok(None);
+        };
+        let mut present = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT chunk_idx FROM nostr_media_chunks
+                 WHERE sender_pubkey = ?1 AND message_id = ?2",
+            )?;
+            let rows = stmt.query_map(params![sender_pubkey, message_id], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                if let Ok(idx) = u16::try_from(row?) {
+                    present.insert(idx);
+                }
+            }
+        }
+        let missing: Vec<u16> = (0..total).filter(|i| !present.contains(i)).collect();
+        if missing.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((sha256, total, missing)))
+        }
+    }
+
+    /// 记录对端已确认持有某 SHA-256 媒体资源（供 Nostr 乐观引用跳过重复传输）。
+    pub fn mark_peer_has_media(
+        &self,
+        peer_pubkey: &str,
+        sha256: &str,
+        now_secs: i64,
+    ) -> Result<(), StorageError> {
+        let sha = sha256.to_ascii_lowercase();
+        if !crate::social::valid_avatar_sha256(&sha) || peer_pubkey.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO peer_known_media(peer_pubkey, sha256, confirmed_at)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(peer_pubkey, sha256) DO UPDATE SET confirmed_at = excluded.confirmed_at",
+            params![peer_pubkey, sha, now_secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn peer_has_media(&self, peer_pubkey: &str, sha256: &str) -> bool {
+        let sha = sha256.to_ascii_lowercase();
+        self.conn
+            .query_row(
+                "SELECT 1 FROM peer_known_media WHERE peer_pubkey = ?1 AND sha256 = ?2",
+                params![peer_pubkey, sha],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn unmark_peer_has_media(
+        &self,
+        peer_pubkey: &str,
+        sha256: &str,
+    ) -> Result<(), StorageError> {
+        let sha = sha256.to_ascii_lowercase();
+        self.conn.execute(
+            "DELETE FROM peer_known_media WHERE peer_pubkey = ?1 AND sha256 = ?2",
+            params![peer_pubkey, sha],
+        )?;
+        Ok(())
     }
 
     fn unique_quarantine_path(&self, name: &str) -> PathBuf {

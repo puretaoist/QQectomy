@@ -521,6 +521,7 @@ class EchoController extends _EchoState
     String? attachmentPath,
     String? attachmentName,
     RoutePreference? routeOverride,
+    bool sendOriginal = false,
   }) async {
     final generation = _accountGeneration;
     final raw = await client.command(Cmd.sendMessage, <String, dynamic>{
@@ -529,6 +530,7 @@ class EchoController extends _EchoState
       'attachment_path': attachmentPath,
       'attachment_name': attachmentName,
       'route_override': routeOverride?.wire,
+      if (sendOriginal) 'send_original': true,
     });
     final msg = EchoMessage.fromJson(raw as Map<String, dynamic>);
     if (_disposed || _accountGeneration != generation) return msg;

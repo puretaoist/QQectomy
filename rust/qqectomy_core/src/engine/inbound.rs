@@ -6,9 +6,10 @@ use crate::models::{
 };
 use crate::nostr::{now_unix_secs, unwrap_nip17_gift_wrap, NostrEvent, NostrPool};
 use crate::p2p::{
-    NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, OutboundSignal, P2pIncomingEvent,
-    P2pNode, P2pSignalEnvelope, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_PREFIX,
-    NOSTR_SMALL_MEDIA_PREFIX, P2P_SIGNAL_PREFIX,
+    NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, NostrMediaRef, OutboundSignal,
+    P2pIncomingEvent, P2pNode, P2pSignalEnvelope, NOSTR_FILE_MANIFEST_PREFIX,
+    NOSTR_MEDIA_REF_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
+    P2P_SIGNAL_PREFIX,
 };
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
@@ -60,6 +61,7 @@ impl EchoEngine {
         let events = self.events.clone();
         let p2p_node = self.p2p_node.clone();
         let pool = self.nostr_pool.clone();
+        let email_poll_wakeup = self.email_poll_wakeup.clone();
         let root_dir = self.root_dir.clone();
         let rt_handle = self.rt.handle().clone();
         let prewarm_cooldown = self.p2p_prewarm_cooldown.clone();
@@ -73,6 +75,8 @@ impl EchoEngine {
             let mut seen_order: VecDeque<(String, String)> = VecDeque::with_capacity(512);
             let mut seen_chunk_wraps: HashMap<(String, String), Instant> =
                 HashMap::with_capacity(128);
+            // 缺片/缺失媒体补拉限流（同一消息 15s 最多请求一次）
+            let mut fetch_cooldown: HashMap<(String, String), Instant> = HashMap::new();
             while let Some(wrap) = rx.recv().await {
                 let kp = keys.guard().clone();
                 let my_pk = kp.pubkey_hex();
@@ -151,29 +155,57 @@ impl EchoEngine {
                     continue;
                 }
 
-                // 1.5 无服务器社交控制协议（好友邀请/资料更新/签名群控）
+                // 1.5 无服务器社交控制协议（好友邀请/资料更新/签名群控/媒体补拉）
                 if let Some(raw_ctrl) = dec.content.strip_prefix(SOCIAL_CTRL_PREFIX) {
                     if !outgoing {
                         if storage.guard().media_dir() != expected_media.as_path() {
                             continue;
                         }
                         if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
-                            avatars.receive(
-                                &storage,
-                                &events,
-                                &kp,
-                                &dec.sender_pubkey,
-                                ctrl,
-                                avatar::Channel::Relay(pool.clone()),
-                            );
+                            if let SocialControl::MediaFetch {
+                                message_id,
+                                sha256,
+                                missing_chunks,
+                                ts,
+                            } = ctrl
+                            {
+                                let now = now_unix_secs();
+                                if crate::social::valid_avatar_sha256(&sha256)
+                                    && ts >= now.saturating_sub(86_400)
+                                    && ts <= now.saturating_add(300)
+                                {
+                                    tokio::spawn(delivery::fulfill_media_fetch(
+                                        storage.clone(),
+                                        expected_media.clone(),
+                                        pool.clone(),
+                                        p2p_node.clone(),
+                                        kp.clone(),
+                                        dec.sender_pubkey.clone(),
+                                        message_id,
+                                        sha256,
+                                        missing_chunks,
+                                    ));
+                                }
+                            } else {
+                                avatars.receive(
+                                    &storage,
+                                    &events,
+                                    &kp,
+                                    &dec.sender_pubkey,
+                                    ctrl,
+                                    avatar::Channel::Relay(pool.clone()),
+                                );
+                            }
                         }
                     }
                     continue;
                 }
 
-                // 2. 解包小内容加密内嵌（<= 28KB）或大文件加密 manifest（畸形前缀直接丢弃，不把原始协议 JSON 落库）
+                // 2. 解包小内容加密内嵌（<= 128KB）、乐观哈希引用或大文件加密 manifest（畸形前缀直接丢弃，不把原始协议 JSON 落库）
                 let mut parsed_body = dec.content.clone();
                 let mut inline_media: Option<(ContentDescriptor, Vec<u8>)> = None;
+                let mut cached_ref_media: Option<(ContentDescriptor, std::path::PathBuf)> = None;
+                let mut pending_media_fetch: Option<(String, String, Option<Vec<u16>>)> = None;
                 let mut manifest_only: Option<NostrFileManifest> = None;
                 let mut unified_mid = dec
                     .message_id
@@ -205,7 +237,9 @@ impl EchoEngine {
                     let Ok(raw_bytes) = B64.decode(&chunk.data_b64) else {
                         continue;
                     };
-                    let assembled = {
+                    let is_last_chunk = chunk.idx.saturating_add(1) == chunk.total;
+                    let chunk_mid = chunk.message_id.clone();
+                    let (assembled, missing_opt) = {
                         let st = storage.guard();
                         if st.media_dir() != expected_media.as_path() {
                             continue;
@@ -217,21 +251,95 @@ impl EchoEngine {
                         {
                             continue;
                         }
-                        st.store_nostr_media_chunk(
-                            &dec.sender_pubkey,
-                            &chunk,
-                            &raw_bytes,
-                            now_unix_secs(),
-                        )
-                        .ok()
-                        .flatten()
+                        let done = st
+                            .store_nostr_media_chunk(
+                                &dec.sender_pubkey,
+                                &chunk,
+                                &raw_bytes,
+                                now_unix_secs(),
+                            )
+                            .ok()
+                            .flatten();
+                        let missing = if done.is_none() && !outgoing && is_last_chunk {
+                            st.missing_nostr_media_chunks(&dec.sender_pubkey, &chunk_mid)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        (done, missing)
                     };
+                    if let Some((sha, _total, missing)) = missing_opt {
+                        let fkey = (dec.sender_pubkey.clone(), chunk_mid.clone());
+                        let due = fetch_cooldown
+                            .get(&fkey)
+                            .is_none_or(|t| now_inst.duration_since(*t) >= Duration::from_secs(15));
+                        if due {
+                            if fetch_cooldown.len() > 256 {
+                                fetch_cooldown
+                                    .retain(|_, t| now_inst.duration_since(*t) < Duration::from_secs(60));
+                            }
+                            fetch_cooldown.insert(fkey, now_inst);
+                            let req = SocialControl::MediaFetch {
+                                message_id: chunk_mid,
+                                sha256: sha,
+                                missing_chunks: Some(missing),
+                                ts: now_unix_secs(),
+                            };
+                            if let Ok(js) = serde_json::to_string(&req) {
+                                let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
+                                let node_opt = p2p_node.guard().clone();
+                                tokio::spawn(delivery::send_control_to_peer(
+                                    node_opt,
+                                    pool.clone(),
+                                    kp.clone(),
+                                    dec.sender_pubkey.clone(),
+                                    content,
+                                ));
+                            }
+                        }
+                    }
                     let Some((mid, body, desc, bytes)) = assembled else {
                         continue;
                     };
                     unified_mid = mid;
                     parsed_body = body;
                     inline_media = Some((desc, bytes));
+                } else if let Some(raw_ref) = dec.content.strip_prefix(NOSTR_MEDIA_REF_PREFIX) {
+                    let Ok(mr) = serde_json::from_str::<NostrMediaRef>(raw_ref) else {
+                        continue;
+                    };
+                    if !crate::social::valid_avatar_sha256(&mr.descriptor.sha256)
+                        || mr.descriptor.size == 0
+                        || mr.descriptor.size > 48 * 1024 * 1024
+                    {
+                        continue;
+                    }
+                    unified_mid = mr.message_id.clone();
+                    parsed_body = mr.body.clone();
+                    let local_hit = {
+                        let st = storage.guard();
+                        if st.media_dir() != expected_media.as_path() {
+                            continue;
+                        }
+                        st.find_media_by_sha256(&mr.descriptor.sha256).ok().flatten()
+                    };
+                    if let Some(hit_path) = local_hit {
+                        cached_ref_media = Some((mr.descriptor, hit_path));
+                    } else {
+                        // 缓存未命中（换设备或清过缓存）：先按清单占位入库，再自动向发送方回发 MediaFetch 补收本体
+                        if !outgoing {
+                            pending_media_fetch =
+                                Some((mr.message_id.clone(), mr.descriptor.sha256.clone(), None));
+                        }
+                        manifest_only = Some(NostrFileManifest {
+                            v: 1,
+                            message_id: mr.message_id,
+                            body: mr.body,
+                            descriptor: mr.descriptor,
+                            delivered_via: "nostr_ref".to_owned(),
+                        });
+                    }
                 } else if let Some(raw_mf) = dec.content.strip_prefix(NOSTR_FILE_MANIFEST_PREFIX) {
                     let Ok(mf) = serde_json::from_str::<NostrFileManifest>(raw_mf) else {
                         continue;
@@ -241,6 +349,10 @@ impl EchoEngine {
                         || mf.descriptor.size > 256 * 1024 * 1024
                     {
                         continue;
+                    }
+                    // 收到邮箱文件清单时立刻唤醒后台 IMAP 轮询，把邮箱收图延迟从 45s 降到 1~2s
+                    if !outgoing && mf.delivered_via == "email" {
+                        email_poll_wakeup.notify_one();
                     }
                     unified_mid = mf.message_id.clone();
                     parsed_body = if mf.body.is_empty() {
@@ -254,10 +366,12 @@ impl EchoEngine {
                     manifest_only = Some(mf);
                 }
 
-                let complete_payload = !dec.content.starts_with(NOSTR_FILE_MANIFEST_PREFIX)
+                let complete_payload = manifest_only.is_none()
                     && ((!dec.content.starts_with(NOSTR_SMALL_MEDIA_PREFIX)
-                        && !dec.content.starts_with(NOSTR_SMALL_MEDIA_CHUNK_PREFIX))
-                        || inline_media.is_some());
+                        && !dec.content.starts_with(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
+                        && !dec.content.starts_with(NOSTR_MEDIA_REF_PREFIX))
+                        || inline_media.is_some()
+                        || cached_ref_media.is_some());
                 let (conv_id, conv_kind, peer_pk, title) = if let Some(ref gid) = dec.group_id {
                     (
                         format!("grp:{gid}"),
@@ -371,11 +485,32 @@ impl EchoEngine {
                     }
 
                     let (att_name, att_path, att_size) = if let Some((desc, bytes)) = inline_media {
+                        if !outgoing {
+                            let _ = st.mark_peer_has_media(
+                                &dec.sender_pubkey,
+                                &desc.sha256,
+                                now_unix_secs(),
+                            );
+                        }
                         let saved = st
                             .store_media_blob(&desc.file_name, &bytes, dec.created_at)
                             .ok()
                             .map(|p| p.to_string_lossy().to_string());
                         (Some(desc.file_name), saved, desc.size as i64)
+                    } else if let Some((desc, hit_path)) = cached_ref_media {
+                        if !outgoing {
+                            let _ = st.mark_peer_has_media(
+                                &dec.sender_pubkey,
+                                &desc.sha256,
+                                now_unix_secs(),
+                            );
+                        }
+                        let _ = st.touch_media_blob(&desc.sha256, now_unix_secs());
+                        (
+                            Some(desc.file_name),
+                            Some(hit_path.to_string_lossy().into_owned()),
+                            desc.size as i64,
+                        )
                     } else if let Some(ref mf) = manifest_only {
                         if mf.descriptor.sha256.len() == 64
                             && mf.descriptor.size > 0
@@ -420,6 +555,7 @@ impl EchoEngine {
                         error: None,
                         fallback_reason: manifest_only
                             .as_ref()
+                            .filter(|mf| mf.delivered_via != "nostr_ref")
                             .map(|mf| format!("大文件清单（正文经 {} 投递）", mf.delivered_via)),
                     };
                     let inserted_id = msg.id.clone();
@@ -454,6 +590,27 @@ impl EchoEngine {
                 };
 
                 if let Some((was_completed, msg, conv_opt)) = inserted {
+                    if let Some((fetch_mid, fetch_sha, missing)) = pending_media_fetch {
+                        if msg.attachment_path.is_none() {
+                            let req = SocialControl::MediaFetch {
+                                message_id: fetch_mid,
+                                sha256: fetch_sha,
+                                missing_chunks: missing,
+                                ts: now_unix_secs(),
+                            };
+                            if let Ok(js) = serde_json::to_string(&req) {
+                                let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
+                                let node_opt = p2p_node.guard().clone();
+                                tokio::spawn(delivery::send_control_to_peer(
+                                    node_opt,
+                                    pool.clone(),
+                                    kp.clone(),
+                                    msg.sender_id.clone(),
+                                    content,
+                                ));
+                            }
+                        }
+                    }
                     if complete_payload {
                         acknowledge_received(&storage, &kp, &pool, None, &msg);
                     }
@@ -538,16 +695,42 @@ impl EchoEngine {
                         if let Some(raw_ctrl) = pm.body.strip_prefix(SOCIAL_CTRL_PREFIX) {
                             if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
                                 if storage.guard().media_dir() == expected_media.as_path() {
-                                    let node = p2p_node.guard().clone();
-                                    if let Some(node) = node {
-                                        avatars.receive(
-                                            &storage,
-                                            &events,
-                                            &active_kp,
-                                            &peer_pubkey,
-                                            ctrl,
-                                            avatar::Channel::Direct(node),
-                                        );
+                                    if let SocialControl::MediaFetch {
+                                        message_id,
+                                        sha256,
+                                        missing_chunks,
+                                        ts,
+                                    } = ctrl
+                                    {
+                                        let now = now_unix_secs();
+                                        if crate::social::valid_avatar_sha256(&sha256)
+                                            && ts >= now.saturating_sub(86_400)
+                                            && ts <= now.saturating_add(300)
+                                        {
+                                            tokio::spawn(delivery::fulfill_media_fetch(
+                                                storage.clone(),
+                                                expected_media.clone(),
+                                                pool.clone(),
+                                                p2p_node.clone(),
+                                                active_kp.clone(),
+                                                peer_pubkey.clone(),
+                                                message_id,
+                                                sha256,
+                                                missing_chunks,
+                                            ));
+                                        }
+                                    } else {
+                                        let node = p2p_node.guard().clone();
+                                        if let Some(node) = node {
+                                            avatars.receive(
+                                                &storage,
+                                                &events,
+                                                &active_kp,
+                                                &peer_pubkey,
+                                                ctrl,
+                                                avatar::Channel::Direct(node),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -652,6 +835,7 @@ impl EchoEngine {
 
                     let (att_name, att_path, att_size) =
                         if let Some((desc, final_path, stored_file_name)) = attachment {
+                            let _ = st.mark_peer_has_media(&peer_pubkey, &desc.sha256, now_unix_secs());
                             let _ = st.register_verified_media_file(
                                 &desc.sha256,
                                 &stored_file_name,
@@ -715,21 +899,37 @@ impl EchoEngine {
                         error: None,
                         fallback_reason: None,
                     };
+                    let inserted_id = m.id.clone();
                     match st.insert_message(&m) {
                         Ok(true) => {
                             if m.attachment_path.is_some() {
                                 super::stickers::auto_save_from_message(&st, &m);
                             }
-                            Some((m, st.get_conversation(&conv_id).ok().flatten()))
+                            Some((false, m, st.get_conversation(&conv_id).ok().flatten()))
                         }
-                        _ => None,
+                        Ok(false) => {
+                            // 若该消息此前由 NostrMediaRef/Manifest 占位入库，P2P 补传完成后立即回填路径并通知前端刷新
+                            if let Some(updated) = st.complete_from_manifest(&inserted_id).ok().flatten() {
+                                if updated.attachment_path.is_some() {
+                                    super::stickers::auto_save_from_message(&st, &updated);
+                                }
+                                Some((true, updated, st.get_conversation(&conv_id).ok().flatten()))
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
                     }
                 };
-                if let Some((msg, conv_opt)) = inserted {
+                if let Some((was_completed, msg, conv_opt)) = inserted {
                     let keypair = keys.guard().clone();
                     let node = p2p_node.guard().clone();
                     acknowledge_received(&storage, &keypair, &pool, node, &msg);
-                    Self::push_event(&events, CoreEvent::NewMessage { message: msg });
+                    if was_completed {
+                        Self::push_event(&events, CoreEvent::MessageUpdated { message: msg });
+                    } else {
+                        Self::push_event(&events, CoreEvent::NewMessage { message: msg });
+                    }
                     if let Some(conv) = conv_opt {
                         Self::push_event(
                             &events,
@@ -956,6 +1156,74 @@ mod tests {
             .store_nostr_media_chunk("alice", &c1, &bytes1, 1_001)
             .unwrap()
             .is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sticker_128kb_chunks_missing_bitmap_and_peer_known_media_work() {
+        let dir = tmp_chunk_dir("bitmap_128k");
+        let st = Storage::open(&dir).unwrap();
+        let raw: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 19 + 11) % 251) as u8)
+            .collect();
+        let sha = sha256_hex(&raw);
+        let desc = ContentDescriptor {
+            sha256: sha.clone(),
+            mime: "image/jpeg".to_owned(),
+            size: raw.len() as u64,
+            file_name: format!("sticker_{sha}.jpg"),
+        };
+        let payloads =
+            delivery::encode_small_media_payloads("msg:big-128k", "", &desc, &raw).unwrap();
+        assert!(payloads.len() >= 42 && payloads.len() <= 48);
+
+        // 模拟第 2、5 片丢失，写入其余全部分片后检查缺片位图准确返回 [2, 5]
+        let mut skipped = Vec::new();
+        for (idx, payload) in payloads.iter().enumerate() {
+            let chunk: NostrInlineMediaChunk = serde_json::from_str(
+                payload
+                    .strip_prefix(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
+                    .unwrap(),
+            )
+            .unwrap();
+            let bytes = B64.decode(&chunk.data_b64).unwrap();
+            if idx == 2 || idx == 5 {
+                skipped.push((chunk, bytes));
+                continue;
+            }
+            assert!(st
+                .store_nostr_media_chunk("alice", &chunk, &bytes, 2_000)
+                .unwrap()
+                .is_none());
+        }
+        let (miss_sha, miss_total, missing) = st
+            .missing_nostr_media_chunks("alice", "msg:big-128k")
+            .unwrap()
+            .expect("should report missing chunks");
+        assert_eq!(miss_sha, sha);
+        assert_eq!(usize::from(miss_total), payloads.len());
+        assert_eq!(missing, vec![2, 5]);
+
+        // 选择性补发缺失的第 2、5 片后精准重组
+        assert!(st
+            .store_nostr_media_chunk("alice", &skipped[0].0, &skipped[0].1, 2_005)
+            .unwrap()
+            .is_none());
+        let (mid, _, _, assembled) = st
+            .store_nostr_media_chunk("alice", &skipped[1].0, &skipped[1].1, 2_006)
+            .unwrap()
+            .expect("selective repair should complete reassembly");
+        assert_eq!(mid, "msg:big-128k");
+        assert_eq!(assembled, raw);
+
+        // 验证统一媒体 SHA-256 已知持有记录
+        assert!(!st.peer_has_media("alice", &sha));
+        st.mark_peer_has_media("alice", &sha, 2_010).unwrap();
+        assert!(st.peer_has_media("alice", &sha));
+        st.unmark_peer_has_media("alice", &sha).unwrap();
+        assert!(!st.peer_has_media("alice", &sha));
+
         drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -216,13 +216,26 @@ pub struct StickerItem {
 }
 
 pub fn is_sticker_attachment_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    bytes.len() == 76
-        && bytes.starts_with(b"sticker_")
-        && bytes.ends_with(b".png")
-        && bytes[8..72]
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    let Some(rest) = name.strip_prefix("sticker_") else {
+        return false;
+    };
+    let Some((sha, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+}
+
+pub fn sticker_ext_for_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
 }
 
 /// 文件内容描述元数据（通过 E2EE 通道交换）。

@@ -61,18 +61,23 @@ impl EchoEngine {
         Ok(serde_json::to_value(list).unwrap())
     }
 
-    pub(super) fn cmd_save_sticker(&self, data_b64: String) -> Result<Value, String> {
-        let bytes = B64
-            .decode(data_b64.as_bytes())
-            .map_err(|_| "贴纸数据编码无效".to_string())?;
-        if bytes.len() > 512 * 1024 {
-            return Err("贴纸文件不能超过 512KB".into());
-        }
-        let sha = sha256_hex(&bytes);
+    pub(super) fn cmd_save_sticker(
+        &self,
+        data_b64: String,
+        file_path: Option<String>,
+    ) -> Result<Value, String> {
+        let raw_bytes = if let Some(path) = file_path.filter(|p| !p.trim().is_empty()) {
+            std::fs::read(path.trim()).map_err(|e| format!("读取贴纸源图失败: {e}"))?
+        } else {
+            B64.decode(data_b64.as_bytes())
+                .map_err(|_| "贴纸数据编码无效".to_string())?
+        };
+        let prepared = crate::media_codec::prepare_sticker_media(&raw_bytes)?;
+        let sha = sha256_hex(&prepared.bytes);
         let item: StickerItem = self
             .storage
             .guard()
-            .save_sticker_blob(&sha, "image/png", &bytes, now_unix_secs())
+            .save_sticker_blob(&sha, prepared.mime, &prepared.bytes, now_unix_secs())
             .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(item).unwrap())
     }

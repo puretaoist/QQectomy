@@ -152,6 +152,8 @@ enum CommandRequest {
         attachment_path: Option<String>,
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
+        #[serde(default)]
+        send_original: bool,
     },
     RetryMessage {
         message_id: String,
@@ -208,7 +210,10 @@ enum CommandRequest {
         limit: Option<usize>,
     },
     SaveSticker {
+        #[serde(default)]
         data_b64: String,
+        #[serde(default)]
+        file_path: Option<String>,
     },
     DeleteSticker {
         sha256: String,
@@ -356,12 +361,14 @@ impl EchoEngine {
                 attachment_path,
                 attachment_name,
                 route_override,
+                send_original,
             } => self.send_message(
                 conversation_id,
                 body,
                 attachment_path,
                 attachment_name,
                 route_override,
+                send_original,
             ),
             CommandRequest::RetryMessage { message_id } => self.cmd_retry_message(message_id),
             CommandRequest::GetDraft {
@@ -396,7 +403,10 @@ impl EchoEngine {
             CommandRequest::SetMediaQuotaMb { quota_mb } => self.cmd_set_media_quota_mb(quota_mb),
             CommandRequest::ClearMediaCache => self.cmd_clear_media_cache(),
             CommandRequest::ListStickers { limit } => self.cmd_list_stickers(limit),
-            CommandRequest::SaveSticker { data_b64 } => self.cmd_save_sticker(data_b64),
+            CommandRequest::SaveSticker {
+                data_b64,
+                file_path,
+            } => self.cmd_save_sticker(data_b64, file_path),
             CommandRequest::DeleteSticker { sha256 } => self.cmd_delete_sticker(sha256),
         }
     }

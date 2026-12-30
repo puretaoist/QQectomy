@@ -39,6 +39,18 @@ pub(super) fn handle_social_control(
                 return;
             }
             if let Ok(Some(message)) = st.confirm_direct_delivery(&message_id, my_pk, sender_pk) {
+                // 对端确认送达带附件的消息后，记录该媒体 SHA-256 已被对端持有，供后续乐观引用秒传
+                if let Some(ref att_path) = message.attachment_path {
+                    if let Some(stem) = std::path::Path::new(att_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                    {
+                        let sha = stem.strip_prefix("sticker_").unwrap_or(stem);
+                        if crate::social::valid_avatar_sha256(sha) {
+                            let _ = st.mark_peer_has_media(sender_pk, sha, now);
+                        }
+                    }
+                }
                 EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
             }
         }
@@ -270,7 +282,8 @@ pub(super) fn handle_social_control(
         }
         SocialControl::ProfileRequest { .. }
         | SocialControl::AvatarRequest { .. }
-        | SocialControl::AvatarChunk { .. } => {}
+        | SocialControl::AvatarChunk { .. }
+        | SocialControl::MediaFetch { .. } => {}
         SocialControl::AvatarResponse {
             sha256,
             avatar_mime,

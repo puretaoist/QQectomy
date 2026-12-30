@@ -36,9 +36,10 @@ pub const P2P_IDLE_SECS: u64 = 60;
 pub const P2P_SIGNAL_PREFIX: &str = "\x1eQQECTOMY_P2P_V1:";
 pub const NOSTR_SMALL_MEDIA_PREFIX: &str = "\x1eQQECTOMY_MEDIA_V1:";
 pub const NOSTR_SMALL_MEDIA_CHUNK_PREFIX: &str = "\x1eQQECTOMY_MEDIA_CHUNK_V1:";
+pub const NOSTR_MEDIA_REF_PREFIX: &str = "\x1eQQECTOMY_MEDIA_REF_V1:";
 pub const NOSTR_FILE_MANIFEST_PREFIX: &str = "\x1eQQECTOMY_MANIFEST_V1:";
-/// Nostr NIP-44 内嵌小内容原始体积上限（28KB，超过 3KB 自动按分片发送，单事件稳控在 16KB 以内）。
-pub const SMALL_MEDIA_NOSTR_LIMIT_BYTES: u64 = 28 * 1024;
+/// Nostr NIP-44 内嵌小内容原始体积硬上限（128 KiB，推荐 ≤ 96 KiB；超过 3 KiB 自动动态分片，单事件稳控在 16 KiB 以内）。
+pub const SMALL_MEDIA_NOSTR_LIMIT_BYTES: u64 = 128 * 1024;
 /// Nostr 小内容单分片原始字节上限（3KB 原始 -> 双层 NIP-44 后 ~11KB，兼容含 16KB 限制的全部公共中继）。
 pub const NOSTR_SMALL_MEDIA_CHUNK_BYTES: usize = 3072;
 
@@ -181,6 +182,16 @@ pub struct NostrInlineMediaChunk {
     pub idx: u16,
     pub total: u16,
     pub data_b64: String,
+}
+
+/// 经 Nostr 发送的统一媒体 SHA-256 乐观引用（命中接收方本地 CAS 缓存则秒出图，未命中则回发 MediaFetch 补发）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrMediaRef {
+    pub v: u8,
+    pub message_id: String,
+    #[serde(default)]
+    pub body: String,
+    pub descriptor: ContentDescriptor,
 }
 
 /// 经 Nostr 发送的大文件加密 manifest（绝不包含文件本体）。

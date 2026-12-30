@@ -1,6 +1,7 @@
 use super::*;
+use crate::media_codec::validate_sticker_media;
 use crate::models::StickerItem;
-use crate::social::{valid_avatar_sha256, validate_sticker_png};
+use crate::social::valid_avatar_sha256;
 
 const MAX_STICKER_STORED_BYTES: usize = 512 * 1024;
 const MAX_AUTO_SAVED_STICKERS: i64 = 200;
@@ -73,7 +74,7 @@ impl Storage {
     pub fn save_sticker_blob(
         &self,
         sha256: &str,
-        mime: &str,
+        _mime: &str,
         bytes: &[u8],
         now_secs: i64,
     ) -> Result<StickerItem, StorageError> {
@@ -85,19 +86,20 @@ impl Storage {
         {
             return Err(StorageError::Invalid("贴纸哈希或大小不合法".into()));
         }
-        validate_sticker_png(bytes).map_err(StorageError::Invalid)?;
-        let path = self.store_media_blob(&format!("sticker_{sha}.png"), bytes, now_secs)?;
+        let (ext, detected_mime, _, _) =
+            validate_sticker_media(bytes).map_err(StorageError::Invalid)?;
+        let path = self.store_media_blob(&format!("sticker_{sha}.{ext}"), bytes, now_secs)?;
         self.conn.execute(
             "INSERT INTO sticker_items(sha256, mime, uses, last_used, created_at)
              VALUES(?1, ?2, 0, 0, ?3)
              ON CONFLICT(sha256) DO UPDATE SET mime = excluded.mime",
-            params![sha, mime, now_secs],
+            params![sha, detected_mime, now_secs],
         )?;
         self.set_media_pinned(&sha, true, now_secs)?;
         let (uses, last_used) = self.sticker_usage(&sha);
         Ok(StickerItem {
             sha256: sha,
-            mime: mime.to_owned(),
+            mime: detected_mime.to_owned(),
             path: Some(path.to_string_lossy().into_owned()),
             uses,
             last_used,
@@ -109,20 +111,20 @@ impl Storage {
         if bytes.is_empty() || bytes.len() > MAX_STICKER_STORED_BYTES {
             return None;
         }
-        validate_sticker_png(bytes).ok()?;
+        let (ext, detected_mime, _, _) = validate_sticker_media(bytes).ok()?;
         let sha = sha256_hex(bytes);
         if self.sticker_exists(&sha) {
             let path = match self.find_media_by_sha256(&sha).ok().flatten() {
                 Some(p) => Some(p),
                 None => self
-                    .store_media_blob(&format!("sticker_{sha}.png"), bytes, now_secs)
+                    .store_media_blob(&format!("sticker_{sha}.{ext}"), bytes, now_secs)
                     .ok(),
             };
             let _ = self.set_media_pinned(&sha, true, now_secs);
             let (uses, last_used) = self.sticker_usage(&sha);
             return Some(StickerItem {
                 sha256: sha,
-                mime: "image/png".into(),
+                mime: detected_mime.to_owned(),
                 path: path.map(|p| p.to_string_lossy().into_owned()),
                 uses,
                 last_used,
@@ -131,7 +133,7 @@ impl Storage {
         if self.sticker_count() >= MAX_AUTO_SAVED_STICKERS {
             return None;
         }
-        self.save_sticker_blob(&sha, "image/png", bytes, now_secs)
+        self.save_sticker_blob(&sha, detected_mime, bytes, now_secs)
             .ok()
     }
 

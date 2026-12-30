@@ -1,0 +1,433 @@
+//! 纯 Rust 图片与表情包智能预处理模块（零 C 依赖）：
+//! - 剥离 EXIF 前先读取并应用 EXIF Orientation，防止手机竖拍照片旋转错误
+//! - 动图 GIF 与动态 WebP（含 `ANIM`/`ANMF` 块）在体积合规时原样直通，避免被压成静态首帧
+//! - 表情包策略：最长边 768px、推荐 ≤ 96 KiB、上限 512 KiB；透明/简图走 PNG（最低 384px 保中文清晰），
+//!   不透明真人配字走 JPEG Q90→Q85，原生合规静态 WebP 直接直通
+//! - 普通聊天图片策略：默认最长边 1280px、目标 ≤ 150 KiB（不透明走 JPEG Q82），支持原图直发跳过重编码
+
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{
+    DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat,
+    ImageReader,
+};
+use std::io::Cursor;
+
+pub const STICKER_TARGET_BYTES: usize = 96 * 1024;
+pub const STICKER_MAX_BYTES: usize = 512 * 1024;
+pub const STICKER_MAX_EDGE: u32 = 768;
+const STICKER_OUTPUT_EDGES: &[u32] = &[768, 640, 512, 448, 384];
+const STICKER_JPEG_QUALITIES: &[u8] = &[90, 88, 85];
+
+pub const CHAT_IMAGE_MAX_EDGE: u32 = 1280;
+pub const CHAT_IMAGE_TARGET_BYTES: usize = 150 * 1024;
+const CHAT_IMAGE_NOSTR_FAST_BYTES: usize = 128 * 1024;
+const MAX_INPUT_IMAGE_DIM: u32 = 16_384;
+const MAX_INPUT_IMAGE_PIXELS: u64 = 40_000_000;
+
+#[derive(Debug, Clone)]
+pub struct PreparedMedia {
+    pub bytes: Vec<u8>,
+    pub ext: &'static str,
+    pub mime: &'static str,
+}
+
+/// 检测是否为 GIF87a / GIF89a。
+pub fn is_gif(bytes: &[u8]) -> bool {
+    bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a")
+}
+
+/// 检测是否为 RIFF WebP；返回 `(is_webp, is_animated, has_exif)`。
+pub fn inspect_webp(bytes: &[u8]) -> (bool, bool, bool) {
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return (false, false, false);
+    }
+    let mut animated = false;
+    let mut has_exif = false;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if tag == b"ANIM" || tag == b"ANMF" {
+            animated = true;
+        } else if tag == b"EXIF" {
+            has_exif = true;
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        match pos.checked_add(padded) {
+            Some(next) if next <= bytes.len() => pos = next,
+            _ => break,
+        }
+    }
+    (true, animated, has_exif)
+}
+
+/// 校验接收/导入的贴纸媒体（兼容 PNG / JPEG / WebP / GIF），返回 `(ext, mime, width, height)`。
+pub fn validate_sticker_media(bytes: &[u8]) -> Result<(&'static str, &'static str, u32, u32), String> {
+    if bytes.is_empty() || bytes.len() > STICKER_MAX_BYTES {
+        return Err("贴纸文件为空或超过 512 KiB 上限".to_owned());
+    }
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "无法识别贴纸图片格式".to_owned())?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "仅支持 PNG、JPEG、WebP 或 GIF 贴纸".to_owned())?;
+    let (ext, mime) = match format {
+        ImageFormat::Png => ("png", "image/png"),
+        ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+        ImageFormat::WebP => ("webp", "image/webp"),
+        ImageFormat::Gif => ("gif", "image/gif"),
+        _ => return Err("仅支持 PNG、JPEG、WebP 或 GIF 贴纸".to_owned()),
+    };
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "贴纸图片头损坏或不受支持".to_owned())?;
+    if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        return Err("贴纸分辨率须在 1x1 到 1024x1024 之间".to_owned());
+    }
+    Ok((ext, mime, w, h))
+}
+
+fn decode_oriented(bytes: &[u8]) -> Result<(DynamicImage, ImageFormat), String> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "无法读取图片数据".to_owned())?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "不支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）".to_owned())?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return Err("仅支持 PNG、JPEG、WebP 或 GIF 图片".to_owned());
+    }
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|_| "图片解码器初始化失败".to_owned())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w > MAX_INPUT_IMAGE_DIM
+        || h > MAX_INPUT_IMAGE_DIM
+        || u64::from(w).saturating_mul(u64::from(h)) > MAX_INPUT_IMAGE_PIXELS
+    {
+        return Err("图片尺寸或像素总数超出安全上限".to_owned());
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|_| "图片解码失败".to_owned())?;
+    img.apply_orientation(orientation);
+    Ok((img, format))
+}
+
+fn has_visible_transparency(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    img.to_rgba8().pixels().any(|p| p[3] < 250)
+}
+
+fn resize_if_needed(img: &DynamicImage, max_edge: u32) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let longest = w.max(h);
+    if longest <= max_edge {
+        return img.clone();
+    }
+    let scale = f64::from(max_edge) / f64::from(longest);
+    let nw = ((f64::from(w) * scale).round() as u32).max(1);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1);
+    img.resize_exact(nw, nh, FilterType::Lanczos3)
+}
+
+fn encode_png(img: &DynamicImage, has_alpha: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    if has_alpha {
+        let rgba = img.to_rgba8();
+        PngEncoder::new(&mut out)
+            .write_image(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8)
+            .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    } else {
+        let rgb = img.to_rgb8();
+        PngEncoder::new(&mut out)
+            .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+            .map_err(|e| format!("PNG 编码失败: {e}"))?;
+    }
+    Ok(out)
+}
+
+fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, quality)
+        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+    Ok(out)
+}
+
+/// 表情包智能预处理：
+/// 1. 合规 GIF / 动态 WebP 原样直通（保留动效）；
+/// 2. 合规无 EXIF 静态 WebP（≤768px 且 ≤96 KiB）原样直通（避免二次劣化）；
+/// 3. 其余图片应用 EXIF 方向后按最长边 ≤768px 缩放；透明图/简图走 PNG（最低保底 384px），
+///    不透明真人配字优先无损 PNG（若 ≤96 KiB），否则走 JPEG Q90→Q85 优先保中文清晰度。
+pub fn prepare_sticker_media(raw: &[u8]) -> Result<PreparedMedia, String> {
+    if raw.is_empty() || raw.len() > 48 * 1024 * 1024 {
+        return Err("贴纸源图为空或超过 48MB 上限".to_owned());
+    }
+    // 1. 动图 GIF 直通
+    if is_gif(raw) {
+        if raw.len() <= STICKER_MAX_BYTES {
+            let (ext, mime, _, _) = validate_sticker_media(raw)?;
+            return Ok(PreparedMedia {
+                bytes: raw.to_vec(),
+                ext,
+                mime,
+            });
+        }
+        return Err("动态 GIF 贴纸超过 512 KiB 上限，请先裁剪后再导入".to_owned());
+    }
+    // 2. WebP（动图直通；无 EXIF 且已达标的静态 WebP 直通）
+    let (is_webp, is_anim_webp, webp_has_exif) = inspect_webp(raw);
+    if is_webp {
+        if is_anim_webp {
+            if raw.len() <= STICKER_MAX_BYTES {
+                let (ext, mime, _, _) = validate_sticker_media(raw)?;
+                return Ok(PreparedMedia {
+                    bytes: raw.to_vec(),
+                    ext,
+                    mime,
+                });
+            }
+            return Err("动态 WebP 贴纸超过 512 KiB 上限，请先裁剪后再导入".to_owned());
+        }
+        if !webp_has_exif && raw.len() <= STICKER_TARGET_BYTES {
+            if let Ok((ext, mime, w, h)) = validate_sticker_media(raw) {
+                if w <= STICKER_MAX_EDGE && h <= STICKER_MAX_EDGE {
+                    return Ok(PreparedMedia {
+                        bytes: raw.to_vec(),
+                        ext,
+                        mime,
+                    });
+                }
+            }
+        }
+    }
+
+    let (oriented, orig_format) = decode_oriented(raw)?;
+    let (ow, oh) = oriented.dimensions();
+    // 原图已是小尺寸 PNG 且未超目标大小且无旋转问题时直接重编码一次即可剥离元数据；若体积更小直接返回
+    let has_alpha = has_visible_transparency(&oriented);
+    let mut best_under_limit: Option<PreparedMedia> = None;
+
+    for &edge in STICKER_OUTPUT_EDGES {
+        if edge > ow.max(oh) && best_under_limit.is_some() {
+            continue;
+        }
+        let candidate = resize_if_needed(&oriented, edge);
+        // 透明图或纯色/文字简图：先试 PNG（无损保锐利文字）
+        let png = encode_png(&candidate, has_alpha)?;
+        if png.len() <= STICKER_TARGET_BYTES {
+            return Ok(PreparedMedia {
+                bytes: png,
+                ext: "png",
+                mime: "image/png",
+            });
+        }
+        if png.len() <= STICKER_MAX_BYTES && best_under_limit.is_none() {
+            best_under_limit = Some(PreparedMedia {
+                bytes: png,
+                ext: "png",
+                mime: "image/png",
+            });
+        }
+
+        // 不透明图片（如真人照片配文字）：使用 JPEG Q90→Q85 兼顾体积与中文文字锐度
+        if !has_alpha {
+            for &q in STICKER_JPEG_QUALITIES {
+                let jpg = encode_jpeg(&candidate, q)?;
+                if jpg.len() <= STICKER_TARGET_BYTES {
+                    return Ok(PreparedMedia {
+                        bytes: jpg,
+                        ext: "jpg",
+                        mime: "image/jpeg",
+                    });
+                }
+                if jpg.len() <= STICKER_MAX_BYTES {
+                    let replace = best_under_limit
+                        .as_ref()
+                        .is_none_or(|prev| jpg.len() < prev.bytes.len());
+                    if replace {
+                        best_under_limit = Some(PreparedMedia {
+                            bytes: jpg,
+                            ext: "jpg",
+                            mime: "image/jpeg",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 兜底：若原图本身就是合规静态 WebP（<= 512 KiB 且 <= 768px）且比所有重编码候选更小，优先保留
+    if orig_format == ImageFormat::WebP && !webp_has_exif && raw.len() <= STICKER_MAX_BYTES {
+        if ow <= STICKER_MAX_EDGE && oh <= STICKER_MAX_EDGE {
+            let better = best_under_limit
+                .as_ref()
+                .is_none_or(|prev| raw.len() < prev.bytes.len());
+            if better {
+                return Ok(PreparedMedia {
+                    bytes: raw.to_vec(),
+                    ext: "webp",
+                    mime: "image/webp",
+                });
+            }
+        }
+    }
+
+    best_under_limit.ok_or_else(|| "贴纸压缩后仍超过 512 KiB，请选择更简洁的图片".to_owned())
+}
+
+/// 普通聊天图片默认智能压缩：最长边 1280px、优先 JPEG Q82（目标 ≤ 150 KiB），保留动图与透明图特性。
+/// 返回 `Some((new_file_name, compressed_bytes))` 表示产生了更小的高清聊天图；返回 `None` 表示沿用原文件。
+pub fn compress_chat_image_if_beneficial(
+    file_name: &str,
+    raw: &[u8],
+) -> Option<(String, Vec<u8>)> {
+    if raw.is_empty() || raw.len() <= CHAT_IMAGE_NOSTR_FAST_BYTES {
+        return None;
+    }
+    // 跳过非图片扩展名或动图，避免把动图压成静态首帧
+    let ext_lower = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext_lower.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        return None;
+    }
+    if is_gif(raw) {
+        return None;
+    }
+    let (is_webp, is_anim_webp, _) = inspect_webp(raw);
+    if is_webp && is_anim_webp {
+        return None;
+    }
+
+    let (oriented, _) = decode_oriented(raw).ok()?;
+    let has_alpha = has_visible_transparency(&oriented);
+    let resized = resize_if_needed(&oriented, CHAT_IMAGE_MAX_EDGE);
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo");
+
+    if has_alpha {
+        let png = encode_png(&resized, true).ok()?;
+        if png.len() < raw.len() {
+            return Some((format!("{stem}.png"), png));
+        }
+        return None;
+    }
+
+    let jpg82 = encode_jpeg(&resized, 82).ok()?;
+    let chosen = if jpg82.len() <= CHAT_IMAGE_TARGET_BYTES {
+        jpg82
+    } else {
+        // 若略微超过 150 KiB，仅在缩到 1080px Q82 可落入 Nostr 128 KiB 快车道时再降一档，兼顾速度与清晰度
+        let medium = resize_if_needed(&oriented, 1080);
+        match encode_jpeg(&medium, 82) {
+            Ok(jpg_med) if jpg_med.len() <= CHAT_IMAGE_NOSTR_FAST_BYTES => jpg_med,
+            _ => jpg82,
+        }
+    };
+    if chosen.len() < raw.len() {
+        Some((format!("{stem}.jpg"), chosen))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+
+    fn make_noisy_photo(w: u32, h: u32) -> Vec<u8> {
+        // 模拟真实照片：平滑渐变底色叠加非周期柔和噪点，PNG 无法靠行周期折叠，而 JPEG Q82/Q90 压缩比极高
+        let mut img = image::RgbImage::new(w, h);
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for y in 0..h {
+            let yf = (y as f64 / h.max(1) as f64) * 200.0;
+            for x in 0..w {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let jitter = ((seed >> 58) & 0x0F) as i32 - 8;
+                let xf = (x as f64 / w.max(1) as f64) * 200.0;
+                let r = (xf as i32 + jitter).clamp(0, 255) as u8;
+                let g = (yf as i32 + jitter).clamp(0, 255) as u8;
+                let b = (((xf + yf) * 0.5) as i32 + jitter).clamp(0, 255) as u8;
+                img.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+        }
+        encode_png(&DynamicImage::ImageRgb8(img), false).unwrap()
+    }
+
+    #[test]
+    fn sticker_compression_preserves_resolution_and_uses_jpeg_for_opaque_photos() {
+        let noisy_png = make_noisy_photo(900, 600);
+        assert!(noisy_png.len() > STICKER_TARGET_BYTES);
+        let prepared = prepare_sticker_media(&noisy_png).unwrap();
+        assert_eq!(prepared.ext, "jpg");
+        assert_eq!(prepared.mime, "image/jpeg");
+        assert!(prepared.bytes.len() <= STICKER_MAX_BYTES);
+        let (_, _, w, h) = validate_sticker_media(&prepared.bytes).unwrap();
+        assert!(w <= STICKER_MAX_EDGE && h <= STICKER_MAX_EDGE);
+        assert!(w >= 384);
+    }
+
+    #[test]
+    fn transparent_sticker_stays_lossless_png() {
+        let mut img = RgbaImage::new(400, 400);
+        for y in 0..400 {
+            for x in 0..400 {
+                let alpha = if x < 100 { 0 } else { 255 };
+                img.put_pixel(x, y, Rgba([20, 120, 220, alpha]));
+            }
+        }
+        let png = encode_png(&DynamicImage::ImageRgba8(img), true).unwrap();
+        let prepared = prepare_sticker_media(&png).unwrap();
+        assert_eq!(prepared.ext, "png");
+        assert_eq!(prepared.mime, "image/png");
+        assert!(prepared.bytes.len() <= STICKER_TARGET_BYTES);
+    }
+
+    #[test]
+    fn chat_photo_compresses_large_png_to_fast_jpeg() {
+        let big = make_noisy_photo(1800, 1200);
+        assert!(big.len() > 200 * 1024);
+        let (new_name, compressed) =
+            compress_chat_image_if_beneficial("IMG_001.png", &big).expect("should compress");
+        assert_eq!(new_name, "IMG_001.jpg");
+        assert!(compressed.len() < big.len());
+    }
+
+    #[test]
+    fn animated_webp_chunk_detector_identifies_anim_flag() {
+        let mut fake = Vec::new();
+        fake.extend_from_slice(b"RIFF");
+        fake.extend_from_slice(&20u32.to_le_bytes());
+        fake.extend_from_slice(b"WEBP");
+        fake.extend_from_slice(b"ANIM");
+        fake.extend_from_slice(&6u32.to_le_bytes());
+        fake.extend_from_slice(&[0u8; 6]);
+        let (is_w, is_anim, has_exif) = inspect_webp(&fake);
+        assert!(is_w && is_anim && !has_exif);
+    }
+}

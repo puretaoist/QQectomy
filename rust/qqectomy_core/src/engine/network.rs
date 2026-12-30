@@ -88,6 +88,7 @@ impl EchoEngine {
 
     pub(super) fn cmd_connect_p2p_peer(&self, pubkey_hex: String) -> Result<Value, String> {
         let pk = hex::encode(parse_pubkey(&pubkey_hex).map_err(|e| e.to_string())?);
+        super::connections::clear_p2p_failure(&self.p2p_fail_cooldown, &pk);
         let node = self
             .p2p_node_handle()
             .ok_or_else(|| "P2P 模块未初始化".to_string())?;
@@ -114,6 +115,7 @@ impl EchoEngine {
     }
 
     pub(super) fn cmd_reconnect_relays(&self) -> Result<Value, String> {
+        super::connections::clear_all_p2p_failures(&self.p2p_fail_cooldown);
         self.restart_nostr_pool();
         let _ = self.storage.guard().expedite_outbox(now_unix_secs());
         self.outbox_wakeup.notify_one();

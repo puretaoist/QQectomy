@@ -31,12 +31,12 @@ mod tests;
 
 pub use protocol::{
     infer_mime_type, safe_media_filename, CandidateKind, NatType, NostrFileManifest,
-    NostrInlineMedia, NostrInlineMediaChunk, OutboundSignal, P2pCandidate, P2pChatText, P2pError,
-    P2pErrorCode, P2pFileOffer, P2pIncomingEvent, P2pSignalEnvelope, ReplayWindow, SignalKind,
-    NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES, NOSTR_SMALL_MEDIA_CHUNK_PREFIX,
-    NOSTR_SMALL_MEDIA_PREFIX, P2P_CHUNK_SIZE, P2P_IDLE_SECS, P2P_KEEPALIVE_SECS, P2P_MAGIC,
-    P2P_PROTOCOL_VERSION, P2P_SIGNAL_PREFIX, P2P_STUN_KEEPALIVE_SECS, P2P_WINDOW_CHUNKS,
-    SMALL_MEDIA_NOSTR_LIMIT_BYTES,
+    NostrInlineMedia, NostrInlineMediaChunk, NostrMediaRef, OutboundSignal, P2pCandidate,
+    P2pChatText, P2pError, P2pErrorCode, P2pFileOffer, P2pIncomingEvent, P2pSignalEnvelope,
+    ReplayWindow, SignalKind, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_MEDIA_REF_PREFIX,
+    NOSTR_SMALL_MEDIA_CHUNK_BYTES, NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
+    P2P_CHUNK_SIZE, P2P_IDLE_SECS, P2P_KEEPALIVE_SECS, P2P_MAGIC, P2P_PROTOCOL_VERSION,
+    P2P_SIGNAL_PREFIX, P2P_STUN_KEEPALIVE_SECS, P2P_WINDOW_CHUNKS, SMALL_MEDIA_NOSTR_LIMIT_BYTES,
 };
 pub use stun::{build_stun_binding_request, parse_stun_binding_response};
 

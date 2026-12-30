@@ -5,6 +5,7 @@ pub mod backup;
 pub mod crypto;
 pub mod email;
 pub mod engine;
+pub mod media_codec;
 pub mod models;
 pub mod nostr;
 pub mod p2p;

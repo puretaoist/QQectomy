@@ -73,8 +73,10 @@ pub struct EchoEngine {
     incoming_p2p_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     last_smtp_sent: Arc<Mutex<Option<Instant>>>,
     email_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    email_poll_wakeup: Arc<Notify>,
     outbox_wakeup: Arc<Notify>,
     p2p_prewarm_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
+    p2p_fail_cooldown: Arc<Mutex<HashMap<String, connections::P2pFailureRecord>>>,
 }
 
 impl EchoEngine {
@@ -250,8 +252,10 @@ impl EchoEngine {
             incoming_p2p_tx,
             last_smtp_sent: Arc::new(Mutex::new(None)),
             email_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            email_poll_wakeup: Arc::new(Notify::new()),
             outbox_wakeup: Arc::new(Notify::new()),
             p2p_prewarm_cooldown: Arc::new(Mutex::new(HashMap::new())),
+            p2p_fail_cooldown: Arc::new(Mutex::new(HashMap::new())),
         };
 
         engine.spawn_nostr_consumer(incoming_nostr_rx);
@@ -320,6 +324,7 @@ impl EchoEngine {
             save_registry(&self.root_dir, &reg)?;
         }
 
+        self.p2p_fail_cooldown.guard().clear();
         self.restart_nostr_pool();
         self.restart_p2p_node();
         Self::push_event(

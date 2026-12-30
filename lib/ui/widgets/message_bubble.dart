@@ -187,9 +187,11 @@ class MessageBubble extends StatelessWidget {
                 children: [
                   Image.file(
                     File(stickerPath),
-                    width: 152,
-                    height: 152,
-                    cacheWidth: 384,
+                    width: 180,
+                    height: 180,
+                    cacheWidth: (180 * MediaQuery.devicePixelRatioOf(context))
+                        .round()
+                        .clamp(360, 768),
                     fit: BoxFit.contain,
                   ),
                   if (message.body.trim().isNotEmpty)

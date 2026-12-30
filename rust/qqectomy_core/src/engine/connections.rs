@@ -9,6 +9,65 @@ use std::time::{Duration, Instant};
 
 const P2P_PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone)]
+pub(super) struct P2pFailureRecord {
+    pub failures: u32,
+    pub cooldown_until: Instant,
+}
+
+pub(super) fn p2p_cooldown_secs(failures: u32) -> u64 {
+    match failures {
+        0 => 0,
+        1 => 30,
+        2 => 60,
+        _ => 120,
+    }
+}
+
+pub(super) fn is_p2p_in_cooldown(
+    map: &Mutex<HashMap<String, P2pFailureRecord>>,
+    peer_pubkey: &str,
+) -> bool {
+    let now = Instant::now();
+    map.guard()
+        .get(peer_pubkey)
+        .is_some_and(|rec| now < rec.cooldown_until)
+}
+
+pub(super) fn record_p2p_failure(
+    map: &Mutex<HashMap<String, P2pFailureRecord>>,
+    peer_pubkey: &str,
+) {
+    let now = Instant::now();
+    let mut guard = map.guard();
+    if guard.len() > 256 {
+        guard.retain(|_, rec| now < rec.cooldown_until);
+    }
+    let next_failures = guard
+        .get(peer_pubkey)
+        .map(|r| r.failures.saturating_add(1).min(3))
+        .unwrap_or(1);
+    let secs = p2p_cooldown_secs(next_failures);
+    guard.insert(
+        peer_pubkey.to_owned(),
+        P2pFailureRecord {
+            failures: next_failures,
+            cooldown_until: now + Duration::from_secs(secs),
+        },
+    );
+}
+
+pub(super) fn clear_p2p_failure(
+    map: &Mutex<HashMap<String, P2pFailureRecord>>,
+    peer_pubkey: &str,
+) {
+    map.guard().remove(peer_pubkey);
+}
+
+pub(super) fn clear_all_p2p_failures(map: &Mutex<HashMap<String, P2pFailureRecord>>) {
+    map.guard().clear();
+}
+
 /// 供 `EchoEngine` 与后台异步消费任务共用的静默 P2P 预热函数（带 60s 单联系人冷却）。
 pub(super) fn try_prewarm_p2p_with(
     rt: &tokio::runtime::Handle,
@@ -122,9 +181,16 @@ impl EchoEngine {
         let events_st = self.events.clone();
         let keys_st = self.keys.clone();
         let pk_st = expected_pk.clone();
+        let fail_cd_st = self.p2p_fail_cooldown.clone();
+        clear_all_p2p_failures(&self.p2p_fail_cooldown);
         let on_status: Arc<dyn Fn(P2pStatus) + Send + Sync> = Arc::new(move |mut status| {
             if keys_st.guard().pubkey_hex() != pk_st {
                 return;
+            }
+            for peer in &status.active_peers {
+                if peer.connected {
+                    clear_p2p_failure(&fail_cd_st, &peer.peer_pubkey);
+                }
             }
             status.strict_proxy_privacy = strict_privacy;
             Self::push_event(&events_st, CoreEvent::P2pStatusChanged { status });

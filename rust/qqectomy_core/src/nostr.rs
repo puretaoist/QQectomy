@@ -315,7 +315,7 @@ impl NostrPool {
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
         on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
     ) -> Self {
-        let (publish_tx, _) = broadcast::channel::<Publication>(512);
+        let (publish_tx, _) = broadcast::channel::<Publication>(1024);
         let (stop_tx, _) = broadcast::channel::<()>(8);
         let statuses = Arc::new(Mutex::new(HashMap::new()));
 
@@ -690,6 +690,11 @@ fn spawn_relay_worker(
                         let mut last_notice = None;
                         let mut pending_auth_id: Option<String> = None;
                         let mut auth_req_pending = false;
+                        // 单中继独立节流状态：小批量即时直发，大分片（如 128 KiB / 43 片）按每批 8 条平滑限速，
+                        // 收到 rate-limited 时自适应加长间隔，收到正常 OK 时逐步恢复。
+                        let mut pace_window_start = tokio::time::Instant::now();
+                        let mut pace_burst_sent: usize = 0;
+                        let mut pace_extra_ms: u64 = 0;
                         let mut retry_iv = tokio::time::interval(Duration::from_secs(1));
                         retry_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut ping_iv = tokio::time::interval(RELAY_PING_INTERVAL);
@@ -752,9 +757,9 @@ fn spawn_relay_worker(
                                 pub_res = publish_rx.recv() => {
                                     match pub_res {
                                         Ok(first) => {
-                                            // 批量排空就绪的发布事件后一次 flush，消除多接收人/群聊的串行 TCP 延迟
+                                            // 批量排空就绪事件（单批 ≤ 8 条），大流量分片时按中继独立节流防 rate-limited
                                             let mut batch = vec![first];
-                                            while batch.len() < 16 {
+                                            while batch.len() < 8 {
                                                 match publish_rx.try_recv() {
                                                     Ok(next) => batch.push(next),
                                                     Err(broadcast::error::TryRecvError::Lagged(count)) => {
@@ -763,6 +768,16 @@ fn spawn_relay_worker(
                                                     Err(_) => break,
                                                 }
                                             }
+                                            if pace_window_start.elapsed() >= Duration::from_millis(250) {
+                                                pace_window_start = tokio::time::Instant::now();
+                                                pace_burst_sent = 0;
+                                            } else if pace_burst_sent >= 8 {
+                                                let delay_ms = 120u64.saturating_add(pace_extra_ms);
+                                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                                pace_window_start = tokio::time::Instant::now();
+                                                pace_burst_sent = 0;
+                                            }
+                                            pace_burst_sent = pace_burst_sent.saturating_add(batch.len());
                                             let now = tokio::time::Instant::now();
                                             let mut wires = Vec::with_capacity(batch.len());
                                             for event in batch {
@@ -856,10 +871,15 @@ fn spawn_relay_worker(
                                                                 _ => {}
                                                             }
                                                         } else if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
+                                                            if issue.to_ascii_lowercase().contains("rate-limit") {
+                                                                pace_extra_ms = (pace_extra_ms + 120).min(600);
+                                                            }
                                                             if last_notice.as_ref() != Some(&issue) {
                                                                 last_notice = Some(issue.clone());
                                                                 update_relay_status(&statuses, &url, true, Some(issue), None, &on_status);
                                                             }
+                                                        } else if arr.len() >= 3 && arr[0] == "OK" && arr[2].as_bool() == Some(true) {
+                                                            pace_extra_ms = pace_extra_ms.saturating_sub(30);
                                                         } else if arr.len() >= 3 && arr[0] == "EVENT" {
                                                             if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
                                                                 if let Some(sub_id) = arr[1].as_str() {

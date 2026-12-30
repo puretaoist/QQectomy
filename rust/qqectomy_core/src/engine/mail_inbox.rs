@@ -20,10 +20,17 @@ impl EchoEngine {
         let secrets = self.secrets.clone();
         let events = self.events.clone();
         let sync_lock = self.email_sync_lock.clone();
+        let wakeup = self.email_poll_wakeup.clone();
         self.rt.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(45));
             loop {
-                iv.tick().await;
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = wakeup.notified() => {
+                        // 收到 Nostr 邮件文件清单后短暂等待 1.2s 让 SMTP→IMAP 落地，再立刻增量拉取
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                    }
+                }
                 let (mut cfg, kp, account_media) = {
                     let st = storage.guard();
                     let cfg = match st.load_email_config() {

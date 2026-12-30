@@ -243,6 +243,14 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_nostr_chunks_updated
                 ON nostr_media_chunks(updated_at ASC);
+
+            -- 统一媒体 SHA-256 已知持有记录（用于 Nostr 乐观哈希引用跳过重复传输）
+            CREATE TABLE IF NOT EXISTS peer_known_media (
+                peer_pubkey TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                confirmed_at INTEGER NOT NULL,
+                PRIMARY KEY(peer_pubkey, sha256)
+            );
             ",
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）

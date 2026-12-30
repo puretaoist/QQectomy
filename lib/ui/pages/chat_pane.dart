@@ -63,6 +63,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   final ScrollController _scroll = ScrollController();
 
   PickedFileInfo? _pendingFile;
+  bool _sendOriginal = false;
   bool _showStickers = false;
   bool _sending = false;
   bool _loadingOlder = false;
@@ -331,6 +332,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
             body: text,
             attachmentPath: file?.path,
             attachmentName: file?.name,
+            sendOriginal: _sendOriginal,
           );
       if (!mounted ||
           cid != widget.conversationId ||
@@ -339,7 +341,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       }
       _sentInSession = true;
       if (generation != _draftGeneration) {
-        setState(() => _pendingFile = null);
+        setState(() {
+          _pendingFile = null;
+          _sendOriginal = false;
+        });
         return;
       }
       _draftGeneration++;
@@ -348,7 +353,12 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _restoringDraft = true;
       _input.clear();
       _restoringDraft = false;
-      if (mounted) setState(() => _pendingFile = null);
+      if (mounted) {
+        setState(() {
+          _pendingFile = null;
+          _sendOriginal = false;
+        });
+      }
       _jumpToLatest();
     } on Object catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('$e')));
@@ -360,8 +370,19 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   Future<void> _pickFile() async {
     final info = await ref.read(echoControllerProvider).pickAttachment();
     if (info != null && mounted) {
-      setState(() => _pendingFile = info);
+      setState(() {
+        _pendingFile = info;
+        _sendOriginal = false;
+      });
     }
+  }
+
+  bool get _pendingIsImage {
+    final name = _pendingFile?.name.toLowerCase() ?? '';
+    return name.endsWith('.jpg') ||
+        name.endsWith('.jpeg') ||
+        name.endsWith('.png') ||
+        name.endsWith('.webp');
   }
 
   Future<void> _sendStickerItem(EchoStickerItem item) async {
@@ -849,6 +870,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                             sending: _sending,
                             recording: ctrl.isRecordingVoice,
                             pendingFileName: _pendingFile?.name,
+                            pendingIsImage: _pendingIsImage,
+                            sendOriginal: _sendOriginal,
+                            onToggleSendOriginal: () =>
+                                setState(() => _sendOriginal = !_sendOriginal),
                             onSend: () {
                               if (_showStickers) {
                                 setState(() => _showStickers = false);
@@ -860,8 +885,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                             onToggleVoice: _toggleVoiceRecord,
                             onCancelVoice: () =>
                                 ctrl.stopVoiceRecording(cancel: true),
-                            onClearPendingFile: () =>
-                                setState(() => _pendingFile = null),
+                            onClearPendingFile: () => setState(() {
+                              _pendingFile = null;
+                              _sendOriginal = false;
+                            }),
                           ),
                           if (_showStickers)
                             Padding(

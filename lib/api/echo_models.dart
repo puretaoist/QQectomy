@@ -13,12 +13,25 @@ List<String> _sl(Map<String, dynamic> j, String k) =>
         .toList(growable: false);
 
 bool isStickerFileName(String? name) {
-  if (name == null || !name.startsWith('sticker_') || !name.endsWith('.png')) {
+  if (name == null || !name.startsWith('sticker_')) {
     return false;
   }
-  if (name.length != 76) return false;
-  return RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(name.substring(8, 72));
+  final dot = name.indexOf('.', 8);
+  if (dot != 72) return false;
+  final sha = name.substring(8, 72);
+  final ext = name.substring(dot + 1).toLowerCase();
+  if (!const <String>{'png', 'jpg', 'jpeg', 'webp', 'gif'}.contains(ext)) {
+    return false;
+  }
+  return RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(sha);
 }
+
+String stickerFileExtension(String mime) => switch (mime.toLowerCase()) {
+      'image/jpeg' || 'image/jpg' => 'jpg',
+      'image/webp' => 'webp',
+      'image/gif' => 'gif',
+      _ => 'png',
+    };
 
 enum TransportKind {
   p2p,

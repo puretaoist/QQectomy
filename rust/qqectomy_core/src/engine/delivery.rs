@@ -2,16 +2,17 @@ use super::{classify_content_kind, connections, plan_route, EchoEngine, EngineLo
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::email::{send_email, OutgoingEmail};
 use crate::models::{
-    ContentDescriptor, Conversation, ConversationKind, CoreEvent, EmailConfig, Message,
-    MessageStatus, RoutePreference, TransportKind,
+    ContentDescriptor, ContentKind, Conversation, ConversationKind, CoreEvent, EmailConfig,
+    Message, MessageStatus, RoutePreference, TransportKind,
 };
 use crate::nostr::{
     build_nip17_gift_wraps_ext, now_unix_secs, NostrError, NostrEvent, NostrPool, PublishError,
 };
 use crate::p2p::{
-    infer_mime_type, NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, P2pChatText,
-    P2pError, P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES,
-    NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
+    infer_mime_type, NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, NostrMediaRef,
+    P2pChatText, P2pError, P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX,
+    NOSTR_MEDIA_REF_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES, NOSTR_SMALL_MEDIA_CHUNK_PREFIX,
+    NOSTR_SMALL_MEDIA_PREFIX, SMALL_MEDIA_NOSTR_LIMIT_BYTES,
 };
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
@@ -79,6 +80,7 @@ struct Delivery {
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     last_smtp: Arc<Mutex<Option<Instant>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
+    p2p_fail_cooldown: Arc<Mutex<std::collections::HashMap<String, connections::P2pFailureRecord>>>,
     email_cfg: EmailConfig,
     keys: EchoKeyPair,
     conversation: Conversation,
@@ -249,6 +251,7 @@ impl EchoEngine {
         attachment_path: Option<String>,
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
+        send_original: bool,
     ) -> Result<Value, String> {
         self.send_message_with_id(
             conversation_id,
@@ -257,9 +260,11 @@ impl EchoEngine {
             attachment_name,
             route_override,
             None,
+            send_original,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_message_with_id(
         &self,
         conversation_id: String,
@@ -268,6 +273,7 @@ impl EchoEngine {
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
         existing_id: Option<String>,
+        send_original: bool,
     ) -> Result<Value, String> {
         self.send_context().send_with_id(
             conversation_id,
@@ -277,6 +283,7 @@ impl EchoEngine {
             route_override,
             existing_id,
             None,
+            send_original,
         )
     }
 
@@ -289,6 +296,7 @@ impl EchoEngine {
             nostr_pool: self.nostr_pool.clone(),
             p2p_node: self.p2p_node.clone(),
             p2p_prewarm_cooldown: self.p2p_prewarm_cooldown.clone(),
+            p2p_fail_cooldown: self.p2p_fail_cooldown.clone(),
             secrets: self.secrets.clone(),
             keys: self.keys.clone(),
         }
@@ -303,11 +311,14 @@ pub(super) struct SendContext {
     pub nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     pub p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
     pub p2p_prewarm_cooldown: Arc<Mutex<std::collections::HashMap<String, Instant>>>,
+    pub p2p_fail_cooldown:
+        Arc<Mutex<std::collections::HashMap<String, connections::P2pFailureRecord>>>,
     pub secrets: Arc<Mutex<crate::vault::AccountSecrets>>,
     pub keys: Arc<Mutex<EchoKeyPair>>,
 }
 
 impl SendContext {
+    #[allow(clippy::too_many_arguments)]
     pub fn send_with_id(
         &self,
         conversation_id: String,
@@ -317,6 +328,7 @@ impl SendContext {
         route_override: Option<RoutePreference>,
         existing_id: Option<String>,
         expected_media: Option<&Path>,
+        send_original: bool,
     ) -> Result<Value, String> {
         let p2p_node_handle = self.p2p_node.guard().clone();
         let trimmed = body.trim().to_string();
@@ -430,16 +442,28 @@ impl SendContext {
 
         // 若带附件，先读取并存入本地内容寻址缓存，计算统一 ContentDescriptor
         let attachment_info: Option<Attachment> = if let Some(ref p) = attachment_path {
-            let bytes = fs::read(p).map_err(|e| format!("读取附件失败: {e}"))?;
+            let mut bytes = fs::read(p).map_err(|e| format!("读取附件失败: {e}"))?;
             if bytes.len() > 48 * 1024 * 1024 {
                 return Err("附件超过 48MB（超出邮箱普通附件上限）".to_string());
             }
-            let name = attachment_name.clone().unwrap_or_else(|| {
+            let mut name = attachment_name.clone().unwrap_or_else(|| {
                 Path::new(p)
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "file.bin".to_string())
             });
+            // 普通聊天图片（非贴纸、非重试、未勾选原图）自动压成清晰聊天图（1280px JPEG Q82），提速 20~50 倍
+            if !send_original
+                && existing_id.is_none()
+                && !crate::models::is_sticker_attachment_name(&name)
+            {
+                if let Some((compressed_name, compressed_bytes)) =
+                    crate::media_codec::compress_chat_image_if_beneficial(&name, &bytes)
+                {
+                    name = compressed_name;
+                    bytes = compressed_bytes;
+                }
+            }
             let sha = sha256_hex(&bytes);
             if existing_id.is_some() {
                 let stem = Path::new(p)
@@ -528,7 +552,7 @@ impl SendContext {
             .as_ref()
             .map(|n| n.status())
             .unwrap_or_default();
-        let p2p_available = p2p_status.enabled && !p2p_status.blocked_by_proxy;
+        let mut p2p_available = p2p_status.enabled && !p2p_status.blocked_by_proxy;
         let p2p_active_session = p2p_available
             && p2p_node_opt.as_ref().is_some_and(|n| {
                 if conv.kind == ConversationKind::Direct {
@@ -540,6 +564,23 @@ impl SendContext {
                         && nostr_recipients.iter().all(|pk| n.has_active_session(pk))
                 }
             });
+        // 连续 P2P 建连失败处于阶梯冷却期（30/60/120s）且存在可用降级通道时，直接走降级通道避免反复白等
+        if p2p_available
+            && !p2p_active_session
+            && conv.kind == ConversationKind::Direct
+            && nostr_recipients
+                .first()
+                .is_some_and(|pk| connections::is_p2p_in_cooldown(&self.p2p_fail_cooldown, pk))
+        {
+            let has_fast_fallback = match content_kind {
+                ContentKind::SmallMedia => nostr_online || (email_enabled && has_peer_email),
+                ContentKind::LargeFile => email_enabled && has_peer_email,
+                ContentKind::Text => true,
+            };
+            if has_fast_fallback {
+                p2p_available = false;
+            }
+        }
 
         let mixed = conv.kind == ConversationKind::Group && has_peer_pubkey && has_peer_email;
         if mixed && !email_enabled {
@@ -577,6 +618,7 @@ impl SendContext {
             events: self.events.clone(),
             last_smtp: self.last_smtp.clone(),
             nostr_pool: self.nostr_pool.clone(),
+            p2p_fail_cooldown: self.p2p_fail_cooldown.clone(),
             email_cfg,
             keys: kp,
             conversation: conv,
@@ -869,18 +911,12 @@ impl Delivery {
     }
 
     fn rumor_overhead_bytes(&self) -> usize {
-        // NostrRumor JSON 固定骨架 + 全部接收者 p 标签 + 群标签 + echo-mid 标签的保守字节估算
-        let mut overhead = 280usize;
-        overhead += self.nostr_recipients.len().saturating_mul(78);
-        if let Some(gid) = self.group_id() {
-            overhead += 24 + gid.len();
-        }
-        if let Some(title) = self.group_title() {
-            let escaped = serde_json::to_string(title).map(|s| s.len()).unwrap_or(title.len());
-            overhead += 24 + escaped;
-        }
-        overhead += 24 + self.message_id.len();
-        overhead
+        calc_rumor_overhead_bytes(
+            self.nostr_recipients.len(),
+            self.group_id(),
+            self.group_title(),
+            &self.message_id,
+        )
     }
 
     fn message_wraps(&self) -> Result<Vec<NostrEvent>, String> {
@@ -889,6 +925,27 @@ impl Delivery {
         };
         if !self.plan.inline_nostr_media {
             return Err("大附件禁止经 Nostr 传输".to_string());
+        }
+        // 统一媒体 SHA-256 乐观引用：私聊对端已知持有同哈希资源时，只发 1 条轻量引用消息（对端若清缓存/换机未命中将自动回发 MediaFetch 补发）
+        if self.conversation.kind == ConversationKind::Direct && self.nostr_recipients.len() == 1 {
+            let peer = &self.nostr_recipients[0];
+            let peer_known = {
+                let st = self.storage.guard();
+                st.media_dir() == self.account_media.as_path()
+                    && st.peer_has_media(peer, &descriptor.sha256)
+            };
+            if peer_known {
+                let media_ref = NostrMediaRef {
+                    v: 1,
+                    message_id: self.message_id.clone(),
+                    body: self.body.clone(),
+                    descriptor: descriptor.clone(),
+                };
+                if let Ok(json) = serde_json::to_string(&media_ref) {
+                    let payload = format!("{NOSTR_MEDIA_REF_PREFIX}{json}");
+                    return self.wraps(&payload, true);
+                }
+            }
         }
         let payloads = encode_small_media_payloads_with_overhead(
             &self.message_id,
@@ -1019,9 +1076,10 @@ impl Delivery {
         for peer in &self.nostr_recipients {
             let sem = sem.clone();
             let peer = peer.clone();
+            let had_session = node.has_active_session(&peer);
             futs.push(async move {
                 let _permit = sem.acquire_owned().await.map_err(|_| P2pError::Cancelled)?;
-                if let Some((descriptor, _, path)) = &self.attachment {
+                let res = if let Some((descriptor, _, path)) = &self.attachment {
                     let offer = P2pFileOffer {
                         transfer_id: format!(
                             "{}:{}",
@@ -1036,13 +1094,16 @@ impl Delivery {
                         created_at: self.now,
                         descriptor: descriptor.clone(),
                     };
-                    // 有 Nostr 小内容降级的小图/贴纸最多等 4s P2P 建连，大文件保留 10s 建连预算
-                    let p2p_timeout = if self.plan.inline_nostr_media {
-                        Duration::from_secs(4)
-                    } else {
+                    // 动态建连超时：已建连即传；首次建连小图/贴纸仅等 2s 快速降级，大文件留 8s 建连预算
+                    let p2p_timeout = if had_session {
                         Duration::from_secs(10)
+                    } else if self.plan.inline_nostr_media {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(8)
                     };
-                    node.send_file(peer, offer, path.clone(), p2p_timeout).await
+                    node.send_file(peer.clone(), offer, path.clone(), p2p_timeout)
+                        .await
                 } else {
                     let chat = P2pChatText {
                         message_id: self.message_id.clone(),
@@ -1052,8 +1113,24 @@ impl Delivery {
                         body: self.body.clone(),
                         created_at: self.now,
                     };
-                    node.send_text(peer, chat).await
+                    node.send_text(peer.clone(), chat).await
+                };
+                match &res {
+                    Ok(()) => {
+                        connections::clear_p2p_failure(&self.p2p_fail_cooldown, &peer);
+                        if let Some((desc, _, _)) = &self.attachment {
+                            let st = self.storage.guard();
+                            if st.media_dir() == self.account_media.as_path() {
+                                let _ = st.mark_peer_has_media(&peer, &desc.sha256, now_unix_secs());
+                            }
+                        }
+                    }
+                    Err(err) if !matches!(err, P2pError::Cancelled) && !had_session => {
+                        connections::record_p2p_failure(&self.p2p_fail_cooldown, &peer);
+                    }
+                    Err(_) => {}
                 }
+                res
             });
         }
         let results = futures_util::future::join_all(futs).await;
@@ -1084,6 +1161,20 @@ impl Delivery {
                 Some("传输已取消"),
             );
             return;
+        }
+        // 小图快速降级后后台继续尝试建连，为下一张图片预热直连隧道
+        if self.attachment.is_some()
+            && self.plan.inline_nostr_media
+            && self.conversation.kind == ConversationKind::Direct
+        {
+            if let Some(peer) = self.nostr_recipients.first().cloned() {
+                if !node.has_active_session(&peer) {
+                    let bg_node = node.clone();
+                    tokio::spawn(async move {
+                        let _ = bg_node.connect_peer(peer, Duration::from_secs(8)).await;
+                    });
+                }
+            }
         }
         let error = p2p_err.to_string();
         let has_file = self.attachment.is_some();
@@ -1252,12 +1343,225 @@ impl Delivery {
     }
 }
 
+/// 供首发与选择性缺片补发共用的 Rumor JSON 固定开销估算，确保两侧分片边界与总片数完全一致。
+fn calc_rumor_overhead_bytes(
+    nostr_recipient_count: usize,
+    group_id: Option<&str>,
+    group_title: Option<&str>,
+    message_id: &str,
+) -> usize {
+    let mut overhead = 280usize;
+    overhead += nostr_recipient_count.saturating_mul(78);
+    if let Some(gid) = group_id {
+        overhead += 24 + gid.len();
+    }
+    if let Some(title) = group_title {
+        let escaped = serde_json::to_string(title)
+            .map(|s| s.len())
+            .unwrap_or(title.len());
+        overhead += 24 + escaped;
+    }
+    overhead += 24 + message_id.len();
+    overhead
+}
+
 /// NIP-17 双层 NIP-44 加密后外层 Gift Wrap 控制在 16384B 以内所允许的内层 Rumor JSON 字节上限。
 /// 推导：rumor_json <= 7168 -> seal_content = 9648 -> seal_json <= 10240 -> wrap.content = 13744 <= 16384。
 const MAX_SMALL_MEDIA_RUMOR_JSON_BYTES: usize = 7_168;
-const MAX_SMALL_MEDIA_CHUNKS: usize = 32;
+const MAX_SMALL_MEDIA_CHUNKS: usize = 48;
 #[cfg(test)]
 const DEFAULT_DM_RUMOR_OVERHEAD_BYTES: usize = 380;
+
+/// 响应对端的 `SocialControl::MediaFetch` 请求：
+/// - 严格校验 `message_id` 属于己方已发消息、请求方为该会话合法成员且附件哈希匹配；
+/// - `missing_chunks == Some(indices)` 时仅选择性补发缺失分片；
+/// - `missing_chunks == None` 时（乐观引用未命中）优先走活跃 P2P，否则经 Nostr 补发完整小内容分片。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fulfill_media_fetch(
+    storage: Arc<Mutex<Storage>>,
+    expected_media: PathBuf,
+    nostr_pool: Arc<Mutex<Option<NostrPool>>>,
+    p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
+    keys: EchoKeyPair,
+    requester_pk: String,
+    message_id: String,
+    sha256: String,
+    missing_chunks: Option<Vec<u16>>,
+) {
+    let resolved = {
+        let st = storage.guard();
+        if st.media_dir() != expected_media.as_path()
+            || st
+                .is_blocked_sender(Some(&requester_pk), None)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let Some(msg) = st.message_by_id(&message_id).ok().flatten() else {
+            return;
+        };
+        if !msg.outgoing {
+            return;
+        }
+        // 鉴权：仅允许原消息私聊对象或有效同群成员拉取该消息附件
+        let authorized = if msg.conversation_id == format!("dm:{requester_pk}") {
+            true
+        } else {
+            st.get_conversation(&msg.conversation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.kind == ConversationKind::Group
+                        && c.request_state == "accepted"
+                        && !c.left_or_removed
+                        && c.members.iter().any(|m| m == &requester_pk)
+                })
+        };
+        if !authorized {
+            return;
+        }
+        // 校验请求的 sha256 与该消息真实附件一致，防探测本地无关文件
+        let path_matches = msg.attachment_path.as_deref().is_some_and(|p| {
+            Path::new(p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| stem == sha256 || stem == format!("sticker_{sha256}"))
+        });
+        if !path_matches {
+            return;
+        }
+        let Some(cas_path) = st.find_media_by_sha256(&sha256).ok().flatten() else {
+            return;
+        };
+        if missing_chunks.is_none() {
+            let _ = st.unmark_peer_has_media(&requester_pk, &sha256);
+        }
+        let conv = st.get_conversation(&msg.conversation_id).ok().flatten();
+        let group_id = msg.conversation_id.strip_prefix("grp:").map(str::to_owned);
+        let my_pk = keys.pubkey_hex();
+        let (group_title, nostr_recipient_count) = match conv {
+            Some(c) if c.kind == ConversationKind::Group => {
+                let count = c
+                    .members
+                    .iter()
+                    .filter(|m| !m.contains('@') && *m != &my_pk)
+                    .count()
+                    .max(1);
+                (Some(c.title), count)
+            }
+            _ => (None, 1usize),
+        };
+        (
+            msg.conversation_id,
+            msg.body,
+            msg.created_at,
+            msg.attachment_name
+                .unwrap_or_else(|| format!("{sha256}.bin")),
+            group_id,
+            group_title,
+            nostr_recipient_count,
+            cas_path,
+        )
+    };
+
+    let (
+        conv_id,
+        body,
+        created_at,
+        file_name,
+        group_id,
+        group_title,
+        nostr_recipient_count,
+        cas_path,
+    ) = resolved;
+    let Ok(bytes) = fs::read(&cas_path) else {
+        return;
+    };
+    if bytes.is_empty() || sha256_hex(&bytes) != sha256 {
+        return;
+    }
+    let desc = ContentDescriptor {
+        sha256: sha256.clone(),
+        mime: infer_mime_type(&file_name),
+        size: bytes.len() as u64,
+        file_name,
+    };
+
+    // 完整媒体补发时若已有活跃 P2P 直连，直接毫秒级秒传
+    if missing_chunks.is_none() {
+        let node_opt = p2p_node.guard().clone();
+        if let Some(node) = node_opt {
+            if node.has_active_session(&requester_pk) {
+                let offer = P2pFileOffer {
+                    transfer_id: format!(
+                        "{}:fetch:{}",
+                        message_id,
+                        &requester_pk[..8.min(requester_pk.len())]
+                    ),
+                    message_id: message_id.clone(),
+                    conversation_id: conv_id,
+                    group_id: group_id.clone(),
+                    group_title: group_title.clone(),
+                    body: body.clone(),
+                    created_at,
+                    descriptor: desc.clone(),
+                };
+                if node
+                    .send_file(requester_pk.clone(), offer, cas_path, Duration::from_secs(6))
+                    .await
+                    .is_ok()
+                {
+                    let st = storage.guard();
+                    if st.media_dir() == expected_media.as_path() {
+                        let _ = st.mark_peer_has_media(&requester_pk, &sha256, now_unix_secs());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    if bytes.len() as u64 > SMALL_MEDIA_NOSTR_LIMIT_BYTES {
+        return;
+    }
+    let overhead = calc_rumor_overhead_bytes(
+        nostr_recipient_count,
+        group_id.as_deref(),
+        group_title.as_deref(),
+        &message_id,
+    );
+    let Ok(payloads) =
+        encode_small_media_payloads_with_overhead(&message_id, &body, &desc, &bytes, overhead)
+    else {
+        return;
+    };
+    let selected: Vec<String> = match missing_chunks {
+        Some(indices) if !indices.is_empty() => {
+            let want: std::collections::HashSet<usize> =
+                indices.into_iter().take(MAX_SMALL_MEDIA_CHUNKS).map(usize::from).collect();
+            payloads
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, p)| want.contains(&i).then_some(p))
+                .collect()
+        }
+        _ => payloads,
+    };
+    let recipients = [requester_pk];
+    for payload in selected {
+        if let Ok((_, wraps)) = build_nip17_gift_wraps_ext(
+            &keys,
+            &recipients,
+            &payload,
+            group_id.as_deref(),
+            group_title.as_deref(),
+            Some(&message_id),
+            false,
+        ) {
+            let _ = enqueue(&nostr_pool, &wraps, "Nostr 未就绪");
+        }
+    }
+}
 
 #[cfg(test)]
 pub(super) fn encode_small_media_payloads(

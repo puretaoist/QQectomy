@@ -91,6 +91,7 @@ impl EchoEngine {
                         Some(RoutePreference::ForceNostr),
                         Some(msg.id.clone()),
                         Some(&expected_media),
+                        true,
                     );
                     let store = storage.guard();
                     if store.media_dir() != expected_media.as_path() {
@@ -163,6 +164,7 @@ impl EchoEngine {
             Some(RoutePreference::Auto),
             Some(msg.id),
             Some(&account_media),
+            true,
         )
     }
 }

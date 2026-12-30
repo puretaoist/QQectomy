@@ -20,6 +20,9 @@ class TgChatInputBar extends StatelessWidget {
     required this.sending,
     required this.recording,
     this.pendingFileName,
+    this.pendingIsImage = false,
+    this.sendOriginal = false,
+    this.onToggleSendOriginal,
     required this.onSend,
     required this.onPickAttachment,
     required this.onToggleVoice,
@@ -40,6 +43,9 @@ class TgChatInputBar extends StatelessWidget {
   final bool sending;
   final bool recording;
   final String? pendingFileName;
+  final bool pendingIsImage;
+  final bool sendOriginal;
+  final VoidCallback? onToggleSendOriginal;
   final VoidCallback onSend;
   final VoidCallback onPickAttachment;
   final VoidCallback onToggleVoice;
@@ -79,18 +85,37 @@ class TgChatInputBar extends StatelessWidget {
                 visible: pendingFileName != null,
                 keyName: 'pending-file-strip',
                 padding: const EdgeInsets.only(left: 14, right: 6, top: 4, bottom: 4),
-                icon: Icons.mail_outline_rounded,
+                icon: pendingIsImage
+                    ? Icons.image_outlined
+                    : Icons.attach_file_rounded,
                 iconColor: TelegramColors.accent,
-                text: '待发附件（自动走邮箱兜底）：${pendingFileName ?? ''}',
+                text: '待发附件：${pendingFileName ?? ''}',
                 maxLines: 1,
-                trailing: IconButton(
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    Icons.close_rounded,
-                    size: 18,
-                    color: TelegramColors.textSecondary,
-                  ),
-                  onPressed: onClearPendingFile,
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    if (pendingIsImage && onToggleSendOriginal != null)
+                      TextButton(
+                        onPressed: onToggleSendOriginal,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          foregroundColor: sendOriginal
+                              ? TelegramColors.accent
+                              : TelegramColors.textSecondary,
+                        ),
+                        child: Text(sendOriginal ? '✓ 原图' : '原图'),
+                      ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: TelegramColors.textSecondary,
+                      ),
+                      onPressed: onClearPendingFile,
+                    ),
+                  ],
                 ),
               ),
 

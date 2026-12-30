@@ -32,7 +32,7 @@ impl Receipts {
         if self.0.contains_key(&event.id) {
             return true;
         }
-        if self.0.len() >= 256 {
+        if self.0.len() >= 512 {
             if let Some(batch) = &event.batch {
                 batch.record(
                     relay,
