@@ -187,8 +187,8 @@ mixin _EchoMedia on _EchoState {
     final file = await openFile(
       acceptedTypeGroups: const <XTypeGroup>[
         XTypeGroup(
-          label: '贴纸图片',
-          extensions: <String>['png', 'jpg', 'jpeg', 'webp', 'gif'],
+          label: '贴纸 / Lottie 动效',
+          extensions: <String>['png', 'jpg', 'jpeg', 'webp', 'gif', 'tgs', 'json'],
         ),
       ],
     );
@@ -229,6 +229,16 @@ mixin _EchoMedia on _EchoState {
     );
     return msg;
   }
+
+  /// 发送内置 Lottie 动态表情：仅发送轻量资源 ID，零动画文件传输。
+  Future<EchoMessage> sendBuiltinLottie({
+    required String conversationId,
+    required BuiltinLottieEmoji emoji,
+  }) =>
+      sendMessage(
+        conversationId: conversationId,
+        body: emoji.wireBody,
+      );
 
   /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。
   Future<PickedFileInfo?> pickAttachment() async {

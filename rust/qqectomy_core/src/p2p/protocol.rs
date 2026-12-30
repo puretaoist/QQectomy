@@ -377,6 +377,7 @@ pub fn infer_mime_type(file_name: &str) -> String {
         "pdf" => "application/pdf",
         "txt" | "md" => "text/plain",
         "zip" => "application/zip",
+        "tgs" => "application/x-tgsticker",
         _ => "application/octet-stream",
     }
     .to_string()

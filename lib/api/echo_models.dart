@@ -20,7 +20,8 @@ bool isStickerFileName(String? name) {
   if (dot != 72) return false;
   final sha = name.substring(8, 72);
   final ext = name.substring(dot + 1).toLowerCase();
-  if (!const <String>{'png', 'jpg', 'jpeg', 'webp', 'gif'}.contains(ext)) {
+  if (!const <String>{'png', 'jpg', 'jpeg', 'webp', 'gif', 'tgs'}
+      .contains(ext)) {
     return false;
   }
   return RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(sha);
@@ -30,6 +31,7 @@ String stickerFileExtension(String mime) => switch (mime.toLowerCase()) {
       'image/jpeg' || 'image/jpg' => 'jpg',
       'image/webp' => 'webp',
       'image/gif' => 'gif',
+      'application/x-tgsticker' => 'tgs',
       _ => 'png',
     };
 

@@ -10,12 +10,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../api/echo_models.dart';
+import '../../api/lottie_catalog.dart';
 import '../platform/app_breakpoints.dart';
 import '../theme/telegram_theme.dart';
 import 'bubble_text_layout.dart';
 import 'media_viewers.dart';
 import 'telegram_avatar.dart';
 import 'tg_bubble_shape.dart';
+import 'viewport_lottie.dart';
 
 class MessageBubble extends StatelessWidget {
   final EchoMessage message;
@@ -56,8 +58,13 @@ class MessageBubble extends StatelessWidget {
       MediaQuery.sizeOf(context).width * 0.78,
       AppBreakpoints.bubbleMaxWidth,
     );
+    final builtinLottie = parseBuiltinLottieBody(message.body);
     final sticker = isStickerFileName(message.attachmentName);
     final stickerPath = message.attachmentPath;
+    final hasFileSticker = sticker &&
+        stickerPath != null &&
+        stickerPath.isNotEmpty &&
+        File(stickerPath).existsSync();
     final timeStr = _fmtTime(message.createdAt, withSeconds: timeWithSeconds);
     final showStatus = outgoing &&
         !message.isTryingP2p &&
@@ -133,10 +140,10 @@ class MessageBubble extends StatelessWidget {
           ],
         );
 
-    if (sticker &&
-        stickerPath != null &&
-        stickerPath.isNotEmpty &&
-        File(stickerPath).existsSync()) {
+    if (builtinLottie != null || hasFileSticker) {
+      final isCustomLottie = hasFileSticker &&
+          (isLottieFileName(message.attachmentName) ||
+              isLottieFileName(stickerPath));
       final stickerMeta = buildMetaRow(
         TelegramColors.textSecondary,
         lockSize: 10,
@@ -144,6 +151,25 @@ class MessageBubble extends StatelessWidget {
         timeSize: 11,
         statusSize: 12,
       );
+      final Widget stickerVisual = builtinLottie != null
+          ? ViewportLottie.asset(
+              builtinLottie.assetPath,
+              size: 164,
+            )
+          : isCustomLottie
+              ? ViewportLottie.file(
+                  stickerPath,
+                  size: 180,
+                )
+              : Image.file(
+                  File(stickerPath!),
+                  width: 180,
+                  height: 180,
+                  cacheWidth: (180 * MediaQuery.devicePixelRatioOf(context))
+                      .round()
+                      .clamp(360, 768),
+                  fit: BoxFit.contain,
+                );
       return Padding(
         padding: EdgeInsets.only(
           left: outgoing ? 44 : 10,
@@ -170,31 +196,25 @@ class MessageBubble extends StatelessWidget {
               ),
             GestureDetector(
               onLongPress: onLongPress,
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => EchoImageViewerPage(
-                      pathOrUrl: stickerPath,
-                      title: '贴纸',
-                    ),
-                  ),
-                );
-              },
+              onTap: builtinLottie != null || isCustomLottie
+                  ? null
+                  : () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => EchoImageViewerPage(
+                            pathOrUrl: stickerPath!,
+                            title: '贴纸',
+                          ),
+                        ),
+                      );
+                    },
               child: Column(
                 crossAxisAlignment: outgoing
                     ? CrossAxisAlignment.end
                     : CrossAxisAlignment.start,
                 children: [
-                  Image.file(
-                    File(stickerPath),
-                    width: 180,
-                    height: 180,
-                    cacheWidth: (180 * MediaQuery.devicePixelRatioOf(context))
-                        .round()
-                        .clamp(360, 768),
-                    fit: BoxFit.contain,
-                  ),
-                  if (message.body.trim().isNotEmpty)
+                  stickerVisual,
+                  if (builtinLottie == null && message.body.trim().isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: ConstrainedBox(

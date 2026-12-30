@@ -4,18 +4,24 @@ import 'package:flutter/material.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../../api/lottie_catalog.dart';
 import '../theme/telegram_theme.dart';
+import 'viewport_lottie.dart';
 
-/// 贴纸面板：不内置第三方或原创素材，只展示用户导入/收到的贴纸。
+/// 贴纸与动态表情面板：
+/// - 「动态表情」：16 个内置开源 Noto Lottie（本地 Gzip `.tgs`，发送仅传资源 ID，面板按需悬停预览省电）；
+/// - 「我的贴纸」：用户导入或收到的自定义静图/动图/Lottie（`.png`/`.jpg`/`.webp`/`.gif`/`.tgs`）。
 class StickerPanel extends StatefulWidget {
   const StickerPanel({
     super.key,
     required this.controller,
     required this.onSelected,
+    this.onSelectedBuiltinLottie,
   });
 
   final EchoController controller;
   final ValueChanged<EchoStickerItem> onSelected;
+  final ValueChanged<BuiltinLottieEmoji>? onSelectedBuiltinLottie;
 
   @override
   State<StickerPanel> createState() => _StickerPanelState();
@@ -23,6 +29,7 @@ class StickerPanel extends StatefulWidget {
 
 class _StickerPanelState extends State<StickerPanel> {
   bool _busy = false;
+  int _tab = 0; // 0 = 内置动态表情, 1 = 我的贴纸
 
   @override
   void initState() {
@@ -35,6 +42,7 @@ class _StickerPanelState extends State<StickerPanel> {
     setState(() => _busy = true);
     try {
       await widget.controller.pickAndImportSticker();
+      if (mounted) setState(() => _tab = 1);
     } on Object catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -66,6 +74,33 @@ class _StickerPanelState extends State<StickerPanel> {
     if (ok == true) await widget.controller.deleteSticker(item.sha256);
   }
 
+  Widget _tabChip(String label, int index) {
+    final active = _tab == index;
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () => setState(() => _tab = index),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: active
+              ? TelegramColors.accent.withValues(alpha: 0.14)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            color: active
+                ? TelegramColors.accent
+                : TelegramColors.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -76,7 +111,7 @@ class _StickerPanelState extends State<StickerPanel> {
           color: TelegramColors.bubbleIn,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
           child: SizedBox(
-            height: 248,
+            height: 260,
             child: Column(
               children: [
                 const SizedBox(height: 6),
@@ -90,40 +125,25 @@ class _StickerPanelState extends State<StickerPanel> {
                 ),
                 Padding(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                   child: Row(
                     children: [
-                      Text(
-                        '我的贴纸',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: TelegramColors.textPrimary,
-                        ),
-                      ),
+                      _tabChip('动态表情', 0),
+                      const SizedBox(width: 4),
+                      _tabChip('我的贴纸 (${items.length})', 1),
                       const Spacer(),
                       TextButton.icon(
                         onPressed: _busy ? null : _import,
                         icon: const Icon(Icons.add_photo_alternate_outlined,
                             size: 18),
-                        label: Text(_busy ? '导入中…' : '从相册添加'),
+                        label: Text(_busy ? '导入中…' : '导入'),
                       ),
                     ],
                   ),
                 ),
                 Expanded(
-                  child: items.isEmpty
-                      ? Center(
-                          child: Text(
-                            '还没有贴纸\n点右上角从相册添加，或自动收藏好友发来的贴纸',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: TelegramColors.textSecondary,
-                            ),
-                          ),
-                        )
-                      : GridView.builder(
+                  child: _tab == 0
+                      ? GridView.builder(
                           padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
                           gridDelegate:
                               const SliverGridDelegateWithFixedCrossAxisCount(
@@ -131,25 +151,76 @@ class _StickerPanelState extends State<StickerPanel> {
                             mainAxisSpacing: 6,
                             crossAxisSpacing: 6,
                           ),
-                          itemCount: items.length,
+                          itemCount: kBuiltinLottieEmojis.length,
                           itemBuilder: (context, index) {
-                            final item = items[index];
-                            final path = item.path!;
-                            return InkWell(
-                              borderRadius: BorderRadius.circular(10),
-                              onTap: () => widget.onSelected(item),
-                              onLongPress: () => _confirmDelete(item),
-                              child: Padding(
-                                padding: const EdgeInsets.all(6),
-                                child: Image.file(
-                                  File(path),
-                                  fit: BoxFit.contain,
-                                  cacheWidth: 256,
+                            final emoji = kBuiltinLottieEmojis[index];
+                            return Tooltip(
+                              message: emoji.label,
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () =>
+                                    widget.onSelectedBuiltinLottie?.call(emoji),
+                                child: Center(
+                                  child: ViewportLottie.asset(
+                                    emoji.assetPath,
+                                    size: 54,
+                                    playOnlyOnHover: true,
+                                  ),
                                 ),
                               ),
                             );
                           },
-                        ),
+                        )
+                      : items.isEmpty
+                          ? Center(
+                              child: Text(
+                                '还没有自定义贴纸\n支持导入 PNG / JPG / WebP / GIF / Lottie(.tgs/.json)',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: TelegramColors.textSecondary,
+                                ),
+                              ),
+                            )
+                          : GridView.builder(
+                              padding:
+                                  const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                              gridDelegate:
+                                  const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 4,
+                                mainAxisSpacing: 6,
+                                crossAxisSpacing: 6,
+                              ),
+                              itemCount: items.length,
+                              itemBuilder: (context, index) {
+                                final item = items[index];
+                                final path = item.path!;
+                                final isLottie =
+                                    item.mime == 'application/x-tgsticker' ||
+                                        isLottieFileName(path);
+                                return InkWell(
+                                  borderRadius: BorderRadius.circular(10),
+                                  onTap: () => widget.onSelected(item),
+                                  onLongPress: () => _confirmDelete(item),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(6),
+                                    child: isLottie
+                                        ? Center(
+                                            child: ViewportLottie.file(
+                                              path,
+                                              size: 54,
+                                              playOnlyOnHover: true,
+                                            ),
+                                          )
+                                        : Image.file(
+                                            File(path),
+                                            fit: BoxFit.contain,
+                                            cacheWidth: 256,
+                                          ),
+                                  ),
+                                );
+                              },
+                            ),
                 ),
               ],
             ),

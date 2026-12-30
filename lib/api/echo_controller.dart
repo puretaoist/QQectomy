@@ -16,6 +16,7 @@ import '../ffi/cmd.dart';
 import '../ffi/echo_core_client.dart';
 import 'avatar_processor.dart';
 import 'echo_models.dart';
+import 'lottie_catalog.dart';
 
 part 'controller_accounts.dart';
 part 'controller_events.dart';
@@ -71,6 +72,9 @@ class PickedFileInfo {
 }
 
 String stickerPreviewText(String? body, String? attachmentName) {
+  if (parseBuiltinLottieBody(body) != null) {
+    return '[动态表情]';
+  }
   if (isStickerFileName(attachmentName)) {
     return (body != null && body.isNotEmpty) ? '[表情] $body' : '[表情]';
   }

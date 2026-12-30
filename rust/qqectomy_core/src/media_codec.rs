@@ -5,6 +5,9 @@
 //!   不透明真人配字走 JPEG Q90→Q85，原生合规静态 WebP 直接直通
 //! - 普通聊天图片策略：默认最长边 1280px、目标 ≤ 150 KiB（不透明走 JPEG Q82），支持原图直发跳过重编码
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -13,7 +16,10 @@ use image::{
     DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat,
     ImageReader,
 };
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
+
+pub const LOTTIE_STICKER_MIME: &str = "application/x-tgsticker";
+const LOTTIE_MAX_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 
 pub const STICKER_TARGET_BYTES: usize = 96 * 1024;
 pub const STICKER_MAX_BYTES: usize = 512 * 1024;
@@ -70,10 +76,88 @@ pub fn inspect_webp(bytes: &[u8]) -> (bool, bool, bool) {
     (true, animated, has_exif)
 }
 
-/// 校验接收/导入的贴纸媒体（兼容 PNG / JPEG / WebP / GIF），返回 `(ext, mime, width, height)`。
+/// 检测是否为 Gzip 数据流（`.tgs` 即 Gzip 压缩的 Lottie JSON）。
+pub fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B
+}
+
+fn validate_lottie_json(json_bytes: &[u8]) -> Result<(u32, u32), String> {
+    if json_bytes.is_empty() || json_bytes.len() > LOTTIE_MAX_UNCOMPRESSED_BYTES {
+        return Err("Lottie 动效 JSON 为空或超过 2 MiB 安全上限".to_owned());
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(json_bytes).map_err(|_| "无效的 Lottie JSON 格式".to_owned())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Lottie 顶层必须是 JSON 对象".to_owned());
+    };
+    let has_layers = obj
+        .get("layers")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    let fr = obj.get("fr").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let ip = obj.get("ip").and_then(|v| v.as_f64());
+    let op = obj.get("op").and_then(|v| v.as_f64());
+    if !has_layers || !(fr > 0.0 && fr <= 120.0) || !matches!((ip, op), (Some(a), Some(b)) if b > a)
+    {
+        return Err("Lottie JSON 缺少有效动画参数（layers/fr/ip/op）".to_owned());
+    }
+    let w = obj
+        .get("w")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.round() as u32)
+        .unwrap_or(512);
+    let h = obj
+        .get("h")
+        .and_then(|v| v.as_f64())
+        .map(|v| v.round() as u32)
+        .unwrap_or(512);
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return Err("Lottie 画布尺寸超出 1..2048 安全范围".to_owned());
+    }
+    Ok((w, h))
+}
+
+fn decode_and_validate_tgs(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if !is_gzip(bytes) || bytes.len() > STICKER_MAX_BYTES {
+        return Err("TGS 动效文件无效或超过 512 KiB 上限".to_owned());
+    }
+    let mut decoder = GzDecoder::new(Cursor::new(bytes));
+    let mut decompressed = Vec::new();
+    let limit = (LOTTIE_MAX_UNCOMPRESSED_BYTES + 1) as u64;
+    decoder
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut decompressed)
+        .map_err(|_| "TGS Gzip 解压失败".to_owned())?;
+    if decompressed.len() > LOTTIE_MAX_UNCOMPRESSED_BYTES {
+        return Err("TGS 解压后超过 2 MiB 安全上限，已拒绝".to_owned());
+    }
+    validate_lottie_json(&decompressed)
+}
+
+fn compress_lottie_json_to_tgs(json_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let _ = validate_lottie_json(json_bytes)?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(json_bytes)
+        .map_err(|e| format!("Lottie Gzip 压缩失败: {e}"))?;
+    let gz = encoder
+        .finish()
+        .map_err(|e| format!("Lottie Gzip 收尾失败: {e}"))?;
+    if gz.is_empty() || gz.len() > STICKER_MAX_BYTES {
+        return Err("Lottie 动效 Gzip 压缩后超过 512 KiB 上限".to_owned());
+    }
+    Ok(gz)
+}
+
+/// 校验接收/导入的贴纸媒体（兼容 PNG / JPEG / WebP / GIF / Gzip Lottie `.tgs`），返回 `(ext, mime, width, height)`。
 pub fn validate_sticker_media(bytes: &[u8]) -> Result<(&'static str, &'static str, u32, u32), String> {
     if bytes.is_empty() || bytes.len() > STICKER_MAX_BYTES {
         return Err("贴纸文件为空或超过 512 KiB 上限".to_owned());
+    }
+    if is_gzip(bytes) {
+        let (w, h) = decode_and_validate_tgs(bytes)?;
+        return Ok(("tgs", LOTTIE_STICKER_MIME, w, h));
     }
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -180,6 +264,28 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
 pub fn prepare_sticker_media(raw: &[u8]) -> Result<PreparedMedia, String> {
     if raw.is_empty() || raw.len() > 48 * 1024 * 1024 {
         return Err("贴纸源图为空或超过 48MB 上限".to_owned());
+    }
+    // 0. Lottie 动态表情（`.tgs` Gzip 直通；原始 `.json` 自动 Gzip 压为 `.tgs` 存储）
+    if is_gzip(raw) {
+        let _ = decode_and_validate_tgs(raw)?;
+        return Ok(PreparedMedia {
+            bytes: raw.to_vec(),
+            ext: "tgs",
+            mime: LOTTIE_STICKER_MIME,
+        });
+    }
+    if raw
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .copied()
+        == Some(b'{')
+    {
+        let gz = compress_lottie_json_to_tgs(raw)?;
+        return Ok(PreparedMedia {
+            bytes: gz,
+            ext: "tgs",
+            mime: LOTTIE_STICKER_MIME,
+        });
     }
     // 1. 动图 GIF 直通
     if is_gif(raw) {
@@ -429,5 +535,28 @@ mod tests {
         fake.extend_from_slice(&[0u8; 6]);
         let (is_w, is_anim, has_exif) = inspect_webp(&fake);
         assert!(is_w && is_anim && !has_exif);
+    }
+
+    #[test]
+    fn lottie_json_compresses_to_tgs_and_passes_validation() {
+        let sample = br#"{"v":"5.7.4","fr":60,"ip":0,"op":60,"w":512,"h":512,"layers":[{"ty":4,"nm":"dot"}]}"#;
+        let prepared = prepare_sticker_media(sample).unwrap();
+        assert_eq!(prepared.ext, "tgs");
+        assert_eq!(prepared.mime, LOTTIE_STICKER_MIME);
+        assert!(is_gzip(&prepared.bytes));
+        let (ext, mime, w, h) = validate_sticker_media(&prepared.bytes).unwrap();
+        assert_eq!(ext, "tgs");
+        assert_eq!(mime, LOTTIE_STICKER_MIME);
+        assert_eq!((w, h), (512, 512));
+    }
+
+    #[test]
+    fn gzip_bomb_tgs_is_rejected() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        // 3 MiB 全零 JSON 填充（压缩后仅 ~3 KiB，解压后超过 2 MiB 安全上限）
+        enc.write_all(&vec![b' '; 3 * 1024 * 1024]).unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(bomb.len() < 32 * 1024);
+        assert!(validate_sticker_media(&bomb).is_err());
     }
 }

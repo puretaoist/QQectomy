@@ -1,7 +1,7 @@
 name: qqectomy
 description: "QQectomy — Serverless lightweight IM (Flutter + Rust: Nostr primary + Email/QQ Mail fallback)."
 publish_to: 'none'
-version: 0.1.18+19
+version: 0.1.19+20
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -19,8 +19,9 @@ dependencies:
   media_kit_libs_video: ^1.0.7
   record: ^7.2.0
   file_selector: ^1.1.0
-  url_launcher: ^6.3.3
+  url_launcher: ^6.3.1
   open_filex: ^5.0.0
+  lottie: ^3.3.1
 
 dev_dependencies:
   flutter_test:
@@ -29,3 +30,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/lottie/

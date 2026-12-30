@@ -226,7 +226,7 @@ pub fn is_sticker_attachment_name(name: &str) -> bool {
         && sha
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+        && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "tgs")
 }
 
 pub fn sticker_ext_for_mime(mime: &str) -> &'static str {
@@ -234,6 +234,7 @@ pub fn sticker_ext_for_mime(mime: &str) -> &'static str {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
+        "application/x-tgsticker" => "tgs",
         _ => "png",
     }
 }

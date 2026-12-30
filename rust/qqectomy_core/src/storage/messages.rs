@@ -44,13 +44,16 @@ impl Storage {
         if changed == 0 {
             return Ok(false);
         }
-        if !msg.body.is_empty() {
+        let is_builtin_lottie = msg.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:");
+        if !msg.body.is_empty() && !is_builtin_lottie {
             let _ = self.conn.execute(
                 "INSERT INTO messages_fts(msg_id, conversation_id, body) VALUES(?1, ?2, ?3)",
                 params![msg.id, msg.conversation_id, msg.body],
             );
         }
-        let preview = if !msg.body.is_empty() {
+        let preview = if is_builtin_lottie {
+            "[动态表情]".to_string()
+        } else if !msg.body.is_empty() {
             msg.body.chars().take(80).collect::<String>()
         } else if let Some(ref name) = msg.attachment_name {
             if is_sticker_attachment_name(name) {

@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../../api/lottie_catalog.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
@@ -396,6 +397,26 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       await ref.read(echoControllerProvider).sendSticker(
             conversationId: widget.conversationId,
             sticker: item,
+          );
+      _jumpToLatest();
+    } on Object catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('$e')));
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _sendBuiltinLottie(BuiltinLottieEmoji emoji) async {
+    if (_sending) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      _sending = true;
+      _showStickers = false;
+    });
+    try {
+      await ref.read(echoControllerProvider).sendBuiltinLottie(
+            conversationId: widget.conversationId,
+            emoji: emoji,
           );
       _jumpToLatest();
     } on Object catch (e) {
@@ -901,6 +922,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                               child: StickerPanel(
                                 controller: ctrl,
                                 onSelected: _sendStickerItem,
+                                onSelectedBuiltinLottie: _sendBuiltinLottie,
                               ),
                             ),
                         ],
