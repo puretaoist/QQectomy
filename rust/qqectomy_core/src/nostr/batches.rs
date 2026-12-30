@@ -1,11 +1,85 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Mutex;
 use tokio::sync::Notify;
 
-pub(super) type Completion = Box<dyn FnOnce(Result<(), String>) + Send>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayFailureKind {
+    /// 中继明确拒收（如 blocked/invalid/pow/restricted），消息确定未投递成功
+    DefinitiveReject,
+    /// 限流/临时错误/断线/超时/取消，消息可能已送达，禁止自动补发邮箱造成重复
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayFailure {
+    pub relay: String,
+    pub kind: RelayFailureKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishError {
+    /// 发布前即无已连接中继（明确未投递，允许降级邮箱）
+    NoConnectedRelay,
+    /// 所有候选均明确拒收（明确未投递，允许自动降级邮箱）
+    AllRelaysRejected {
+        message: String,
+        details: Vec<RelayFailure>,
+    },
+    /// 存在超时/断线/限流/队列满等不确定结果（消息可能已送达，禁止自动补发邮箱）
+    Unconfirmed {
+        message: String,
+        details: Vec<RelayFailure>,
+    },
+    /// 发送前编码/内部中断等失败
+    Failed { message: String },
+}
+
+impl PublishError {
+    pub fn can_fallback_to_email(&self) -> bool {
+        matches!(self, Self::NoConnectedRelay | Self::AllRelaysRejected { .. })
+    }
+
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(self, Self::Unconfirmed { .. })
+    }
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoConnectedRelay => f.write_str("Nostr 发布前无可用中继"),
+            Self::AllRelaysRejected { message, .. }
+            | Self::Unconfirmed { message, .. }
+            | Self::Failed { message } => f.write_str(message),
+        }
+    }
+}
+
+pub(super) type Completion = Box<dyn FnOnce(Result<(), PublishError>) + Send>;
+
+fn summarize_failures(details: &[RelayFailure]) -> String {
+    let mut parts = Vec::new();
+    for item in details.iter().take(3) {
+        let entry = format!("{}({})", item.relay, item.message);
+        if !parts.contains(&entry) {
+            parts.push(entry);
+        }
+    }
+    if details.len() > 3 {
+        parts.push(format!("等 {} 个中继", details.len()));
+    }
+    if parts.is_empty() {
+        "部分接收者的中继投递未确认".to_owned()
+    } else {
+        format!("部分接收者的中继投递未确认：{}", parts.join("；"))
+    }
+}
 
 struct State {
     remaining: HashMap<String, HashSet<String>>,
+    failures: HashMap<String, Vec<RelayFailure>>,
     completion: Option<Completion>,
 }
 
@@ -26,13 +100,19 @@ impl Batch {
                     .into_iter()
                     .map(|id| (id, relays.iter().cloned().collect()))
                     .collect(),
+                failures: HashMap::new(),
                 completion: Some(completion),
             }),
             done: Notify::new(),
         }
     }
 
-    pub fn record(&self, relay: &str, id: &str, result: Result<(), String>) {
+    pub fn record(
+        &self,
+        relay: &str,
+        id: &str,
+        result: Result<(), (RelayFailureKind, String)>,
+    ) {
         let finished = {
             let mut state = self.state.lock().unwrap();
             let Some(relays) = state.remaining.get_mut(id) else {
@@ -44,11 +124,37 @@ impl Batch {
             let outcome = match result {
                 Ok(()) => {
                     state.remaining.remove(id);
+                    state.failures.remove(id);
                     state.remaining.is_empty().then_some(Ok(()))
                 }
-                Err(reason) => relays
-                    .is_empty()
-                    .then_some(Err(format!("部分接收者的中继投递未确认：{reason}"))),
+                Err((kind, reason)) => {
+                    let all_tried = relays.is_empty();
+                    state
+                        .failures
+                        .entry(id.to_owned())
+                        .or_default()
+                        .push(RelayFailure {
+                            relay: relay.to_owned(),
+                            kind,
+                            message: reason,
+                        });
+                    if all_tried {
+                        let details = state.failures.remove(id).unwrap_or_default();
+                        let message = summarize_failures(&details);
+                        let all_definitive = !details.is_empty()
+                            && details
+                                .iter()
+                                .all(|item| item.kind == RelayFailureKind::DefinitiveReject);
+                        let err = if all_definitive {
+                            PublishError::AllRelaysRejected { message, details }
+                        } else {
+                            PublishError::Unconfirmed { message, details }
+                        };
+                        Some(Err(err))
+                    } else {
+                        None
+                    }
+                }
             };
             outcome.and_then(|outcome| state.completion.take().map(|callback| (callback, outcome)))
         };
@@ -59,9 +165,21 @@ impl Batch {
     }
 
     pub fn cancel(&self, reason: &str) {
-        let callback = self.state.lock().unwrap().completion.take();
+        let (callback, details) = {
+            let mut state = self.state.lock().unwrap();
+            let details: Vec<RelayFailure> = state
+                .failures
+                .values()
+                .flatten()
+                .cloned()
+                .collect();
+            (state.completion.take(), details)
+        };
         if let Some(callback) = callback {
-            callback(Err(reason.to_owned()));
+            callback(Err(PublishError::Unconfirmed {
+                message: reason.to_owned(),
+                details,
+            }));
             self.done.notify_one();
         }
     }
@@ -87,18 +205,26 @@ mod tests {
         );
         batch.record("relay-a", "self", Ok(()));
         batch.record("unknown", "recipient-a", Ok(()));
-        batch.record("relay-a", "recipient-a", Err("blocked".into()));
+        batch.record(
+            "relay-a",
+            "recipient-a",
+            Err((RelayFailureKind::DefinitiveReject, "blocked".into())),
+        );
         assert!(results.lock().unwrap().is_empty());
         batch.record("relay-b", "recipient-a", Ok(()));
         assert!(results.lock().unwrap().is_empty());
         batch.record("relay-a", "recipient-b", Ok(()));
-        batch.record("relay-b", "recipient-b", Err("late failure".into()));
+        batch.record(
+            "relay-b",
+            "recipient-b",
+            Err((RelayFailureKind::Ambiguous, "late failure".into())),
+        );
         batch.cancel("late timeout");
         assert_eq!(*results.lock().unwrap(), vec![Ok(())]);
     }
 
     #[test]
-    fn all_relays_failing_or_batch_timeout_completes_once() {
+    fn mixed_relay_failures_aggregate_and_block_unsafe_email_fallback() {
         let results = Arc::new(Mutex::new(Vec::new()));
         let output = results.clone();
         let batch = Batch::new(
@@ -106,22 +232,43 @@ mod tests {
             &["a".into(), "b".into()],
             Box::new(move |result| output.lock().unwrap().push(result)),
         );
-        batch.record("a", "peer", Err("rejected".into()));
-        assert!(results.lock().unwrap().is_empty());
-        batch.record("b", "peer", Err("timeout".into()));
-        batch.record("b", "peer", Ok(()));
-        batch.cancel("shutdown");
-        assert_eq!(results.lock().unwrap().len(), 1);
-        assert!(results.lock().unwrap()[0].is_err());
-        let timed_out = results.clone();
-        let batch = Batch::new(
-            ["pending".into()],
-            &["offline".into()],
-            Box::new(move |result| timed_out.lock().unwrap().push(result)),
+        // 第一个中继超时（不确定），第二个中继明确拒收 → 整体必须判 Unconfirmed，禁止自动补发邮箱
+        batch.record(
+            "a",
+            "peer",
+            Err((RelayFailureKind::Ambiguous, "timeout".into())),
         );
-        batch.cancel("中继确认超时，消息可能已送达");
-        batch.record("offline", "pending", Ok(()));
-        assert_eq!(results.lock().unwrap().len(), 2);
-        assert!(results.lock().unwrap()[1].is_err());
+        assert!(results.lock().unwrap().is_empty());
+        batch.record(
+            "b",
+            "peer",
+            Err((RelayFailureKind::DefinitiveReject, "blocked".into())),
+        );
+        let err = results.lock().unwrap()[0].as_ref().unwrap_err().clone();
+        assert!(err.is_unconfirmed());
+        assert!(!err.can_fallback_to_email());
+        assert!(err.to_string().contains("a(timeout)"));
+        assert!(err.to_string().contains("b(blocked)"));
+
+        // 全部中继都明确拒收 → AllRelaysRejected，允许自动降级邮箱
+        let rejected = results.clone();
+        let batch2 = Batch::new(
+            ["peer".into()],
+            &["a".into(), "b".into()],
+            Box::new(move |result| rejected.lock().unwrap().push(result)),
+        );
+        batch2.record(
+            "a",
+            "peer",
+            Err((RelayFailureKind::DefinitiveReject, "blocked".into())),
+        );
+        batch2.record(
+            "b",
+            "peer",
+            Err((RelayFailureKind::DefinitiveReject, "invalid".into())),
+        );
+        let err2 = results.lock().unwrap()[1].as_ref().unwrap_err().clone();
+        assert!(err2.can_fallback_to_email());
+        assert!(!err2.is_unconfirmed());
     }
 }

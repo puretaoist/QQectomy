@@ -37,7 +37,12 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: rust/qqectomy_core
-        run: cargo test --locked || cargo test
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo test --locked
+          else
+            cargo test
+          fi
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2

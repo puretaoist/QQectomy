@@ -118,14 +118,24 @@ impl EchoEngine {
         let (cfg, strict_privacy, blocked_by_proxy, block_reason, media_dir) =
             self.load_p2p_config();
         let my_keys = self.keys.guard().clone();
+        let expected_pk = my_keys.pubkey_hex();
         let events_st = self.events.clone();
+        let keys_st = self.keys.clone();
+        let pk_st = expected_pk.clone();
         let on_status: Arc<dyn Fn(P2pStatus) + Send + Sync> = Arc::new(move |mut status| {
+            if keys_st.guard().pubkey_hex() != pk_st {
+                return;
+            }
             status.strict_proxy_privacy = strict_privacy;
             Self::push_event(&events_st, CoreEvent::P2pStatusChanged { status });
         });
         let events_pg = self.events.clone();
+        let keys_pg = self.keys.clone();
         let on_progress: Arc<dyn Fn(P2pTransferProgress) + Send + Sync> =
             Arc::new(move |progress| {
+                if keys_pg.guard().pubkey_hex() != expected_pk {
+                    return;
+                }
                 Self::push_event(&events_pg, CoreEvent::P2pTransferProgress { progress });
             });
         let node = P2pNode::spawn(
@@ -149,19 +159,31 @@ impl EchoEngine {
         if let Some(old) = guard.take() {
             old.shutdown();
         }
-        let (relays, proxy_url) = {
+        let (relays, proxy_url, initial_sync_cursor, expected_media) = {
             let st = self.storage.guard();
             (
                 st.list_relays().unwrap_or_default(),
                 st.get_meta("nostr_proxy").ok().flatten(),
+                st.get_meta("nostr_last_sync_ts")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<i64>().ok()),
+                st.media_dir().to_path_buf(),
             )
         };
         let my_keys = self.keys.guard().clone();
+        let expected_pk = my_keys.pubkey_hex();
         let events = self.events.clone();
         let storage = self.storage.clone();
+        let keys_st = self.keys.clone();
+        let pk_st = expected_pk.clone();
+        let media_st = expected_media.clone();
         let wakeup = self.outbox_wakeup.clone();
         let prev_connected = Arc::new(Mutex::new(HashSet::<String>::new()));
         let on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync> = Arc::new(move |list| {
+            if keys_st.guard().pubkey_hex() != pk_st {
+                return;
+            }
             let mut newly_connected = false;
             {
                 let mut prev = prev_connected.guard();
@@ -176,18 +198,43 @@ impl EchoEngine {
                 *prev = current;
             }
             if newly_connected {
-                let _ = storage.guard().expedite_outbox(now_unix_secs());
+                let st = storage.guard();
+                if st.media_dir() == media_st.as_path() {
+                    let _ = st.expedite_outbox(now_unix_secs());
+                }
                 wakeup.notify_one();
             }
             Self::push_event(&events, CoreEvent::RelayStatusChanged { relays: list });
+        });
+        let storage_cur = self.storage.clone();
+        let keys_cur = self.keys.clone();
+        let on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync> = Arc::new(move |ts| {
+            if ts <= 0 || keys_cur.guard().pubkey_hex() != expected_pk {
+                return;
+            }
+            let st = storage_cur.guard();
+            if st.media_dir() != expected_media.as_path() {
+                return;
+            }
+            let prev = st
+                .get_meta("nostr_last_sync_ts")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            if ts > prev {
+                let _ = st.set_meta("nostr_last_sync_ts", &ts.to_string());
+            }
         });
         let pool = NostrPool::spawn(
             self.rt.handle(),
             my_keys,
             relays,
             proxy_url,
+            initial_sync_cursor,
             self.incoming_nostr_tx.clone(),
             on_status,
+            on_sync_cursor,
         );
         *guard = Some(pool);
     }

@@ -5,10 +5,12 @@ use crate::models::{
     ContentDescriptor, Conversation, ConversationKind, CoreEvent, EmailConfig, Message,
     MessageStatus, RoutePreference, TransportKind,
 };
-use crate::nostr::{build_nip17_gift_wraps_ext, now_unix_secs, NostrEvent, NostrPool};
+use crate::nostr::{
+    build_nip17_gift_wraps_ext, now_unix_secs, NostrError, NostrEvent, NostrPool, PublishError,
+};
 use crate::p2p::{
     infer_mime_type, NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, P2pChatText,
-    P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES,
+    P2pError, P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES,
     NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
 };
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
@@ -141,7 +143,7 @@ pub(super) fn publish_control_tracked(
                 &wraps,
                 Box::new(move |result| {
                     if let Some(cb) = pending.guard().take() {
-                        cb(result);
+                        cb(result.map_err(|err| err.to_string()));
                     }
                 }),
             )
@@ -611,22 +613,29 @@ impl SendContext {
     }
 }
 
-const NO_RELAY_BEFORE_SEND: &str = "Nostr 发布前无可用中继";
-
-fn can_retry_by_email(error: &str) -> bool {
-    error == NO_RELAY_BEFORE_SEND
-        || (error.starts_with("部分接收者的中继投递未确认：中继拒收")
-            && !error.contains("rate-limited")
-            && !error.contains("error:"))
-}
-
 #[test]
-fn email_fallback_requires_definite_non_delivery() {
-    assert!(can_retry_by_email(NO_RELAY_BEFORE_SEND));
-    assert!(can_retry_by_email("部分接收者的中继投递未确认：中继拒收 — blocked"));
-    assert!(!can_retry_by_email("部分接收者的中继投递未确认：中继拒收 — rate-limited"));
-    assert!(!can_retry_by_email("中继确认超时，消息可能已送达"));
-    assert!(!can_retry_by_email("Nostr 发布任务中断"));
+fn email_fallback_uses_structured_publish_error() {
+    use crate::nostr::{RelayFailure, RelayFailureKind};
+    assert!(PublishError::NoConnectedRelay.can_fallback_to_email());
+    assert!(PublishError::AllRelaysRejected {
+        message: "rejected".into(),
+        details: vec![RelayFailure {
+            relay: "wss://a".into(),
+            kind: RelayFailureKind::DefinitiveReject,
+            message: "blocked".into(),
+        }],
+    }
+    .can_fallback_to_email());
+    let unconfirmed = PublishError::Unconfirmed {
+        message: "timeout".into(),
+        details: vec![],
+    };
+    assert!(!unconfirmed.can_fallback_to_email());
+    assert!(unconfirmed.is_unconfirmed());
+    assert!(!PublishError::Failed {
+        message: "interrupted".into()
+    }
+    .can_fallback_to_email());
 }
 
 impl Delivery {
@@ -722,22 +731,22 @@ impl Delivery {
         match self.publish_nostr_once().await {
             Ok(()) => self.finish(TransportKind::Nostr, Ok(()), reason.as_deref()),
             Err(error) => {
-                // 连接池停止、超时或重试后无回执都属于“可能已送达”，不能自动补邮箱造成重复。
-                // 发布前就没有中继或明确被拒收时才允许自动补发。
-                let definitive = can_retry_by_email(&error);
-                if !definitive {
-                    let status = if error.contains("超时") || error.contains("未收到") {
+                // 连接池停止、超时、断线或限流都属于“可能已送达”，禁止自动补邮箱造成重复。
+                // 仅发布前无可用中继或全部中继明确永久拒收时才允许自动降级邮箱。
+                if !error.can_fallback_to_email() {
+                    let status = if error.is_unconfirmed() {
                         MessageStatus::Unconfirmed
                     } else {
                         MessageStatus::Failed
                     };
+                    let err_text = error.to_string();
                     let store = self.storage.guard();
                     if store.media_dir() == self.account_media.as_path() {
                         if let Ok(Some(updated)) = store.update_message_status(
                             &self.message_id,
                             status,
                             TransportKind::Nostr,
-                            Some(&error),
+                            Some(&err_text),
                             reason.as_deref(),
                         ) {
                             EchoEngine::push_event(
@@ -778,27 +787,39 @@ impl Delivery {
         }
     }
 
-    async fn publish_nostr_once(&self) -> Result<(), String> {
-        let wraps = self.message_wraps()?;
+    async fn publish_nostr_once(&self) -> Result<(), PublishError> {
+        let wraps = self
+            .message_wraps()
+            .map_err(|message| PublishError::Failed { message })?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let guard = self.nostr_pool.guard();
             let pool = guard
                 .as_ref()
                 .filter(|pool| pool.connected_count() > 0)
-                .ok_or_else(|| NO_RELAY_BEFORE_SEND.to_owned())?;
+                .ok_or(PublishError::NoConnectedRelay)?;
             pool.publish_message_events(
                 &wraps,
                 Box::new(move |result| {
                     let _ = tx.send(result);
                 }),
             )
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| match err {
+                NostrError::NoConnectedRelay => PublishError::NoConnectedRelay,
+                other => PublishError::Failed {
+                    message: other.to_string(),
+                },
+            })?;
         }
         tokio::time::timeout(Duration::from_secs(35), rx)
             .await
-            .map_err(|_| "中继确认超时".to_owned())?
-            .map_err(|_| "Nostr 发布任务中断".to_owned())?
+            .map_err(|_| PublishError::Unconfirmed {
+                message: "中继确认超时，消息可能已送达".to_owned(),
+                details: Vec::new(),
+            })?
+            .map_err(|_| PublishError::Failed {
+                message: "Nostr 发布任务中断".to_owned(),
+            })?
     }
 
     fn insert(&self, message: &Message, retry: bool) -> Result<(), String> {
@@ -847,6 +868,21 @@ impl Delivery {
         .map_err(|err| err.to_string())
     }
 
+    fn rumor_overhead_bytes(&self) -> usize {
+        // NostrRumor JSON 固定骨架 + 全部接收者 p 标签 + 群标签 + echo-mid 标签的保守字节估算
+        let mut overhead = 280usize;
+        overhead += self.nostr_recipients.len().saturating_mul(78);
+        if let Some(gid) = self.group_id() {
+            overhead += 24 + gid.len();
+        }
+        if let Some(title) = self.group_title() {
+            let escaped = serde_json::to_string(title).map(|s| s.len()).unwrap_or(title.len());
+            overhead += 24 + escaped;
+        }
+        overhead += 24 + self.message_id.len();
+        overhead
+    }
+
     fn message_wraps(&self) -> Result<Vec<NostrEvent>, String> {
         let Some((descriptor, bytes, _)) = &self.attachment else {
             return self.wraps(&self.body, true);
@@ -854,7 +890,13 @@ impl Delivery {
         if !self.plan.inline_nostr_media {
             return Err("大附件禁止经 Nostr 传输".to_string());
         }
-        let payloads = encode_small_media_payloads(&self.message_id, &self.body, descriptor, bytes)?;
+        let payloads = encode_small_media_payloads_with_overhead(
+            &self.message_id,
+            &self.body,
+            descriptor,
+            bytes,
+            self.rumor_overhead_bytes(),
+        )?;
         let mut all_wraps = Vec::new();
         for payload in payloads {
             all_wraps.extend(self.wraps(&payload, true)?);
@@ -904,7 +946,7 @@ impl Delivery {
                     Box::new(move |result| {
                         let callback = pending.guard().take();
                         if let Some(callback) = callback {
-                            callback(result);
+                            callback(result.map_err(|err| err.to_string()));
                         }
                     }),
                 )
@@ -947,12 +989,22 @@ impl Delivery {
         if self.plan.primary == TransportKind::P2p {
             let result = match node {
                 Some(node) => self.send_to_peers(&node).await,
-                None => Err("P2P 模块未就绪".into()),
+                None => Err(P2pError::Disabled),
             };
+            if matches!(result, Err(P2pError::Cancelled)) {
+                drop(peers);
+                drop(mail);
+                self.finish(
+                    TransportKind::P2p,
+                    Err(P2pError::Cancelled.to_string()),
+                    Some("传输已取消"),
+                );
+                return;
+            }
             if result.is_err() && self.plan.fallback == Some(TransportKind::Nostr) {
                 self.queue_nostr(peers);
             } else {
-                peers(result);
+                peers(result.map_err(|err| err.to_string()));
             }
         } else {
             self.queue_nostr(peers);
@@ -960,56 +1012,80 @@ impl Delivery {
         self.send_email_fallback(reason, false, Some(mail)).await;
     }
 
-    async fn send_to_peers(&self, node: &P2pNode) -> Result<(), String> {
-        let mut failure = None;
+    async fn send_to_peers(&self, node: &P2pNode) -> Result<(), P2pError> {
+        // 群成员较多时使用最多 3 路有界并发，避免单个离线成员串行拖慢整个群发送
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut futs = Vec::with_capacity(self.nostr_recipients.len());
         for peer in &self.nostr_recipients {
-            let result = if let Some((descriptor, _, path)) = &self.attachment {
-                let offer = P2pFileOffer {
-                    transfer_id: format!("{}:{}", self.message_id, &peer[..8.min(peer.len())]),
-                    message_id: self.message_id.clone(),
-                    conversation_id: self.conversation.id.clone(),
-                    group_id: self.group_id().map(str::to_owned),
-                    group_title: self.group_title().map(str::to_owned),
-                    body: self.body.clone(),
-                    created_at: self.now,
-                    descriptor: descriptor.clone(),
-                };
-                // 有 Nostr 小内容降级的小图/贴纸最多等 4s P2P 建连，大文件保留 10s 建连预算
-                let p2p_timeout = if self.plan.inline_nostr_media {
-                    Duration::from_secs(4)
+            let sem = sem.clone();
+            let peer = peer.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.map_err(|_| P2pError::Cancelled)?;
+                if let Some((descriptor, _, path)) = &self.attachment {
+                    let offer = P2pFileOffer {
+                        transfer_id: format!(
+                            "{}:{}",
+                            self.message_id,
+                            &peer[..8.min(peer.len())]
+                        ),
+                        message_id: self.message_id.clone(),
+                        conversation_id: self.conversation.id.clone(),
+                        group_id: self.group_id().map(str::to_owned),
+                        group_title: self.group_title().map(str::to_owned),
+                        body: self.body.clone(),
+                        created_at: self.now,
+                        descriptor: descriptor.clone(),
+                    };
+                    // 有 Nostr 小内容降级的小图/贴纸最多等 4s P2P 建连，大文件保留 10s 建连预算
+                    let p2p_timeout = if self.plan.inline_nostr_media {
+                        Duration::from_secs(4)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    node.send_file(peer, offer, path.clone(), p2p_timeout).await
                 } else {
-                    Duration::from_secs(10)
-                };
-                node.send_file(peer.clone(), offer, path.clone(), p2p_timeout)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string())
-            } else {
-                let chat = P2pChatText {
-                    message_id: self.message_id.clone(),
-                    conversation_id: self.conversation.id.clone(),
-                    group_id: self.group_id().map(str::to_owned),
-                    group_title: self.group_title().map(str::to_owned),
-                    body: self.body.clone(),
-                    created_at: self.now,
-                };
-                node.send_text(peer.clone(), chat)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| err.to_string())
-            };
-            if let Err(err) = result {
-                failure = Some(err);
+                    let chat = P2pChatText {
+                        message_id: self.message_id.clone(),
+                        conversation_id: self.conversation.id.clone(),
+                        group_id: self.group_id().map(str::to_owned),
+                        group_title: self.group_title().map(str::to_owned),
+                        body: self.body.clone(),
+                        created_at: self.now,
+                    };
+                    node.send_text(peer, chat).await
+                }
+            });
+        }
+        let results = futures_util::future::join_all(futs).await;
+        let mut first_err: Option<P2pError> = None;
+        for res in results {
+            if let Err(err) = res {
+                // 任意一路收到用户主动取消时优先保留 Cancelled，绝不触发自动降级
+                if matches!(err, P2pError::Cancelled) {
+                    return Err(P2pError::Cancelled);
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
-        failure.map_or(Ok(()), Err)
+        first_err.map_or(Ok(()), Err)
     }
 
     async fn send_direct(self, node: Arc<P2pNode>, email_enabled: bool) {
-        let Err(error) = self.send_to_peers(&node).await else {
+        let Err(p2p_err) = self.send_to_peers(&node).await else {
             self.finish(TransportKind::P2p, Ok(()), None);
             return;
         };
+        if matches!(p2p_err, P2pError::Cancelled) {
+            self.finish(
+                TransportKind::P2p,
+                Err(p2p_err.to_string()),
+                Some("传输已取消"),
+            );
+            return;
+        }
+        let error = p2p_err.to_string();
         let has_file = self.attachment.is_some();
         let reason = if has_file {
             format!("P2P 直连失败（{error}），已自动降级")
@@ -1176,18 +1252,45 @@ impl Delivery {
     }
 }
 
+/// NIP-17 双层 NIP-44 加密后外层 Gift Wrap 控制在 16384B 以内所允许的内层 Rumor JSON 字节上限。
+/// 推导：rumor_json <= 7168 -> seal_content = 9648 -> seal_json <= 10240 -> wrap.content = 13744 <= 16384。
+const MAX_SMALL_MEDIA_RUMOR_JSON_BYTES: usize = 7_168;
+const MAX_SMALL_MEDIA_CHUNKS: usize = 32;
+#[cfg(test)]
+const DEFAULT_DM_RUMOR_OVERHEAD_BYTES: usize = 380;
+
+#[cfg(test)]
 pub(super) fn encode_small_media_payloads(
     message_id: &str,
     body: &str,
     descriptor: &ContentDescriptor,
     bytes: &[u8],
 ) -> Result<Vec<String>, String> {
+    encode_small_media_payloads_with_overhead(
+        message_id,
+        body,
+        descriptor,
+        bytes,
+        DEFAULT_DM_RUMOR_OVERHEAD_BYTES,
+    )
+}
+
+pub(super) fn encode_small_media_payloads_with_overhead(
+    message_id: &str,
+    body: &str,
+    descriptor: &ContentDescriptor,
+    bytes: &[u8],
+    rumor_overhead_bytes: usize,
+) -> Result<Vec<String>, String> {
     if bytes.is_empty() {
         return Err("附件内容为空".to_owned());
     }
-    // 极小附件（<= 3KB 且附言较短）保持单事件兼容格式；更大的贴纸/小图自动按 3KB 分片，
-    // 确保每个双层 NIP-44 Gift Wrap 稳控在 16KB 以内，兼容全部公共中继。
-    if bytes.len() <= NOSTR_SMALL_MEDIA_CHUNK_BYTES && body.len() <= 512 {
+    let max_content_json_bytes = MAX_SMALL_MEDIA_RUMOR_JSON_BYTES
+        .saturating_sub(rumor_overhead_bytes)
+        .max(256);
+
+    // 极小附件在满足最终 Rumor JSON 体积预算时保持单事件兼容格式
+    if bytes.len() <= NOSTR_SMALL_MEDIA_CHUNK_BYTES {
         let inline = NostrInlineMedia {
             v: 1,
             message_id: message_id.to_owned(),
@@ -1196,25 +1299,57 @@ pub(super) fn encode_small_media_payloads(
             data_b64: B64.encode(bytes),
         };
         let json = serde_json::to_string(&inline).map_err(|err| err.to_string())?;
-        return Ok(vec![format!("{NOSTR_SMALL_MEDIA_PREFIX}{json}")]);
+        let payload = format!("{NOSTR_SMALL_MEDIA_PREFIX}{json}");
+        let escaped_len = serde_json::to_string(&payload)
+            .map_err(|err| err.to_string())?
+            .len();
+        if escaped_len <= max_content_json_bytes {
+            return Ok(vec![payload]);
+        }
     }
 
-    let first_limit = if body.len() > 2048 {
-        1024
-    } else {
-        NOSTR_SMALL_MEDIA_CHUNK_BYTES
+    // 动态分片：依据每片实际序列化后（含 JSON 转义、附言、群标签）的剩余预算精确计算原始切片大小
+    let calc_raw_budget = |chunk_body: &str| -> Result<usize, String> {
+        let probe = NostrInlineMediaChunk {
+            v: 1,
+            message_id: message_id.to_owned(),
+            body: chunk_body.to_owned(),
+            descriptor: descriptor.clone(),
+            idx: 99,
+            total: 99,
+            data_b64: String::new(),
+        };
+        let probe_json = serde_json::to_string(&probe).map_err(|err| err.to_string())?;
+        let probe_payload = format!("{NOSTR_SMALL_MEDIA_CHUNK_PREFIX}{probe_json}");
+        let probe_escaped_len = serde_json::to_string(&probe_payload)
+            .map_err(|err| err.to_string())?
+            .len();
+        let avail_b64 = max_content_json_bytes.saturating_sub(probe_escaped_len);
+        // Base64 字符不含需 JSON 转义的符号，4 字符承载 3 原始字节
+        let raw_budget = ((avail_b64 / 4) * 3).min(NOSTR_SMALL_MEDIA_CHUNK_BYTES);
+        if raw_budget == 0 {
+            return Err("附言或群成员标签过长，超出 Nostr 分片体积预算".to_owned());
+        }
+        Ok(raw_budget)
     };
+
+    let first_limit = calc_raw_budget(body)?;
+    let next_limit = calc_raw_budget("")?;
+
     let mut slices: Vec<&[u8]> = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
         let lim = if slices.is_empty() {
             first_limit
         } else {
-            NOSTR_SMALL_MEDIA_CHUNK_BYTES
+            next_limit
         };
         let end = (pos + lim).min(bytes.len());
         slices.push(&bytes[pos..end]);
         pos = end;
+    }
+    if slices.len() > MAX_SMALL_MEDIA_CHUNKS {
+        return Err("小内容分片数量超限".to_owned());
     }
     let total = u16::try_from(slices.len()).map_err(|_| "小内容分片数量超限".to_owned())?;
     let mut out = Vec::with_capacity(slices.len());

@@ -3,6 +3,7 @@
 
 mod batches;
 mod receipts;
+pub use self::batches::{PublishError, RelayFailure, RelayFailureKind};
 use self::batches::{Batch, Completion};
 use self::receipts::{Publication, Receipts};
 use crate::crypto::{
@@ -309,8 +310,10 @@ impl NostrPool {
         my_keys: EchoKeyPair,
         relays: Vec<RelayStatus>,
         proxy_url: Option<String>,
+        initial_sync_cursor: Option<i64>,
         incoming_tx: mpsc::UnboundedSender<NostrEvent>,
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
+        on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
     ) -> Self {
         let (publish_tx, _) = broadcast::channel::<Publication>(512);
         let (stop_tx, _) = broadcast::channel::<()>(8);
@@ -324,11 +327,13 @@ impl NostrPool {
                     r.url,
                     my_keys.clone(),
                     proxy_url.clone(),
+                    initial_sync_cursor,
                     publish_tx.subscribe(),
                     stop_tx.subscribe(),
                     incoming_tx.clone(),
                     statuses.clone(),
                     on_status.clone(),
+                    on_sync_cursor.clone(),
                 );
             }
         }
@@ -443,23 +448,197 @@ impl NostrPool {
     }
 }
 
+const NOSTR_LIVE_OVERLAP_SECS: i64 = 172_800;
+const NOSTR_LIVE_LIMIT: usize = 500;
+const NOSTR_HIST_DEFAULT_LOOKBACK_SECS: i64 = 7 * 86_400;
+const NOSTR_HIST_MAX_LOOKBACK_SECS: i64 = 30 * 86_400;
+const NOSTR_HIST_PAGE_LIMIT: usize = 500;
+const NOSTR_HIST_PAGINATE_MIN_EVENTS: usize = 100;
+const NOSTR_HIST_MAX_PAGES: usize = 5;
+
+/// 离线同步窗口与 EOSE 分页器：
+/// - 实时订阅 `echo_live` 覆盖最近 48h（兼容 NIP-59 随机时间戳偏移），上限 500 条；
+/// - 历史补拉 `echo_hist` 基于持久化游标向前回溯（含 48h 重叠窗口，最多回溯 30 天），
+///   当单页接近上限时按最老事件时间戳向前自动翻页（最多 5 页），避免连续多张分片表情包漏收。
+#[derive(Debug, Clone)]
+struct SyncPaginator {
+    live_since: i64,
+    live_eose_seen: bool,
+    live_init_events: usize,
+    live_oldest_ts: Option<i64>,
+    hist_active: bool,
+    hist_since: i64,
+    hist_until: i64,
+    hist_pages_fetched: usize,
+    hist_page_events: usize,
+    hist_oldest_ts: Option<i64>,
+    pending_live_gap_until: Option<i64>,
+}
+
+impl SyncPaginator {
+    fn new(now: i64, cursor: Option<i64>, need_initial_hist: bool) -> Self {
+        let live_since = now.saturating_sub(NOSTR_LIVE_OVERLAP_SECS);
+        let raw_hist_since = match cursor.filter(|&ts| ts > 0) {
+            Some(ts) => ts
+                .saturating_sub(NOSTR_LIVE_OVERLAP_SECS)
+                .max(now.saturating_sub(NOSTR_HIST_MAX_LOOKBACK_SECS)),
+            None => now.saturating_sub(NOSTR_HIST_DEFAULT_LOOKBACK_SECS),
+        };
+        let hist_since = raw_hist_since.min(live_since);
+        let hist_until = live_since.saturating_add(3600).min(now);
+        let hist_active = need_initial_hist && hist_since < live_since;
+        Self {
+            live_since,
+            live_eose_seen: false,
+            live_init_events: 0,
+            live_oldest_ts: None,
+            hist_active,
+            hist_since,
+            hist_until,
+            hist_pages_fetched: 0,
+            hist_page_events: 0,
+            hist_oldest_ts: None,
+            pending_live_gap_until: None,
+        }
+    }
+
+    fn is_fully_synced(&self) -> bool {
+        self.live_eose_seen && !self.hist_active && self.pending_live_gap_until.is_none()
+    }
+
+    fn on_hist_closed(&mut self) {
+        self.hist_active = false;
+        self.pending_live_gap_until = None;
+    }
+
+    fn live_req(&self, my_pubkey: &str) -> String {
+        json!([
+            "REQ",
+            "echo_live",
+            {
+                "kinds": [1059],
+                "#p": [my_pubkey],
+                "since": self.live_since,
+                "limit": NOSTR_LIVE_LIMIT
+            }
+        ])
+        .to_string()
+    }
+
+    fn hist_req(&self, my_pubkey: &str) -> String {
+        json!([
+            "REQ",
+            "echo_hist",
+            {
+                "kinds": [1059],
+                "#p": [my_pubkey],
+                "since": self.hist_since,
+                "until": self.hist_until,
+                "limit": NOSTR_HIST_PAGE_LIMIT
+            }
+        ])
+        .to_string()
+    }
+
+    fn on_event(&mut self, sub_id: &str, created_at: i64) {
+        if sub_id == "echo_live" && !self.live_eose_seen {
+            self.live_init_events = self.live_init_events.saturating_add(1);
+            self.live_oldest_ts = Some(
+                self.live_oldest_ts
+                    .map_or(created_at, |old| old.min(created_at)),
+            );
+        } else if sub_id == "echo_hist" && self.hist_active {
+            self.hist_page_events = self.hist_page_events.saturating_add(1);
+            self.hist_oldest_ts = Some(
+                self.hist_oldest_ts
+                    .map_or(created_at, |old| old.min(created_at)),
+            );
+        }
+    }
+
+    fn on_live_eose(&mut self, my_pubkey: &str) -> Option<String> {
+        if self.live_eose_seen {
+            return None;
+        }
+        self.live_eose_seen = true;
+        if self.live_init_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS
+            && self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES
+        {
+            if let Some(oldest) = self.live_oldest_ts {
+                if oldest > self.live_since {
+                    if self.hist_active {
+                        // 历史补拉尚在进行中，记下 48h 内截断缺口待历史完成后顺延补拉
+                        self.pending_live_gap_until = Some(oldest);
+                    } else {
+                        self.hist_active = true;
+                        self.hist_since = self.hist_since.min(self.live_since);
+                        self.hist_until = oldest;
+                        self.hist_page_events = 0;
+                        self.hist_oldest_ts = None;
+                        return Some(self.hist_req(my_pubkey));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn on_hist_eose(&mut self, my_pubkey: &str) -> (Option<String>, bool) {
+        if !self.hist_active {
+            return (Some(json!(["CLOSE", "echo_hist"]).to_string()), true);
+        }
+        self.hist_pages_fetched = self.hist_pages_fetched.saturating_add(1);
+        if self.hist_page_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS
+            && self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES
+        {
+            if let Some(oldest) = self.hist_oldest_ts {
+                let next_until = if oldest >= self.hist_until {
+                    self.hist_until.saturating_sub(1)
+                } else {
+                    oldest
+                };
+                if next_until > self.hist_since {
+                    self.hist_until = next_until;
+                    self.hist_page_events = 0;
+                    self.hist_oldest_ts = None;
+                    return (Some(self.hist_req(my_pubkey)), false);
+                }
+            }
+        }
+        if let Some(gap_until) = self.pending_live_gap_until.take() {
+            if gap_until > self.live_since && self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES {
+                self.hist_since = self.live_since;
+                self.hist_until = gap_until;
+                self.hist_page_events = 0;
+                self.hist_oldest_ts = None;
+                return (Some(self.hist_req(my_pubkey)), false);
+            }
+        }
+        self.hist_active = false;
+        (Some(json!(["CLOSE", "echo_hist"]).to_string()), true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_relay_worker(
     rt: &tokio::runtime::Handle,
     url: String,
     my_keys: EchoKeyPair,
     proxy_url: Option<String>,
+    initial_sync_cursor: Option<i64>,
     mut publish_rx: broadcast::Receiver<Publication>,
     mut stop_rx: broadcast::Receiver<()>,
     incoming_tx: mpsc::UnboundedSender<NostrEvent>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
+    on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
 ) {
     let my_pubkey = my_keys.pubkey_hex();
     rt.spawn(async move {
         let mut backoff = RelayBackoff::new();
         let mut receipts = Receipts::default();
         let mut did_initial_sync = false;
+        let mut sync_cursor = initial_sync_cursor;
         loop {
             if stop_rx.try_recv().is_ok() {
                 break;
@@ -482,31 +661,20 @@ fn spawn_relay_worker(
                     let mut last_rx = connected_at;
                     let mut ping_sent_at: Option<tokio::time::Instant> = None;
 
-                    // 实时订阅（覆盖 NIP-59 48h 随机时间戳偏移 + 实时推送，重连时不重复拉取 7 天历史）
-                    let build_live_req = || {
-                        let since = now_unix_secs().saturating_sub(172_800);
-                        json!([
-                            "REQ",
-                            "echo_live",
-                            { "kinds": [1059], "#p": [my_pubkey], "since": since, "limit": 100 }
-                        ])
-                        .to_string()
-                    };
-                    // 仅首次连接补拉 2~7 天历史，EOSE 后立刻 CLOSE，避免每次重连洪泛旧事件堵塞实时文字
-                    let build_hist_req = || {
-                        let now = now_unix_secs();
-                        let since = now.saturating_sub(7 * 86_400);
-                        let until = now.saturating_sub(172_800);
-                        json!([
-                            "REQ",
-                            "echo_hist",
-                            { "kinds": [1059], "#p": [my_pubkey], "since": since, "until": until, "limit": 300 }
-                        ])
-                        .to_string()
-                    };
-                    let mut sub_ok = write.send(WsMsg::Text(build_live_req().into())).await.is_ok();
-                    if sub_ok && !did_initial_sync {
-                        sub_ok = write.send(WsMsg::Text(build_hist_req().into())).await.is_ok();
+                    let now_ts = now_unix_secs();
+                    let need_hist = !did_initial_sync
+                        || sync_cursor
+                            .is_none_or(|c| now_ts.saturating_sub(c) > NOSTR_LIVE_OVERLAP_SECS);
+                    let mut paginator = SyncPaginator::new(now_ts, sync_cursor, need_hist);
+                    let mut sub_ok = write
+                        .send(WsMsg::Text(paginator.live_req(&my_pubkey).into()))
+                        .await
+                        .is_ok();
+                    if sub_ok && paginator.hist_active {
+                        sub_ok = write
+                            .send(WsMsg::Text(paginator.hist_req(&my_pubkey).into()))
+                            .await
+                            .is_ok();
                     }
                     if !sub_ok {
                         update_relay_status(
@@ -633,9 +801,20 @@ fn spawn_relay_worker(
                                                             pending_auth_id = None;
                                                             if arr[2].as_bool() == Some(true) {
                                                                 auth_req_pending = false;
-                                                                let mut frames = vec![build_live_req()];
-                                                                if !did_initial_sync {
-                                                                    frames.push(build_hist_req());
+                                                                let now_ts = now_unix_secs();
+                                                                let need_hist = !did_initial_sync
+                                                                    || sync_cursor.is_none_or(|c| {
+                                                                        now_ts.saturating_sub(c)
+                                                                            > NOSTR_LIVE_OVERLAP_SECS
+                                                                    });
+                                                                paginator = SyncPaginator::new(
+                                                                    now_ts,
+                                                                    sync_cursor,
+                                                                    need_hist,
+                                                                );
+                                                                let mut frames = vec![paginator.live_req(&my_pubkey)];
+                                                                if paginator.hist_active {
+                                                                    frames.push(paginator.hist_req(&my_pubkey));
                                                                 }
                                                                 frames.extend(receipts.take_auth_retries(last_rx).into_iter().map(|ev| ev.wire.to_string()));
                                                                 if !feed_flush_texts(&mut write, frames).await {
@@ -648,9 +827,33 @@ fn spawn_relay_worker(
                                                                 break;
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "EOSE" {
-                                                            if arr[1].as_str() == Some("echo_hist") {
-                                                                did_initial_sync = true;
-                                                                let _ = write.send(WsMsg::Text(json!(["CLOSE", "echo_hist"]).to_string().into())).await;
+                                                            match arr[1].as_str() {
+                                                                Some("echo_live") => {
+                                                                    if let Some(backfill_req) = paginator.on_live_eose(&my_pubkey) {
+                                                                        let _ = write.send(WsMsg::Text(backfill_req.into())).await;
+                                                                    }
+                                                                    // 仅当实时订阅与全部历史补拉均收尾后才推进持久化游标，防止中途断连永久跳过离线历史
+                                                                    if paginator.is_fully_synced() {
+                                                                        let now_ts = now_unix_secs();
+                                                                        sync_cursor = Some(now_ts);
+                                                                        on_sync_cursor(now_ts);
+                                                                    }
+                                                                }
+                                                                Some("echo_hist") => {
+                                                                    let (next_frame, finished) = paginator.on_hist_eose(&my_pubkey);
+                                                                    if finished {
+                                                                        did_initial_sync = true;
+                                                                    }
+                                                                    if let Some(frame) = next_frame {
+                                                                        let _ = write.send(WsMsg::Text(frame.into())).await;
+                                                                    }
+                                                                    if paginator.is_fully_synced() {
+                                                                        let now_ts = now_unix_secs();
+                                                                        sync_cursor = Some(now_ts);
+                                                                        on_sync_cursor(now_ts);
+                                                                    }
+                                                                }
+                                                                _ => {}
                                                             }
                                                         } else if let Some(issue) = receipts.accept_frame(&arr, last_rx, &url) {
                                                             if last_notice.as_ref() != Some(&issue) {
@@ -659,6 +862,9 @@ fn spawn_relay_worker(
                                                             }
                                                         } else if arr.len() >= 3 && arr[0] == "EVENT" {
                                                             if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
+                                                                if let Some(sub_id) = arr[1].as_str() {
+                                                                    paginator.on_event(sub_id, ev.created_at);
+                                                                }
                                                                 let _ = incoming_tx.send(ev);
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "AUTH" {
@@ -691,6 +897,8 @@ fn spawn_relay_worker(
                                                                     disconnect = relay_detail("订阅关闭", reason);
                                                                     break;
                                                                 }
+                                                            } else if sub == "echo_hist" {
+                                                                paginator.on_hist_closed();
                                                             }
                                                         }
                                                     }
@@ -1213,5 +1421,53 @@ mod tests {
             assert!(delay <= Duration::from_secs(base + max_jitter));
         }
         assert_eq!(backoff.current_secs(), RelayBackoff::MAX_SECS);
+    }
+
+    #[test]
+    fn sync_paginator_cursor_overlap_and_eose_pagination() {
+        let now = 2_000_000i64;
+        // 离线 5 天：cursor 为 now - 5d，hist_since 应回退至 cursor - 48h（含 NIP-59 重叠窗口）
+        let cursor = now - 5 * 86_400;
+        let mut pag = SyncPaginator::new(now, Some(cursor), true);
+        assert!(pag.hist_active);
+        assert!(!pag.is_fully_synced());
+        assert_eq!(pag.live_since, now - NOSTR_LIVE_OVERLAP_SECS);
+        assert_eq!(pag.hist_since, cursor - NOSTR_LIVE_OVERLAP_SECS);
+
+        // live 先 EOSE 但 hist 尚未结束时，绝不能提前判定 fully_synced 推进游标
+        assert!(pag.on_live_eose("pk").is_none());
+        assert!(!pag.is_fully_synced());
+
+        // 第一页收到 100 条历史事件，最老时间为 cursor - 1000 → 触发翻页，且未结束初始同步
+        for i in 0..NOSTR_HIST_PAGINATE_MIN_EVENTS {
+            pag.on_event("echo_hist", cursor - (i as i64) * 10);
+        }
+        let (next_req, finished) = pag.on_hist_eose("pk");
+        assert!(!finished);
+        assert!(!pag.is_fully_synced());
+        let req_str = next_req.expect("should request next history page");
+        assert!(req_str.contains("\"REQ\""));
+        assert!(req_str.contains("\"echo_hist\""));
+        assert_eq!(pag.hist_until, cursor - 990);
+
+        // 第二页不足 100 条 → 关闭 echo_hist 并标记完成，此时才允许推进同步游标
+        pag.on_event("echo_hist", cursor - 2000);
+        let (close_req, finished2) = pag.on_hist_eose("pk");
+        assert!(finished2);
+        assert!(close_req.unwrap().contains("\"CLOSE\""));
+        assert!(!pag.hist_active);
+        assert!(pag.is_fully_synced());
+
+        // echo_live 突发收到 >= 100 条事件时，live EOSE 应自动触发 echo_hist 补拉缺口
+        let mut pag2 = SyncPaginator::new(now, Some(now - 60), false);
+        assert!(!pag2.hist_active);
+        for i in 0..NOSTR_HIST_PAGINATE_MIN_EVENTS {
+            pag2.on_event("echo_live", now - (i as i64) * 5);
+        }
+        let backfill = pag2
+            .on_live_eose("pk")
+            .expect("bursty echo_live should trigger backfill");
+        assert!(backfill.contains("\"echo_hist\""));
+        assert!(pag2.hist_active);
     }
 }

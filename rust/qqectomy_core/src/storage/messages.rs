@@ -272,7 +272,7 @@ impl Storage {
 
     fn enqueue_outbox_retry(&self, id: &str, error: &str) {
         let now = crate::nostr::now_unix_secs();
-        let delay = if error.starts_with("部分接收者的中继投递未确认：中继拒收") {
+        let delay = if error.starts_with("部分接收者的中继投递未确认：") && error.contains("中继拒收") {
             0
         } else {
             90

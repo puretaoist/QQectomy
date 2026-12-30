@@ -1,4 +1,4 @@
-use super::batches::Batch;
+use super::batches::{Batch, RelayFailureKind};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,7 +34,11 @@ impl Receipts {
         }
         if self.0.len() >= 256 {
             if let Some(batch) = &event.batch {
-                batch.record(relay, &event.id, Err("中继回执队列已满".to_owned()));
+                batch.record(
+                    relay,
+                    &event.id,
+                    Err((RelayFailureKind::Ambiguous, "中继回执队列已满".to_owned())),
+                );
             }
             return false;
         }
@@ -74,17 +78,16 @@ impl Receipts {
         }
         let issue = super::relay_issue(frame)?;
         let reason = frame.get(3).and_then(Value::as_str).unwrap_or("");
+        let is_transient = reason.starts_with("rate-limited:")
+            || reason.starts_with("error:")
+            || reason.starts_with("auth-required:");
         if reason.starts_with("auth-required:") && !pending.auth_retried {
             pending.auth_blocked = true;
             pending.rejected = true;
             pending.due = now + WAIT;
             return Some(format!("{issue}，认证通过后立即重试"));
         }
-        if !pending.retried
-            && (reason.starts_with("rate-limited:")
-                || reason.starts_with("error:")
-                || reason.starts_with("auth-required:"))
-        {
+        if !pending.retried && is_transient {
             if !pending.rejected {
                 pending.rejected = true;
                 pending.due = now + WAIT;
@@ -92,7 +95,12 @@ impl Receipts {
             return Some(format!("{issue}，等待重试"));
         }
         if let Some(batch) = &pending.event.batch {
-            batch.record(relay, id, Err(issue.clone()));
+            let kind = if is_transient {
+                RelayFailureKind::Ambiguous
+            } else {
+                RelayFailureKind::DefinitiveReject
+            };
+            batch.record(relay, id, Err((kind, issue.clone())));
         }
         self.0.remove(id);
         Some(issue)
@@ -133,7 +141,11 @@ impl Receipts {
     pub(super) fn fail_all(&mut self, relay: &str, reason: &str) {
         for (id, pending) in self.0.drain() {
             if let Some(batch) = &pending.event.batch {
-                batch.record(relay, &id, Err(reason.to_owned()));
+                batch.record(
+                    relay,
+                    &id,
+                    Err((RelayFailureKind::Ambiguous, reason.to_owned())),
+                );
             }
         }
     }
@@ -151,7 +163,10 @@ impl Receipts {
                     batch.record(
                         relay,
                         id,
-                        Err("重试后仍未收到中继确认，可能已送达".to_owned()),
+                        Err((
+                            RelayFailureKind::Ambiguous,
+                            "重试后仍未收到中继确认，可能已送达".to_owned(),
+                        )),
                     );
                 }
                 return false;

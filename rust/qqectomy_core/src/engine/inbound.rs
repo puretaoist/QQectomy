@@ -4,12 +4,11 @@ use crate::models::{
     ContentDescriptor, Conversation, ConversationKind, CoreEvent, Message, MessageStatus,
     RoutePreference, TransportKind,
 };
-use crate::nostr::{unwrap_nip17_gift_wrap, NostrEvent, NostrPool};
+use crate::nostr::{now_unix_secs, unwrap_nip17_gift_wrap, NostrEvent, NostrPool};
 use crate::p2p::{
     NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, OutboundSignal, P2pIncomingEvent,
-    P2pNode, P2pSignalEnvelope, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES,
-    NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX, P2P_SIGNAL_PREFIX,
-    SMALL_MEDIA_NOSTR_LIMIT_BYTES,
+    P2pNode, P2pSignalEnvelope, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_PREFIX,
+    NOSTR_SMALL_MEDIA_PREFIX, P2P_SIGNAL_PREFIX,
 };
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
@@ -20,112 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const SMALL_MEDIA_REASSEMBLY_TTL: Duration = Duration::from_secs(120);
-const SMALL_MEDIA_MAX_PARTIALS: usize = 64;
-const SMALL_MEDIA_MAX_CHUNKS: usize = 16;
-
-struct PartialSmallMedia {
-    started: Instant,
-    body: String,
-    descriptor: ContentDescriptor,
-    parts: Vec<Option<Vec<u8>>>,
-}
-
-#[derive(Default)]
-struct SmallMediaInbox {
-    partial: HashMap<(String, String, String), PartialSmallMedia>,
-}
-
-impl SmallMediaInbox {
-    fn push(
-        &mut self,
-        account_pk: &str,
-        sender_pk: &str,
-        chunk: NostrInlineMediaChunk,
-    ) -> Option<(String, String, ContentDescriptor, Vec<u8>)> {
-        let now = Instant::now();
-        self.partial
-            .retain(|_, item| now.duration_since(item.started) < SMALL_MEDIA_REASSEMBLY_TTL);
-
-        let total = usize::from(chunk.total);
-        let idx = usize::from(chunk.idx);
-        if total == 0
-            || total > SMALL_MEDIA_MAX_CHUNKS
-            || idx >= total
-            || chunk.message_id.is_empty()
-            || chunk.message_id.len() > 128
-            || !crate::social::valid_avatar_sha256(&chunk.descriptor.sha256)
-            || chunk.descriptor.size == 0
-            || chunk.descriptor.size > SMALL_MEDIA_NOSTR_LIMIT_BYTES
-        {
-            return None;
-        }
-        let raw = B64.decode(&chunk.data_b64).ok()?;
-        if raw.is_empty() || raw.len() > NOSTR_SMALL_MEDIA_CHUNK_BYTES {
-            return None;
-        }
-
-        let key = (
-            account_pk.to_owned(),
-            sender_pk.to_owned(),
-            chunk.message_id.clone(),
-        );
-        if !self.partial.contains_key(&key) {
-            if self.partial.len() >= SMALL_MEDIA_MAX_PARTIALS {
-                if let Some(oldest) = self
-                    .partial
-                    .iter()
-                    .min_by_key(|(_, v)| v.started)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.partial.remove(&oldest);
-                }
-            }
-            self.partial.insert(
-                key.clone(),
-                PartialSmallMedia {
-                    started: now,
-                    body: String::new(),
-                    descriptor: chunk.descriptor.clone(),
-                    parts: vec![None; total],
-                },
-            );
-        }
-
-        let complete = {
-            let entry = self.partial.get_mut(&key)?;
-            if entry.parts.len() != total
-                || entry.descriptor.sha256 != chunk.descriptor.sha256
-                || entry.descriptor.size != chunk.descriptor.size
-                || entry.descriptor.file_name != chunk.descriptor.file_name
-            {
-                return None;
-            }
-            if idx == 0 && !chunk.body.is_empty() {
-                entry.body = chunk.body;
-            }
-            if entry.parts[idx].is_none() {
-                entry.parts[idx] = Some(raw);
-            }
-            entry.parts.iter().all(Option::is_some)
-        };
-        if !complete {
-            return None;
-        }
-
-        let entry = self.partial.remove(&key)?;
-        let mut combined = Vec::with_capacity(entry.descriptor.size as usize);
-        for part in entry.parts.into_iter().flatten() {
-            combined.extend_from_slice(&part);
-        }
-        if combined.len() as u64 != entry.descriptor.size
-            || sha256_hex(&combined) != entry.descriptor.sha256
-        {
-            return None;
-        }
-        Some((chunk.message_id, entry.body, entry.descriptor, combined))
-    }
-}
+const CHUNK_WRAP_DEDUP_TTL: Duration = Duration::from_secs(60);
+const CHUNK_WRAP_DEDUP_CAP: usize = 512;
 
 pub(super) fn acknowledge_received(
     storage: &Mutex<Storage>,
@@ -170,27 +65,43 @@ impl EchoEngine {
         let prewarm_cooldown = self.p2p_prewarm_cooldown.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
-            let mut small_media_inbox = SmallMediaInbox::default();
-            // 多中继解包前按 (当前账号公钥, wrap.id) 去重，避免同一事件被 5 个中继重复跑 ECDH/验签/解密
+            // 多中继解包前按 (当前账号公钥, wrap.id) 去重：
+            // 普通事件走长窗口 LRU；小内容分片仅走短窗口（60s）去重，配合 SQLite 24h 分片持久化，
+            // 既能过滤 5 个中继并发重复推送，又不会在分片过期或重连补拉时永久丢弃重发分片。
             const SEEN_WRAPS_CAP: usize = 4096;
             let mut seen_wraps: HashSet<(String, String)> = HashSet::with_capacity(512);
             let mut seen_order: VecDeque<(String, String)> = VecDeque::with_capacity(512);
+            let mut seen_chunk_wraps: HashMap<(String, String), Instant> =
+                HashMap::with_capacity(128);
             while let Some(wrap) = rx.recv().await {
                 let kp = keys.guard().clone();
                 let my_pk = kp.pubkey_hex();
                 let wrap_key = (my_pk.clone(), wrap.id.clone());
-                if !seen_wraps.insert(wrap_key.clone()) {
+                let now_inst = Instant::now();
+                if seen_wraps.contains(&wrap_key)
+                    || seen_chunk_wraps
+                        .get(&wrap_key)
+                        .is_some_and(|seen_at| now_inst.duration_since(*seen_at) < CHUNK_WRAP_DEDUP_TTL)
+                {
                     continue;
-                }
-                seen_order.push_back(wrap_key);
-                if seen_order.len() > SEEN_WRAPS_CAP {
-                    if let Some(evicted) = seen_order.pop_front() {
-                        seen_wraps.remove(&evicted);
-                    }
                 }
                 let Ok(dec) = unwrap_nip17_gift_wrap(&kp, &wrap) else {
                     continue;
                 };
+                if dec.content.starts_with(NOSTR_SMALL_MEDIA_CHUNK_PREFIX) {
+                    if seen_chunk_wraps.len() >= CHUNK_WRAP_DEDUP_CAP {
+                        seen_chunk_wraps
+                            .retain(|_, t| now_inst.duration_since(*t) < CHUNK_WRAP_DEDUP_TTL);
+                    }
+                    seen_chunk_wraps.insert(wrap_key, now_inst);
+                } else if seen_wraps.insert(wrap_key.clone()) {
+                    seen_order.push_back(wrap_key);
+                    if seen_order.len() > SEEN_WRAPS_CAP {
+                        if let Some(evicted) = seen_order.pop_front() {
+                            seen_wraps.remove(&evicted);
+                        }
+                    }
+                }
                 let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
                 let outgoing = dec.sender_pubkey == my_pk;
 
@@ -291,21 +202,31 @@ impl EchoEngine {
                     let Ok(chunk) = serde_json::from_str::<NostrInlineMediaChunk>(raw_chunk) else {
                         continue;
                     };
-                    if !outgoing {
-                        let blocked = {
-                            let st = storage.guard();
-                            st.media_dir() != expected_media.as_path()
-                                || st
-                                    .is_blocked_sender(Some(&dec.sender_pubkey), None)
-                                    .unwrap_or(false)
-                        };
-                        if blocked {
+                    let Ok(raw_bytes) = B64.decode(&chunk.data_b64) else {
+                        continue;
+                    };
+                    let assembled = {
+                        let st = storage.guard();
+                        if st.media_dir() != expected_media.as_path() {
                             continue;
                         }
-                    }
-                    let Some((mid, body, desc, bytes)) =
-                        small_media_inbox.push(&my_pk, &dec.sender_pubkey, chunk)
-                    else {
+                        if !outgoing
+                            && st
+                                .is_blocked_sender(Some(&dec.sender_pubkey), None)
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        st.store_nostr_media_chunk(
+                            &dec.sender_pubkey,
+                            &chunk,
+                            &raw_bytes,
+                            now_unix_secs(),
+                        )
+                        .ok()
+                        .flatten()
+                    };
+                    let Some((mid, body, desc, bytes)) = assembled else {
                         continue;
                     };
                     unified_mid = mid;
@@ -590,32 +511,50 @@ impl EchoEngine {
         let events = self.events.clone();
         let keys = self.keys.clone();
         let p2p_node = self.p2p_node.clone();
+        let root_dir = self.root_dir.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
             while let Some(ev) = rx.recv().await {
+                let event_account = match &ev {
+                    P2pIncomingEvent::TextMessage { account_pubkey, .. }
+                    | P2pIncomingEvent::FileReceived { account_pubkey, .. } => {
+                        account_pubkey.clone()
+                    }
+                };
+                // 统一账号归属校验：旧账号排队残留的任何 P2P 事件（文字/控制帧/文件）在切号后一律丢弃
+                let active_kp = keys.guard().clone();
+                if active_kp.pubkey_hex() != event_account {
+                    continue;
+                }
+                let expected_media =
+                    crate::accounts::account_dir(&root_dir, &event_account).join("media");
+
                 let ev = match ev {
                     P2pIncomingEvent::TextMessage {
+                        account_pubkey,
                         peer_pubkey,
                         msg: pm,
                     } => {
                         if let Some(raw_ctrl) = pm.body.strip_prefix(SOCIAL_CTRL_PREFIX) {
                             if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
-                                let node = p2p_node.guard().clone();
-                                if let Some(node) = node {
-                                    let keypair = keys.guard().clone();
-                                    avatars.receive(
-                                        &storage,
-                                        &events,
-                                        &keypair,
-                                        &peer_pubkey,
-                                        ctrl,
-                                        avatar::Channel::Direct(node),
-                                    );
+                                if storage.guard().media_dir() == expected_media.as_path() {
+                                    let node = p2p_node.guard().clone();
+                                    if let Some(node) = node {
+                                        avatars.receive(
+                                            &storage,
+                                            &events,
+                                            &active_kp,
+                                            &peer_pubkey,
+                                            ctrl,
+                                            avatar::Channel::Direct(node),
+                                        );
+                                    }
                                 }
                             }
                             continue;
                         }
                         P2pIncomingEvent::TextMessage {
+                            account_pubkey,
                             peer_pubkey,
                             msg: pm,
                         }
@@ -624,6 +563,9 @@ impl EchoEngine {
                 };
                 let inserted = {
                     let st = storage.guard();
+                    if st.media_dir() != expected_media.as_path() {
+                        continue;
+                    }
                     let (
                         peer_pubkey,
                         msg_id,
@@ -636,6 +578,7 @@ impl EchoEngine {
                         P2pIncomingEvent::TextMessage {
                             peer_pubkey,
                             msg: pm,
+                            ..
                         } => (
                             peer_pubkey,
                             pm.message_id,
@@ -650,8 +593,8 @@ impl EchoEngine {
                             offer,
                             final_path,
                             stored_file_name,
+                            ..
                         } => {
-                            // 切号防串库：若文件落盘目录不属于当前活跃账号，直接丢弃
                             if final_path.parent() != Some(st.media_dir()) {
                                 continue;
                             }
@@ -803,9 +746,18 @@ impl EchoEngine {
 mod tests {
     use super::*;
     use crate::nostr::build_nip17_gift_wraps_ext;
+    use std::path::PathBuf;
+
+    fn tmp_chunk_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("qqectomy_chunk_{tag}_{nanos}"))
+    }
 
     #[test]
-    fn sticker_28kb_chunks_stay_under_16kb_relay_limit_and_reassemble_out_of_order() {
+    fn sticker_28kb_chunks_persist_across_restart_and_reassemble_out_of_order() {
         let alice = EchoKeyPair::generate();
         let bob = EchoKeyPair::generate();
         let raw: Vec<u8> = (0..(28 * 1024)).map(|i| ((i * 29 + 7) % 251) as u8).collect();
@@ -819,7 +771,7 @@ mod tests {
 
         let payloads =
             delivery::encode_small_media_payloads("msg:sticker-28k", "", &desc, &raw).unwrap();
-        assert!(payloads.len() >= 9 && payloads.len() <= 12);
+        assert!(payloads.len() >= 9 && payloads.len() <= 14);
 
         let mut bob_wraps = Vec::new();
         for payload in &payloads {
@@ -844,31 +796,98 @@ mod tests {
             bob_wraps.push(wraps.into_iter().next().unwrap());
         }
 
-        // 逆序 + 重复分片乱序到达，仍应精准重组并通过 SHA-256 校验
-        let mut inbox = SmallMediaInbox::default();
-        let mut assembled = None;
-        for (i, wrap) in bob_wraps.iter().rev().enumerate() {
-            let dec = unwrap_nip17_gift_wrap(&bob, wrap).unwrap();
-            let raw_chunk = dec
-                .content
-                .strip_prefix(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
-                .unwrap();
-            let chunk: NostrInlineMediaChunk = serde_json::from_str(raw_chunk).unwrap();
-            if i == 0 {
-                // 模拟中继重复投递同一分片
-                assert!(inbox
-                    .push(&bob.pubkey_hex(), &dec.sender_pubkey, chunk.clone())
+        let dir = tmp_chunk_dir("persist");
+        let split_at = bob_wraps.len() - 1;
+        // 第一阶段：先逆序收到除最后一片外的全部分片（含重复分片），然后关闭数据库模拟断网/重启 1 小时
+        {
+            let st = Storage::open(&dir).unwrap();
+            for (i, wrap) in bob_wraps.iter().rev().take(split_at).enumerate() {
+                let dec = unwrap_nip17_gift_wrap(&bob, wrap).unwrap();
+                let raw_chunk = dec
+                    .content
+                    .strip_prefix(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
+                    .unwrap();
+                let chunk: NostrInlineMediaChunk = serde_json::from_str(raw_chunk).unwrap();
+                let raw_bytes = B64.decode(&chunk.data_b64).unwrap();
+                if i == 0 {
+                    assert!(st
+                        .store_nostr_media_chunk(&dec.sender_pubkey, &chunk, &raw_bytes, 1_000)
+                        .unwrap()
+                        .is_none());
+                }
+                assert!(st
+                    .store_nostr_media_chunk(&dec.sender_pubkey, &chunk, &raw_bytes, 1_000)
+                    .unwrap()
                     .is_none());
             }
-            if let Some(done) = inbox.push(&bob.pubkey_hex(), &dec.sender_pubkey, chunk) {
-                assembled = Some(done);
-            }
         }
-        let (mid, body, out_desc, out_bytes) = assembled.expect("all chunks should reassemble");
+
+        // 第二阶段：1 小时后重新打开数据库并补齐最后一片，仍应精准重组并通过 SHA-256 校验
+        let st2 = Storage::open(&dir).unwrap();
+        let last_wrap = &bob_wraps[0];
+        let dec = unwrap_nip17_gift_wrap(&bob, last_wrap).unwrap();
+        let raw_chunk = dec
+            .content
+            .strip_prefix(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
+            .unwrap();
+        let chunk: NostrInlineMediaChunk = serde_json::from_str(raw_chunk).unwrap();
+        let raw_bytes = B64.decode(&chunk.data_b64).unwrap();
+        let (mid, body, out_desc, out_bytes) = st2
+            .store_nostr_media_chunk(&dec.sender_pubkey, &chunk, &raw_bytes, 4_600)
+            .unwrap()
+            .expect("all chunks should reassemble after restart");
         assert_eq!(mid, "msg:sticker-28k");
         assert_eq!(body, "");
         assert_eq!(out_desc.sha256, sha);
         assert_eq!(out_bytes, raw);
+        drop(st2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_with_long_caption_dynamically_chunks_under_16kb() {
+        let alice = EchoKeyPair::generate();
+        let members: Vec<EchoKeyPair> = (0..10).map(|_| EchoKeyPair::generate()).collect();
+        let member_pks: Vec<String> = members.iter().map(EchoKeyPair::pubkey_hex).collect();
+        let raw: Vec<u8> = (0..(12 * 1024)).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let sha = sha256_hex(&raw);
+        let desc = ContentDescriptor {
+            sha256: sha.clone(),
+            mime: "image/png".to_owned(),
+            size: raw.len() as u64,
+            file_name: format!("sticker_{sha}.png"),
+        };
+        let long_body = "群聊长附言测试内容".repeat(80);
+        // 10 个群成员标签 + 群标题估算开销
+        let overhead = 280 + member_pks.len() * 78 + 80;
+        let payloads = delivery::encode_small_media_payloads_with_overhead(
+            "msg:grp-long",
+            &long_body,
+            &desc,
+            &raw,
+            overhead,
+        )
+        .unwrap();
+        assert!(payloads.len() >= 5);
+        for payload in &payloads {
+            let (_, wraps) = build_nip17_gift_wraps_ext(
+                &alice,
+                &member_pks,
+                payload,
+                Some("group-123456"),
+                Some("测试十人加密小群"),
+                Some("msg:grp-long"),
+                false,
+            )
+            .unwrap();
+            for wrap in wraps {
+                assert!(
+                    wrap.content.len() <= 16_384,
+                    "group wrap.content.len() = {} exceeded 16384",
+                    wrap.content.len()
+                );
+            }
+        }
     }
 
     #[test]
@@ -902,6 +921,8 @@ mod tests {
 
     #[test]
     fn tampered_small_media_chunk_is_rejected() {
+        let dir = tmp_chunk_dir("tampered");
+        let st = Storage::open(&dir).unwrap();
         let raw = vec![0x11u8; 4096];
         let sha = sha256_hex(&raw);
         let desc = ContentDescriptor {
@@ -912,8 +933,7 @@ mod tests {
         };
         let payloads = delivery::encode_small_media_payloads("msg:bad", "", &desc, &raw).unwrap();
         assert_eq!(payloads.len(), 2);
-        let mut inbox = SmallMediaInbox::default();
-        let mut c0: NostrInlineMediaChunk = serde_json::from_str(
+        let c0: NostrInlineMediaChunk = serde_json::from_str(
             payloads[0]
                 .strip_prefix(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
                 .unwrap(),
@@ -925,11 +945,18 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        // 篡改第一片最后一个字节
         let mut bytes0 = B64.decode(&c0.data_b64).unwrap();
         bytes0[0] ^= 0xFF;
-        c0.data_b64 = B64.encode(&bytes0);
-        assert!(inbox.push("bob", "alice", c0).is_none());
-        assert!(inbox.push("bob", "alice", c1).is_none());
+        let bytes1 = B64.decode(&c1.data_b64).unwrap();
+        assert!(st
+            .store_nostr_media_chunk("alice", &c0, &bytes0, 1_000)
+            .unwrap()
+            .is_none());
+        assert!(st
+            .store_nostr_media_chunk("alice", &c1, &bytes1, 1_001)
+            .unwrap()
+            .is_none());
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

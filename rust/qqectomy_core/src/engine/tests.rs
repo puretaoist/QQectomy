@@ -954,3 +954,68 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
     eng.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn stale_p2p_text_event_from_previous_account_is_dropped_after_switch() {
+    use crate::p2p::{P2pChatText, P2pIncomingEvent};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("qqectomy_p2p_acct_iso_{nanos}"));
+    let eng = EchoEngine::open(&root).unwrap();
+    let pk_a = eng.handle_command(r#"{"cmd":"get_identity"}"#)["data"]["pubkey_hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 创建并切换到账号 B
+    let created = eng.handle_command(r#"{"cmd":"create_account","display_name":"账号B"}"#);
+    assert_eq!(created["ok"], true);
+    let pk_b = created["data"]["pubkey_hex"].as_str().unwrap().to_string();
+    assert_ne!(pk_a, pk_b);
+
+    let peer_pk = EchoKeyPair::generate().pubkey_hex();
+    // 1. 注入一条归属旧账号 A 的排队 P2P 文本事件 → 必须被账号 B 丢弃，不得串库
+    let _ = eng.incoming_p2p_tx.send(P2pIncomingEvent::TextMessage {
+        account_pubkey: pk_a.clone(),
+        peer_pubkey: peer_pk.clone(),
+        msg: P2pChatText {
+            message_id: "msg:stale-from-a".to_string(),
+            conversation_id: format!("dm:{pk_a}"),
+            group_id: None,
+            group_title: None,
+            body: "不应落入账号B".to_string(),
+            created_at: 1_700_000_500,
+        },
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let convs_after_stale = eng.handle_command(r#"{"cmd":"list_conversations"}"#);
+    assert_eq!(convs_after_stale["data"].as_array().unwrap().len(), 0);
+
+    // 2. 注入一条归属当前账号 B 的合法 P2P 文本事件 → 正常入库
+    let _ = eng.incoming_p2p_tx.send(P2pIncomingEvent::TextMessage {
+        account_pubkey: pk_b.clone(),
+        peer_pubkey: peer_pk.clone(),
+        msg: P2pChatText {
+            message_id: "msg:valid-for-b".to_string(),
+            conversation_id: format!("dm:{pk_b}"),
+            group_id: None,
+            group_title: None,
+            body: "属于账号B".to_string(),
+            created_at: 1_700_000_501,
+        },
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let convs_after_valid = eng.handle_command(r#"{"cmd":"list_conversations"}"#);
+    assert_eq!(convs_after_valid["data"].as_array().unwrap().len(), 1);
+    let msgs = eng.handle_command(&format!(
+        r#"{{"cmd":"list_messages","conversation_id":"dm:{peer_pk}","limit":10}}"#
+    ));
+    let arr = msgs["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["body"], "属于账号B");
+
+    eng.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

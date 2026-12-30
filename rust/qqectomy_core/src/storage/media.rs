@@ -1,6 +1,163 @@
 use super::*;
 
+const NOSTR_MEDIA_CHUNK_TTL_SECS: i64 = 24 * 3600;
+const NOSTR_MEDIA_MAX_PARTIALS: usize = 64;
+const NOSTR_MEDIA_MAX_CHUNKS: usize = 32;
+
 impl Storage {
+    /// 持久化暂存 Nostr 小内容分片；收齐全部合法分片后重组校验 SHA-256 并清理暂存表。
+    pub fn store_nostr_media_chunk(
+        &self,
+        sender_pubkey: &str,
+        chunk: &crate::p2p::NostrInlineMediaChunk,
+        raw: &[u8],
+        now_secs: i64,
+    ) -> Result<Option<(String, String, crate::models::ContentDescriptor, Vec<u8>)>, StorageError>
+    {
+        let cutoff = now_secs.saturating_sub(NOSTR_MEDIA_CHUNK_TTL_SECS);
+        self.conn.execute(
+            "DELETE FROM nostr_media_chunks WHERE updated_at < ?1",
+            params![cutoff],
+        )?;
+
+        let total = usize::from(chunk.total);
+        let idx = usize::from(chunk.idx);
+        if total == 0
+            || total > NOSTR_MEDIA_MAX_CHUNKS
+            || idx >= total
+            || chunk.message_id.is_empty()
+            || chunk.message_id.len() > 128
+            || !crate::social::valid_avatar_sha256(&chunk.descriptor.sha256)
+            || chunk.descriptor.size == 0
+            || chunk.descriptor.size > crate::p2p::SMALL_MEDIA_NOSTR_LIMIT_BYTES
+            || raw.is_empty()
+            || raw.len() > crate::p2p::NOSTR_SMALL_MEDIA_CHUNK_BYTES
+        {
+            return Ok(None);
+        }
+
+        let existing: Option<(i64, String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT total_chunks, sha256, total_size, file_name
+                 FROM nostr_media_chunks
+                 WHERE sender_pubkey = ?1 AND message_id = ?2
+                 LIMIT 1",
+                params![sender_pubkey, &chunk.message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((ex_total, ex_sha, ex_size, ex_name)) = existing {
+            if ex_total != total as i64
+                || ex_sha != chunk.descriptor.sha256
+                || ex_size != chunk.descriptor.size as i64
+                || ex_name != chunk.descriptor.file_name
+            {
+                return Ok(None);
+            }
+        } else {
+            let distinct_count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT sender_pubkey, message_id FROM nostr_media_chunks)",
+                [],
+                |r| r.get(0),
+            )?;
+            if distinct_count >= NOSTR_MEDIA_MAX_PARTIALS as i64 {
+                let oldest: Option<(String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT sender_pubkey, message_id FROM nostr_media_chunks
+                         GROUP BY sender_pubkey, message_id
+                         ORDER BY MAX(updated_at) ASC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((old_sender, old_mid)) = oldest {
+                    self.conn.execute(
+                        "DELETE FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
+                        params![old_sender, old_mid],
+                    )?;
+                }
+            }
+        }
+
+        let chunk_body = if idx == 0 { chunk.body.as_str() } else { "" };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO nostr_media_chunks(
+                 sender_pubkey, message_id, chunk_idx, total_chunks,
+                 sha256, file_name, mime, total_size, body, data, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                sender_pubkey,
+                &chunk.message_id,
+                idx as i64,
+                total as i64,
+                &chunk.descriptor.sha256,
+                &chunk.descriptor.file_name,
+                &chunk.descriptor.mime,
+                chunk.descriptor.size as i64,
+                chunk_body,
+                raw,
+                now_secs,
+            ],
+        )?;
+        self.conn.execute(
+            "UPDATE nostr_media_chunks SET updated_at = ?3 WHERE sender_pubkey = ?1 AND message_id = ?2",
+            params![sender_pubkey, &chunk.message_id, now_secs],
+        )?;
+
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
+            params![sender_pubkey, &chunk.message_id],
+            |r| r.get(0),
+        )?;
+        if count < total as i64 {
+            return Ok(None);
+        }
+
+        let rows: Vec<(i64, String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT chunk_idx, body, data FROM nostr_media_chunks
+                 WHERE sender_pubkey = ?1 AND message_id = ?2
+                 ORDER BY chunk_idx ASC",
+            )?;
+            let mapped = stmt.query_map(params![sender_pubkey, &chunk.message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            mapped.collect::<Result<_, _>>()?
+        };
+        self.conn.execute(
+            "DELETE FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
+            params![sender_pubkey, &chunk.message_id],
+        )?;
+        if rows.len() != total {
+            return Ok(None);
+        }
+
+        let mut combined = Vec::with_capacity(chunk.descriptor.size as usize);
+        let mut body = String::new();
+        for (i, (cidx, cbody, data)) in rows.into_iter().enumerate() {
+            if cidx != i as i64 {
+                return Ok(None);
+            }
+            if i == 0 && !cbody.is_empty() {
+                body = cbody;
+            }
+            combined.extend_from_slice(&data);
+        }
+        if combined.len() as u64 != chunk.descriptor.size
+            || sha256_hex(&combined) != chunk.descriptor.sha256
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            chunk.message_id.clone(),
+            body,
+            chunk.descriptor.clone(),
+            combined,
+        )))
+    }
+
     fn unique_quarantine_path(&self, name: &str) -> PathBuf {
         let base = self.media_dir.join(format!("{name}.corrupt"));
         if !base.exists() {

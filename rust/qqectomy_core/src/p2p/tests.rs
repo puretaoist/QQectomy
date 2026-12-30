@@ -1,0 +1,980 @@
+use super::*;
+use crate::crypto::sha256_hex;
+use crate::models::ContentDescriptor;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let p = std::env::temp_dir().join(format!("qqectomy_p2p_{tag}_{nanos}"));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn stun_binding_encode_and_xor_mapped_decode() {
+    let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = build_stun_binding_request(tx);
+    assert_eq!(req.len(), 20);
+    assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE);
+
+    // 构造模拟 XOR-MAPPED-ADDRESS = 203.0.113.42:54321
+    let port: u16 = 54321 ^ 0x2112;
+    let ip = [203u8 ^ 0x21, 0u8 ^ 0x12, 113u8 ^ 0xA4, 42u8 ^ 0x42];
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&[0x01, 0x01, 0x00, 0x0C]); // Success, len=12
+    resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+    resp.extend_from_slice(&tx);
+    resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08]); // XOR-MAPPED-ADDRESS
+    resp.extend_from_slice(&[0x00, 0x01]); // IPv4
+    resp.extend_from_slice(&port.to_be_bytes());
+    resp.extend_from_slice(&ip);
+
+    let parsed = parse_stun_binding_response(&resp, &tx).unwrap();
+    assert_eq!(parsed.to_string(), "203.0.113.42:54321");
+}
+
+#[test]
+fn replay_window_blocks_duplicates_and_old_packets() {
+    let mut w = ReplayWindow::default();
+    assert!(!w.check_and_record(0));
+    assert!(w.check_and_record(1));
+    assert!(!w.check_and_record(1)); // 重放被拒
+    assert!(w.check_and_record(5));
+    assert!(w.check_and_record(3)); // 窗口内乱序允许
+    assert!(!w.check_and_record(3)); // 二次重放被拒
+    assert!(w.check_and_record(100));
+    assert!(!w.check_and_record(36)); // 落后 >= 64 被拒
+    assert!(w.check_and_record(37)); // 恰好在窗口内允许
+}
+
+struct LoopbackPair {
+    node_a: Arc<P2pNode>,
+    node_b: Arc<P2pNode>,
+    a_pk: String,
+    b_pk: String,
+    dir_a: PathBuf,
+    dir_b: PathBuf,
+    inc_b_rx: mpsc::UnboundedReceiver<P2pIncomingEvent>,
+    bridge_ab: tokio::task::JoinHandle<()>,
+    bridge_ba: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackPair {
+    async fn spawn(tag: &str, timeout_ms: u64) -> Self {
+        let alice_keys = EchoKeyPair::generate();
+        let bob_keys = EchoKeyPair::generate();
+        let dir_a = tmp_dir(&format!("{tag}_a"));
+        let dir_b = tmp_dir(&format!("{tag}_b"));
+
+        let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+        let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+        let (inc_a_tx, _inc_a_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+        let (inc_b_tx, inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+
+        let cfg = P2pConfig {
+            enabled: true,
+            stun_servers: vec![], // 环回测试不连公网 STUN
+            timeout_ms,
+        };
+        let rt = Handle::current();
+        let noop_status = Arc::new(|_: P2pStatus| {});
+        let noop_prog = Arc::new(|_: P2pTransferProgress| {});
+        let local = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let node_a = Arc::new(P2pNode::spawn(
+            &rt,
+            alice_keys.clone(),
+            dir_a.clone(),
+            cfg.clone(),
+            false,
+            None,
+            local,
+            sig_a_tx,
+            inc_a_tx,
+            noop_status.clone(),
+            noop_prog.clone(),
+        ));
+        let node_b = Arc::new(P2pNode::spawn(
+            &rt,
+            bob_keys.clone(),
+            dir_b.clone(),
+            cfg,
+            false,
+            None,
+            local,
+            sig_b_tx,
+            inc_b_tx,
+            noop_status,
+            noop_prog,
+        ));
+
+        // 模拟 Nostr Gift Wrap 双向信令桥
+        let a_pk = alice_keys.pubkey_hex();
+        let b_pk = bob_keys.pubkey_hex();
+        let nb = node_b.clone();
+        let a_pk_c = a_pk.clone();
+        let bridge_ab = tokio::spawn(async move {
+            while let Some(sig) = sig_a_rx.recv().await {
+                nb.handle_signal(a_pk_c.clone(), sig.envelope);
+            }
+        });
+        let na = node_a.clone();
+        let b_pk_c = b_pk.clone();
+        let bridge_ba = tokio::spawn(async move {
+            while let Some(sig) = sig_b_rx.recv().await {
+                na.handle_signal(b_pk_c.clone(), sig.envelope);
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        Self {
+            node_a,
+            node_b,
+            a_pk,
+            b_pk,
+            dir_a,
+            dir_b,
+            inc_b_rx,
+            bridge_ab,
+            bridge_ba,
+        }
+    }
+
+    fn shutdown(self) {
+        self.node_a.shutdown();
+        self.node_b.shutdown();
+        self.bridge_ab.abort();
+        self.bridge_ba.abort();
+        let _ = fs::remove_dir_all(&self.dir_a);
+        let _ = fs::remove_dir_all(&self.dir_b);
+    }
+}
+
+fn make_file_offer(
+    transfer_id: &str,
+    message_id: &str,
+    conversation_id: String,
+    body: &str,
+    sha256: String,
+    size: u64,
+    file_name: &str,
+) -> P2pFileOffer {
+    P2pFileOffer {
+        transfer_id: transfer_id.to_string(),
+        message_id: message_id.to_string(),
+        conversation_id,
+        group_id: None,
+        group_title: None,
+        body: body.to_string(),
+        created_at: now_unix_secs(),
+        descriptor: ContentDescriptor {
+            sha256,
+            mime: "application/octet-stream".to_string(),
+            size,
+            file_name: file_name.to_string(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn loopback_handshake_text_and_chunked_file_with_resume() {
+    let mut pair = LoopbackPair::spawn("loopback", 3500).await;
+
+    // 1. 认证打洞建立 E2EE 会话
+    pair.node_a
+        .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
+        .await
+        .expect("loopback P2P handshake should succeed");
+    assert!(pair.node_a.has_active_session(&pair.b_pk));
+
+    // 2. 加密文字直发
+    pair.node_a
+        .send_text(
+            pair.b_pk.clone(),
+            P2pChatText {
+                message_id: "msg:p2p-hello".to_string(),
+                conversation_id: format!("dm:{}", pair.b_pk),
+                group_id: None,
+                group_title: None,
+                body: "P2P 直连加密消息".to_string(),
+                created_at: now_unix_secs(),
+            },
+        )
+        .await
+        .expect("P2P text should ack");
+
+    match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        P2pIncomingEvent::TextMessage {
+            account_pubkey,
+            peer_pubkey,
+            msg,
+        } => {
+            assert_eq!(account_pubkey, pair.b_pk);
+            assert_eq!(peer_pubkey, pair.a_pk);
+            assert_eq!(msg.body, "P2P 直连加密消息");
+        }
+        _ => panic!("expected TextMessage"),
+    }
+
+    // 3. 大文件分块传输 + 预先写入半截 .part 验证断点续传 + SHA-256 原子落盘
+    let payload: Vec<u8> = (0..45_000).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let src_file = pair.dir_a.join("video_sample.bin");
+    fs::write(&src_file, &payload).unwrap();
+    // 预先在 Bob 目录放置前 11_000 字节的 .part 模拟断线续传
+    fs::write(pair.dir_b.join(format!("{sha}.part")), &payload[..11_000]).unwrap();
+
+    let offer = make_file_offer(
+        "tx-resume-1",
+        "msg:file-1",
+        format!("dm:{}", pair.b_pk),
+        "视频文件",
+        sha.clone(),
+        payload.len() as u64,
+        "video_sample.bin",
+    );
+    pair.node_a
+        .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(4))
+        .await
+        .expect("chunked P2P file with resume should verify SHA-256");
+
+    match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        P2pIncomingEvent::FileReceived {
+            final_path, offer, ..
+        } => {
+            assert_eq!(offer.descriptor.sha256, sha);
+            assert_eq!(fs::read(&final_path).unwrap(), payload);
+            assert!(!pair.dir_b.join(format!("{sha}.part")).exists());
+        }
+        _ => panic!("expected FileReceived"),
+    }
+
+    pair.shutdown();
+}
+
+#[tokio::test]
+async fn sha256_mismatch_is_rejected_and_part_cleaned() {
+    let pair = LoopbackPair::spawn("corrupt", 3500).await;
+    pair.node_a
+        .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    let src_file = pair.dir_a.join("tampered.bin");
+    fs::write(&src_file, b"real bytes that do not match claimed hash").unwrap();
+    let fake_sha = "00".repeat(32);
+    let offer = make_file_offer(
+        "tx-bad",
+        "msg:bad",
+        format!("dm:{}", pair.b_pk),
+        "",
+        fake_sha.clone(),
+        41,
+        "tampered.bin",
+    );
+    let err = pair
+        .node_a
+        .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, P2pError::HashMismatch(_)));
+    assert!(!pair.dir_b.join(format!("{fake_sha}.part")).exists());
+
+    pair.shutdown();
+}
+
+#[tokio::test]
+async fn unreachable_peer_times_out_cleanly() {
+    let keys = EchoKeyPair::generate();
+    let dir = tmp_dir("timeout");
+    let (sig_tx, _sig_rx) = mpsc::unbounded_channel();
+    let (inc_tx, _inc_rx) = mpsc::unbounded_channel();
+    let node = P2pNode::spawn(
+        &Handle::current(),
+        keys,
+        dir.clone(),
+        P2pConfig {
+            enabled: true,
+            stun_servers: vec![],
+            timeout_ms: 3000,
+        },
+        false,
+        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        sig_tx,
+        inc_tx,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    );
+    let res = node
+        .connect_peer("ff".repeat(32), Duration::from_millis(300))
+        .await;
+    assert!(matches!(res, Err(P2pError::Timeout(_))));
+    node.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_policy_forbids_direct_p2p() {
+    let keys = EchoKeyPair::generate();
+    let dir = tmp_dir("proxy_block");
+    let (sig_tx, _) = mpsc::unbounded_channel();
+    let (inc_tx, _) = mpsc::unbounded_channel();
+    let node = P2pNode::spawn(
+        &Handle::current(),
+        keys,
+        dir.clone(),
+        P2pConfig {
+            enabled: true,
+            stun_servers: vec![],
+            timeout_ms: 3500,
+        },
+        true,
+        Some("已配置 HTTP/SOCKS5 代理且不支持 UDP 转发".to_string()),
+        None,
+        sig_tx,
+        inc_tx,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    );
+    let st = node.status();
+    assert!(st.blocked_by_proxy);
+    let err = node
+        .connect_peer("aa".repeat(32), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, P2pError::BlockedByProxy(_)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn peer_close_and_reconnect_reestablishes_session() {
+    let mut pair = LoopbackPair::spawn("reconn", 3500).await;
+    pair.node_a
+        .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(pair.node_a.has_active_session(&pair.b_pk));
+
+    // 模拟远端断线（发送 Close 信令）
+    let sid = pair.node_a.status().active_peers[0].session_id.clone();
+    pair.node_a.handle_signal(
+        pair.b_pk.clone(),
+        P2pSignalEnvelope {
+            v: P2P_PROTOCOL_VERSION,
+            session_id: sid,
+            kind: SignalKind::Close,
+            ephemeral_pubkey_hex: String::new(),
+            candidates: vec![],
+            capabilities: vec![],
+            ts: now_unix_secs(),
+            error_code: None,
+            nat_type: None,
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!pair.node_a.has_active_session(&pair.b_pk));
+
+    // 断线后重新打洞建连并正常收发消息
+    pair.node_a
+        .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(pair.node_a.has_active_session(&pair.b_pk));
+
+    pair.node_a
+        .send_text(
+            pair.b_pk.clone(),
+            P2pChatText {
+                message_id: "msg:after-reconnect".to_string(),
+                conversation_id: format!("dm:{}", pair.b_pk),
+                group_id: None,
+                group_title: None,
+                body: "断线重连后消息".to_string(),
+                created_at: now_unix_secs(),
+            },
+        )
+        .await
+        .unwrap();
+
+    match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        P2pIncomingEvent::TextMessage { msg, .. } => {
+            assert_eq!(msg.body, "断线重连后消息");
+        }
+        _ => panic!("expected TextMessage after reconnect"),
+    }
+
+    pair.shutdown();
+}
+
+#[test]
+fn stun_binding_ipv6_xor_mapped_decode() {
+    let tx = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+    ];
+    let target_ip: Ipv6Addr = "2001:db8::1234:5678".parse().unwrap();
+    let target_port: u16 = 44321;
+
+    let mut mask = [0u8; 16];
+    mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE);
+    mask[4..16].copy_from_slice(&tx);
+    let mut xaddr = [0u8; 16];
+    let raw_ip = target_ip.octets();
+    for i in 0..16 {
+        xaddr[i] = raw_ip[i] ^ mask[i];
+    }
+    let xport = target_port ^ 0x2112;
+
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&[0x01, 0x01, 0x00, 0x18]); // Success, len = 24
+    resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+    resp.extend_from_slice(&tx);
+    resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x14]); // XOR-MAPPED-ADDRESS, len = 20
+    resp.extend_from_slice(&[0x00, 0x02]); // IPv6 family
+    resp.extend_from_slice(&xport.to_be_bytes());
+    resp.extend_from_slice(&xaddr);
+
+    let parsed = parse_stun_binding_response(&resp, &tx).unwrap();
+    assert_eq!(parsed, SocketAddr::new(IpAddr::V6(target_ip), target_port));
+
+    // 同时验证 MAPPED-ADDRESS (0x0001) IPv6 回退解析
+    let mut fallback_resp = Vec::new();
+    fallback_resp.extend_from_slice(&[0x01, 0x01, 0x00, 0x18]);
+    fallback_resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+    fallback_resp.extend_from_slice(&tx);
+    fallback_resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x14]); // MAPPED-ADDRESS
+    fallback_resp.extend_from_slice(&[0x00, 0x02]); // IPv6
+    fallback_resp.extend_from_slice(&target_port.to_be_bytes());
+    fallback_resp.extend_from_slice(&raw_ip);
+
+    let parsed_fb = parse_stun_binding_response(&fallback_resp, &tx).unwrap();
+    assert_eq!(
+        parsed_fb,
+        SocketAddr::new(IpAddr::V6(target_ip), target_port)
+    );
+}
+
+#[test]
+fn classify_nat_type_distinguishes_cone_and_symmetric() {
+    let srv1: SocketAddr = "1.1.1.1:3478".parse().unwrap();
+    let srv2: SocketAddr = "8.8.8.8:19302".parse().unwrap();
+
+    // 单台观测不足以分类
+    let mut obs = HashMap::new();
+    obs.insert(srv1, "203.0.113.10:40000".parse().unwrap());
+    assert_eq!(classify_nat_type(&obs), NatType::Unknown);
+    assert_eq!(NatType::Unknown.as_status_str(), "unknown");
+    assert_eq!(NatType::Open.as_status_str(), "open_ipv6");
+
+    // 两台 STUN 映射同 IP 同端口 → Cone
+    obs.insert(srv2, "203.0.113.10:40000".parse().unwrap());
+    assert_eq!(classify_nat_type(&obs), NatType::Cone);
+    assert_eq!(NatType::Cone.as_status_str(), "cone");
+
+    // 同 IP 端口小步长递增 → EasySymmetric
+    obs.insert(srv2, "203.0.113.10:40004".parse().unwrap());
+    assert_eq!(
+        classify_nat_type(&obs),
+        NatType::EasySymmetric { stride: 4 }
+    );
+    assert_eq!(
+        NatType::EasySymmetric { stride: 4 }.as_status_str(),
+        "easy_symmetric"
+    );
+
+    // 同 IP 端口大跳变 → HardSymmetric
+    obs.insert(srv2, "203.0.113.10:45000".parse().unwrap());
+    assert_eq!(classify_nat_type(&obs), NatType::HardSymmetric);
+    assert_eq!(NatType::HardSymmetric.as_status_str(), "hard_symmetric");
+}
+
+#[test]
+fn virtual_tun_ipv4_filter_excludes_fake_ip_range() {
+    assert!(is_virtual_tun_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(is_virtual_tun_ipv4(Ipv4Addr::new(198, 18, 255, 255)));
+    assert!(is_virtual_tun_ipv4(Ipv4Addr::new(198, 19, 12, 34)));
+    assert!(!is_virtual_tun_ipv4(Ipv4Addr::new(192, 168, 1, 5)));
+    assert!(!is_virtual_tun_ipv4(Ipv4Addr::new(198, 17, 0, 1)));
+    assert!(!is_virtual_tun_ipv4(Ipv4Addr::new(198, 20, 0, 1)));
+}
+
+#[tokio::test]
+async fn pkt_data_auto_promotes_unconnected_session() {
+    let alice_keys = EchoKeyPair::generate();
+    let bob_keys = EchoKeyPair::generate();
+    let dir_b = tmp_dir("autopromote_b");
+    let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+    let (inc_b_tx, mut inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+
+    let cfg = P2pConfig {
+        enabled: true,
+        stun_servers: vec![],
+        timeout_ms: 4000,
+    };
+    let node_b = P2pNode::spawn(
+        &Handle::current(),
+        bob_keys.clone(),
+        dir_b.clone(),
+        cfg,
+        false,
+        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        sig_b_tx,
+        inc_b_tx,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let a_pk = alice_keys.pubkey_hex();
+    let sid = random_session_id();
+    let alice_eph = EchoKeyPair::generate();
+
+    // 发送空候选 Offer 给 Bob：Bob 派生会话密钥但无法收到 Probe，保持 !connected
+    node_b.handle_signal(
+        a_pk.clone(),
+        P2pSignalEnvelope {
+            v: P2P_PROTOCOL_VERSION,
+            session_id: hex::encode(sid),
+            kind: SignalKind::Offer,
+            ephemeral_pubkey_hex: alice_eph.pubkey_hex(),
+            candidates: vec![],
+            capabilities: default_capabilities(),
+            ts: now_unix_secs(),
+            error_code: None,
+            nat_type: None,
+        },
+    );
+
+    let answer = tokio::time::timeout(Duration::from_secs(2), sig_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .envelope;
+    assert_eq!(answer.kind, SignalKind::Answer);
+    let bob_addr: SocketAddr = answer.candidates[0].addr.parse().unwrap();
+    assert!(!node_b.has_active_session(&a_pk));
+
+    // 跳过 PKT_PROBE / PKT_PROBE_ACK，直接发送合法 AEAD 加密 PKT_DATA
+    let mut fake_alice = PeerSession::new(
+        bob_keys.pubkey_hex(),
+        sid,
+        true,
+        alice_eph,
+        Duration::from_secs(3),
+    );
+    fake_alice.candidates.push(bob_addr);
+    fake_alice.remote_addr = Some(bob_addr);
+    fake_alice.connected = true;
+    fake_alice
+        .ensure_keys(&answer.ephemeral_pubkey_hex)
+        .unwrap();
+
+    let frame = ControlFrame::ChatText(P2pChatText {
+        message_id: "msg:auto-promote".to_string(),
+        conversation_id: format!("dm:{a_pk}"),
+        group_id: None,
+        group_title: None,
+        body: "直接 PKT_DATA 自动建连".to_string(),
+        created_at: now_unix_secs(),
+    });
+    let json_bytes = serde_json::to_vec(&frame).unwrap();
+    let mut payload = Vec::with_capacity(1 + json_bytes.len());
+    payload.push(FRAME_JSON);
+    payload.extend_from_slice(&json_bytes);
+    let pkt = fake_alice.encrypt_data(&payload).unwrap();
+
+    let raw_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    raw_sock.send_to(&pkt, bob_addr).await.unwrap();
+
+    match tokio::time::timeout(Duration::from_secs(2), inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        P2pIncomingEvent::TextMessage {
+            account_pubkey,
+            peer_pubkey,
+            msg,
+        } => {
+            assert_eq!(account_pubkey, bob_keys.pubkey_hex());
+            assert_eq!(peer_pubkey, a_pk);
+            assert_eq!(msg.body, "直接 PKT_DATA 自动建连");
+        }
+        _ => panic!("expected TextMessage"),
+    }
+    assert!(node_b.has_active_session(&a_pk));
+    assert_eq!(node_b.status().active_peers[0].path_kind, "lan");
+
+    node_b.shutdown();
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn wide_replay_window_supports_2048_packets_and_rejects_replays() {
+    let mut w = BitReplayWindow::<32>::default();
+    assert!(!w.check_and_record(0));
+    assert!(w.check_and_record(1));
+    assert!(!w.check_and_record(1));
+    assert!(w.check_and_record(1500));
+    // 大窗口内乱序到达的旧包应被放行，且二次重放被拒
+    assert!(w.check_and_record(2));
+    assert!(!w.check_and_record(2));
+    assert!(w.check_and_record(1499));
+    assert!(!w.check_and_record(1499));
+    // 推进超过 2048 后边界外旧包被拒
+    assert!(w.check_and_record(3000));
+    assert!(!w.check_and_record(952)); // 3000 - 952 = 2048 >= 2048
+    assert!(w.check_and_record(953)); // 3000 - 953 = 2047 < 2048
+}
+
+#[test]
+fn sack_ack_frame_roundtrip_and_legacy_compat() {
+    // 无 SACK 时生成与旧版完全一致的紧凑帧
+    let legacy = encode_ack_frame_with_sack("tx-1", 4096, &[]);
+    assert_eq!(legacy.len(), 2 + 4 + 8);
+    let (tid, off, ranges) = decode_ack_frame_with_sack(&legacy).unwrap();
+    assert_eq!(tid, "tx-1");
+    assert_eq!(off, 4096);
+    assert!(ranges.is_empty());
+
+    // 带多段 SACK 区间往返无损
+    let sack = vec![(1340u32, 2680u32), (8040u32, 1340u32)];
+    let encoded = encode_ack_frame_with_sack("tx-2", 10_000, &sack);
+    let (tid2, off2, ranges2) = decode_ack_frame_with_sack(&encoded).unwrap();
+    assert_eq!(tid2, "tx-2");
+    assert_eq!(off2, 10_000);
+    assert_eq!(ranges2, sack);
+}
+
+#[test]
+fn verified_retry_requires_same_peer_transfer_and_hash() {
+    let entry = VerifiedTransfer {
+        peer: "alice".into(),
+        id: "tx".into(),
+        sha: "hash".into(),
+        at: Instant::now(),
+    };
+    assert!(entry.matches("alice", "tx", "hash"));
+    assert!(!entry.matches("bob", "tx", "hash"));
+    assert!(!entry.matches("alice", "other", "hash"));
+    assert!(!entry.matches("alice", "tx", "other"));
+}
+
+#[test]
+fn file_chunks_fit_udp_budget_with_variable_transfer_ids() {
+    for len in [1, 37, 255] {
+        let id = "x".repeat(len);
+        let data = vec![42; file_chunk_size(&id)];
+        let frame = encode_chunk_frame(&id, 0, &data);
+        assert!(frame.len() + 30 + 16 <= 1200);
+        let (decoded, _, bytes) = decode_chunk_frame(&frame).unwrap();
+        assert_eq!(decoded, id);
+        assert_eq!(bytes, data.as_slice());
+    }
+}
+
+#[test]
+fn sack_caps_ranges_and_preserves_large_offsets() {
+    let ranges: Vec<_> = (1..=20u32).map(|i| (i * 8, 4)).collect();
+    let frame = encode_ack_frame_with_sack("tx", 1u64 << 33, &ranges);
+    let (_, offset, decoded) = decode_ack_frame_with_sack(&frame).unwrap();
+    assert_eq!(offset, 1u64 << 33);
+    assert_eq!(decoded, ranges[..P2P_MAX_SACK_RANGES]);
+    for len in 0..12 {
+        assert!(decode_ack_frame_with_sack(&frame[..len]).is_none());
+    }
+}
+
+#[test]
+fn incoming_ooo_reassembly_and_sack_ranges() {
+    let dir = tmp_dir("ooo_test");
+    let part_path = dir.join("sample.part");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .unwrap();
+    let data = b"AAAABBBBCCCCDDDD";
+    let sha = sha256_hex(data);
+    let now = Instant::now();
+    let mut inc = IncomingTransfer {
+        peer_pubkey: "aa".repeat(32),
+        offer: make_file_offer(
+            "tx-ooo",
+            "msg:ooo",
+            "dm:test".to_string(),
+            "",
+            sha.clone(),
+            data.len() as u64,
+            "sample.bin",
+        ),
+        part_path: part_path.clone(),
+        writer: BufWriter::with_capacity(P2P_WRITE_BUF_BYTES, file),
+        hasher: Some(Sha256::new()),
+        received_offset: 0,
+        ooo_chunks: BTreeMap::new(),
+        ooo_bytes: 0,
+        chunks_since_ack: 0,
+        ack_dirty: false,
+        last_ack_sent: now,
+        last_progress_bytes: 0,
+        last_progress_at: now,
+        last_activity: now,
+    };
+
+    // 先乱序到达第 2、4、3 块
+    assert_eq!(inc.insert_and_drain(4, b"BBBB").unwrap(), (false, true));
+    let _ = inc.insert_and_drain(4, b"BBBB").unwrap();
+    assert_eq!(inc.ooo_bytes, 4);
+    assert_eq!(inc.insert_and_drain(12, b"DDDD").unwrap(), (false, true));
+    assert_eq!(inc.build_sack_ranges(), vec![(4, 4), (12, 4)]);
+    assert_eq!(inc.insert_and_drain(8, b"CCCC").unwrap(), (false, true));
+    // 4..8, 8..12, 12..16 自动合并为单段 SACK (4, 12)
+    assert_eq!(inc.build_sack_ranges(), vec![(4, 12)]);
+
+    // 最后补齐第 1 块，一次性衔接全部 16 字节并完成流式 SHA-256
+    assert_eq!(inc.insert_and_drain(0, b"AAAA").unwrap(), (true, false));
+    assert_eq!(inc.received_offset, 16);
+    assert_eq!(inc.ooo_bytes, 0);
+    assert!(inc.ooo_chunks.is_empty());
+    inc.writer.flush().unwrap();
+    let digest = hex::encode(inc.hasher.take().unwrap().finalize());
+    assert_eq!(digest, sha);
+    assert_eq!(fs::read(&part_path).unwrap(), data);
+    drop(inc);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_window_large_file_transfers_with_streaming_sha256() {
+    let mut pair = LoopbackPair::spawn("big", 4000).await;
+    pair.node_a
+        .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    // 512 KB 跨多轮 256KB 读缓存与动态拥塞窗口验证
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let src_file = pair.dir_a.join("photo_512k.bin");
+    fs::write(&src_file, &payload).unwrap();
+    let offer = make_file_offer(
+        "tx-big-512k",
+        "msg:big-512k",
+        format!("dm:{}", pair.b_pk),
+        "",
+        sha,
+        payload.len() as u64,
+        "photo_512k.bin",
+    );
+    pair.node_a
+        .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(5))
+        .await
+        .expect("512KB multi-window P2P transfer should succeed");
+
+    match tokio::time::timeout(Duration::from_secs(3), pair.inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        P2pIncomingEvent::FileReceived { final_path, .. } => {
+            assert_eq!(fs::read(&final_path).unwrap(), payload);
+        }
+        _ => panic!("expected FileReceived"),
+    }
+
+    pair.shutdown();
+}
+
+#[test]
+fn incoming_disk_write_error_is_propagated_not_swallowed() {
+    let dir = tmp_dir("write_err");
+    let ro_path = dir.join("readonly.part");
+    fs::write(&ro_path, b"").unwrap();
+    // 以只读模式打开文件句柄，强制触发底层 write_all 失败（跨平台稳定复现磁盘写错误）
+    let file = File::open(&ro_path).unwrap();
+    let data = b"hello world data";
+    let sha = sha256_hex(data);
+    let now = Instant::now();
+    let mut inc = IncomingTransfer {
+        peer_pubkey: "aa".repeat(32),
+        offer: make_file_offer(
+            "tx-ro",
+            "msg:ro",
+            "dm:test".to_string(),
+            "",
+            sha,
+            data.len() as u64,
+            "ro.bin",
+        ),
+        part_path: ro_path,
+        // 容量 1 字节确保 write_all 立即穿透到底层只读文件返回 Err
+        writer: BufWriter::with_capacity(1, file),
+        hasher: Some(Sha256::new()),
+        received_offset: 0,
+        ooo_chunks: BTreeMap::new(),
+        ooo_bytes: 0,
+        chunks_since_ack: 0,
+        ack_dirty: false,
+        last_ack_sent: now,
+        last_progress_bytes: 0,
+        last_progress_at: now,
+        last_activity: now,
+    };
+    assert!(inc.insert_and_drain(0, data).is_err());
+    assert_eq!(inc.received_offset, 0);
+    drop(inc);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn receiver_dm_progress_uses_sender_conversation_id_and_cancel_returns_cancelled() {
+    let alice_keys = EchoKeyPair::generate();
+    let bob_keys = EchoKeyPair::generate();
+    let dir_a = tmp_dir("prog_a");
+    let dir_b = tmp_dir("prog_b");
+    let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+    let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+    let (inc_a_tx, _inc_a_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+    let (inc_b_tx, mut inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+
+    let bob_progress = Arc::new(Mutex::new(Vec::<P2pTransferProgress>::new()));
+    let bob_progress_cb = bob_progress.clone();
+    let cfg = P2pConfig {
+        enabled: true,
+        stun_servers: vec![],
+        timeout_ms: 3500,
+    };
+    let local = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let rt = Handle::current();
+    let node_a = Arc::new(P2pNode::spawn(
+        &rt,
+        alice_keys.clone(),
+        dir_a.clone(),
+        cfg.clone(),
+        false,
+        None,
+        local,
+        sig_a_tx,
+        inc_a_tx,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    ));
+    let node_b = Arc::new(P2pNode::spawn(
+        &rt,
+        bob_keys.clone(),
+        dir_b.clone(),
+        cfg,
+        false,
+        None,
+        local,
+        sig_b_tx,
+        inc_b_tx,
+        Arc::new(|_| {}),
+        Arc::new(move |prog| bob_progress_cb.lock().unwrap().push(prog)),
+    ));
+
+    let a_pk = alice_keys.pubkey_hex();
+    let b_pk = bob_keys.pubkey_hex();
+    let nb = node_b.clone();
+    let a_pk_c = a_pk.clone();
+    let bridge_ab = tokio::spawn(async move {
+        while let Some(sig) = sig_a_rx.recv().await {
+            nb.handle_signal(a_pk_c.clone(), sig.envelope);
+        }
+    });
+    let na = node_a.clone();
+    let b_pk_c = b_pk.clone();
+    let bridge_ba = tokio::spawn(async move {
+        while let Some(sig) = sig_b_rx.recv().await {
+            na.handle_signal(b_pk_c.clone(), sig.envelope);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    node_a
+        .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    // 1. 验证接收方私聊进度事件的 conversation_id 归属为 dm:{alice_pk}（而非发送方视角的 dm:{bob_pk}）
+    let payload: Vec<u8> = (0..64_000).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let src_file = dir_a.join("dm_progress.bin");
+    fs::write(&src_file, &payload).unwrap();
+    let offer = make_file_offer(
+        "tx-prog-dm",
+        "msg:prog-dm",
+        format!("dm:{b_pk}"),
+        "",
+        sha,
+        payload.len() as u64,
+        "dm_progress.bin",
+    );
+    node_a
+        .send_file(b_pk.clone(), offer, src_file, Duration::from_secs(4))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), inc_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let events = bob_progress.lock().unwrap().clone();
+    assert!(!events.is_empty());
+    assert!(events
+        .iter()
+        .all(|p| !p.outgoing && p.conversation_id == format!("dm:{a_pk}")));
+
+    // 2. 验证发送方主动取消返回结构化 P2pError::Cancelled（供上层阻止降级）
+    let dummy = dir_a.join("cancel_me.bin");
+    let dummy_bytes = vec![7u8; 32 * 1024];
+    fs::write(&dummy, &dummy_bytes).unwrap();
+    let cancel_offer = make_file_offer(
+        "tx-cancel-local",
+        "msg:cancel-local",
+        format!("dm:{b_pk}"),
+        "",
+        sha256_hex(&dummy_bytes),
+        dummy_bytes.len() as u64,
+        "cancel_me.bin",
+    );
+    let na_cancel = node_a.clone();
+    let b_pk_cancel = "cc".repeat(32); // 不可达对端，确保传输处于等待状态可稳定取消
+    let send_task = tokio::spawn(async move {
+        na_cancel
+            .send_file(b_pk_cancel, cancel_offer, dummy, Duration::from_secs(5))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    node_a.cancel_transfer("tx-cancel-local".to_string());
+    let res = send_task.await.unwrap();
+    assert!(matches!(res, Err(P2pError::Cancelled)));
+
+    node_a.shutdown();
+    node_b.shutdown();
+    bridge_ab.abort();
+    bridge_ba.abort();
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}

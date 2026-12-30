@@ -225,6 +225,24 @@ impl Storage {
             );
             CREATE INDEX IF NOT EXISTS idx_outbox_due
                 ON outbox_tasks(status, next_attempt_at ASC);
+
+            -- Nostr 小内容分片持久化重组暂存表（支持跨重连/重启恢复，24h 自动清理）
+            CREATE TABLE IF NOT EXISTS nostr_media_chunks (
+                sender_pubkey TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                chunk_idx INTEGER NOT NULL,
+                total_chunks INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                total_size INTEGER NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                data BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(sender_pubkey, message_id, chunk_idx)
+            );
+            CREATE INDEX IF NOT EXISTS idx_nostr_chunks_updated
+                ON nostr_media_chunks(updated_at ASC);
             ",
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
