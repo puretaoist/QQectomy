@@ -569,7 +569,9 @@ fn spawn_relay_worker(
                                         update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), None, &on_status);
                                     }
                                     if !retries.is_empty() {
-                                        if !feed_flush_texts(&mut write, retries.iter().map(|e| e.wire.to_string())).await {
+                                        let retry_wires: Vec<String> =
+                                            retries.iter().map(|e| e.wire.to_string()).collect();
+                                        if !feed_flush_texts(&mut write, retry_wires).await {
                                             disconnect = "重试写入失败".to_owned();
                                             break;
                                         }
@@ -1019,7 +1021,7 @@ async fn connect_ws_with_optional_proxy(
     Ok(ws_stream)
 }
 
-async fn feed_flush_texts<S, E>(write: &mut S, texts: impl IntoIterator<Item = String>) -> bool
+async fn feed_flush_texts<S, E>(write: &mut S, texts: Vec<String>) -> bool
 where
     S: futures_util::Sink<WsMsg, Error = E> + Unpin,
 {
