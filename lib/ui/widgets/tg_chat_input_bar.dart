@@ -61,114 +61,37 @@ class TgChatInputBar extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              // 录音提示条（平滑展开/收起）
-              AnimatedSwitcher(
-                duration: Motion.fast,
-                switchInCurve: Motion.enter,
-                switchOutCurve: Motion.exit,
-                transitionBuilder: (child, anim) => SizeTransition(
-                  sizeFactor: anim,
-                  alignment: Alignment.bottomCenter,
-                  child: FadeTransition(opacity: anim, child: child),
+              _animatedStrip(
+                visible: recording,
+                keyName: 'voice-rec-strip',
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                icon: Icons.mic_rounded,
+                iconColor: TelegramColors.danger,
+                text: '正在录制语音（AAC 32kbps）… 点右侧停止',
+                maxLines: 2,
+                trailing: TextButton(
+                  onPressed: onCancelVoice,
+                  style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                  child: const Text('取消'),
                 ),
-                child: !recording
-                    ? const SizedBox.shrink()
-                    : Padding(
-                        key: const ValueKey<String>('voice-rec-strip'),
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: GlassSurface.capsule(
-                          radius: 18,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              Icon(
-                                Icons.mic_rounded,
-                                color: TelegramColors.danger,
-                                size: 18,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '正在录制语音（AAC 32kbps）… 点右侧停止',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: TelegramColors.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              TextButton(
-                                onPressed: onCancelVoice,
-                                style: TextButton.styleFrom(
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                child: const Text('取消'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
               ),
-
-              // 待发附件条（平滑展开/收起）
-              AnimatedSwitcher(
-                duration: Motion.fast,
-                switchInCurve: Motion.enter,
-                switchOutCurve: Motion.exit,
-                transitionBuilder: (child, anim) => SizeTransition(
-                  sizeFactor: anim,
-                  alignment: Alignment.bottomCenter,
-                  child: FadeTransition(opacity: anim, child: child),
+              _animatedStrip(
+                visible: pendingFileName != null,
+                keyName: 'pending-file-strip',
+                padding: const EdgeInsets.only(left: 14, right: 6, top: 4, bottom: 4),
+                icon: Icons.mail_outline_rounded,
+                iconColor: TelegramColors.accent,
+                text: '待发附件（自动走邮箱兜底）：${pendingFileName ?? ''}',
+                maxLines: 1,
+                trailing: IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 18,
+                    color: TelegramColors.textSecondary,
+                  ),
+                  onPressed: onClearPendingFile,
                 ),
-                child: pendingFileName == null
-                    ? const SizedBox.shrink()
-                    : Padding(
-                        key: const ValueKey<String>('pending-file-strip'),
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: GlassSurface.capsule(
-                          radius: 18,
-                          padding: const EdgeInsets.only(
-                            left: 14,
-                            right: 6,
-                            top: 4,
-                            bottom: 4,
-                          ),
-                          child: Row(
-                            children: <Widget>[
-                              Icon(
-                                Icons.mail_outline_rounded,
-                                size: 18,
-                                color: TelegramColors.accent,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '待发附件（自动走邮箱兜底）：$pendingFileName',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: TelegramColors.textPrimary,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                icon: Icon(
-                                  Icons.close_rounded,
-                                  size: 18,
-                                  color: TelegramColors.textSecondary,
-                                ),
-                                onPressed: onClearPendingFile,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
               ),
 
               // 主输入岛：回形针、输入框、发送/语音同处一条玻璃胶囊内
@@ -386,3 +309,52 @@ class _SendGlyphPainter extends CustomPainter {
   @override
   bool shouldRepaint(_SendGlyphPainter oldDelegate) => false;
 }
+
+Widget _animatedStrip({
+  required bool visible,
+  required String keyName,
+  required EdgeInsetsGeometry padding,
+  required IconData icon,
+  required Color iconColor,
+  required String text,
+  required int maxLines,
+  required Widget trailing,
+}) =>
+    AnimatedSwitcher(
+      duration: Motion.fast,
+      switchInCurve: Motion.enter,
+      switchOutCurve: Motion.exit,
+      transitionBuilder: (child, anim) => SizeTransition(
+        sizeFactor: anim,
+        alignment: Alignment.bottomCenter,
+        child: FadeTransition(opacity: anim, child: child),
+      ),
+      child: !visible
+          ? const SizedBox.shrink()
+          : Padding(
+              key: ValueKey<String>(keyName),
+              padding: const EdgeInsets.only(bottom: 6),
+              child: GlassSurface.capsule(
+                radius: 18,
+                padding: padding,
+                child: Row(
+                  children: <Widget>[
+                    Icon(icon, color: iconColor, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        text,
+                        maxLines: maxLines,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: TelegramColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    trailing,
+                  ],
+                ),
+              ),
+            ),
+    );

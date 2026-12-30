@@ -24,10 +24,6 @@ mixin _EchoAccounts on _EchoMedia {
     }
   }
 
-  Future<void> importNsec(String nsec) async {
-    await importAccount(nsec: nsec);
-  }
-
   /// 显式二次确认导出私钥（普通 `get_identity` 永不返回 `nsec`）。
   Future<String> exportNsec({required bool confirm, String? pin}) async {
     final raw = (await client.command(Cmd.exportNsec, <String, dynamic>{
@@ -77,14 +73,11 @@ mixin _EchoAccounts on _EchoMedia {
     await _reloadAccount();
   }
 
-  Future<void> updateAccountNote(String pubkeyHex, String localNote) async {
-    await client.command(Cmd.updateAccountNote, <String, dynamic>{
-      'pubkey_hex': pubkeyHex,
-      'local_note': localNote,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> updateAccountNote(String pubkeyHex, String localNote) =>
+      _runAndReload(Cmd.updateAccountNote, <String, dynamic>{
+        'pubkey_hex': pubkeyHex,
+        'local_note': localNote,
+      });
 
   Future<void> deleteAccount({
     required String pubkeyHex,

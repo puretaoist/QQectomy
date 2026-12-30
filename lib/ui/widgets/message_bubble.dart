@@ -62,73 +62,87 @@ class MessageBubble extends StatelessWidget {
     final showStatus = outgoing &&
         !message.isTryingP2p &&
         message.status != MessageStatus.failed;
+
+    Widget buildMetaRow(
+      Color color, {
+      required double lockSize,
+      required double timeGap,
+      required double timeSize,
+      required double statusSize,
+      double? timeHeight,
+    }) =>
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (message.status == MessageStatus.failed)
+              Icon(
+                Icons.error_outline,
+                size: 11.5,
+                color: TelegramColors.danger,
+                semanticLabel: '发送失败',
+              )
+            else if (message.isTryingP2p)
+              const SizedBox.square(
+                dimension: 11.5,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.5,
+                  color: Colors.grey,
+                  semanticsLabel: '正在尝试 P2P 直连',
+                ),
+              )
+            else
+              Icon(
+                switch (message.transport) {
+                  TransportKind.p2p => Icons.swap_horiz_rounded,
+                  TransportKind.nostr => Icons.bolt,
+                  TransportKind.email => Icons.mail_outline,
+                },
+                size: 11.5,
+                color: message.deliveredAfterP2pFailure
+                    ? Colors.orangeAccent
+                    : message.transport == TransportKind.p2p
+                        ? TelegramColors.online
+                        : color,
+                semanticLabel: message.deliveryDescription,
+              ),
+            const SizedBox(width: 2),
+            Icon(
+              message.encrypted ? Icons.lock : Icons.lock_open,
+              size: lockSize,
+              color: message.encrypted ? color : Colors.orangeAccent,
+            ),
+            SizedBox(width: timeGap),
+            Text(
+              timeStr,
+              style: TextStyle(fontSize: timeSize, color: color, height: timeHeight),
+            ),
+            if (showStatus) ...<Widget>[
+              const SizedBox(width: 3),
+              Icon(
+                switch (message.status) {
+                  MessageStatus.sending => Icons.schedule,
+                  MessageStatus.delivered => Icons.done_all,
+                  MessageStatus.unconfirmed => Icons.help_outline,
+                  _ => Icons.done,
+                },
+                semanticLabel: message.deliveryStatusLabel,
+                size: statusSize,
+                color: color,
+              ),
+            ],
+          ],
+        );
+
     if (sticker &&
         stickerPath != null &&
         stickerPath.isNotEmpty &&
         File(stickerPath).existsSync()) {
-      final stickerMeta = Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (message.status == MessageStatus.failed)
-            Icon(Icons.error_outline,
-                size: 11.5,
-                color: TelegramColors.danger,
-                semanticLabel: '发送失败')
-          else if (message.isTryingP2p)
-            const SizedBox.square(
-              dimension: 11.5,
-              child: CircularProgressIndicator(
-                strokeWidth: 1.5,
-                color: Colors.grey,
-                semanticsLabel: '正在尝试 P2P 直连',
-              ),
-            )
-          else
-            Icon(
-              switch (message.transport) {
-                TransportKind.p2p => Icons.swap_horiz_rounded,
-                TransportKind.nostr => Icons.bolt,
-                TransportKind.email => Icons.mail_outline,
-              },
-              size: 11.5,
-              color: message.deliveredAfterP2pFailure
-                  ? Colors.orangeAccent
-                  : message.transport == TransportKind.p2p
-                      ? TelegramColors.online
-                      : TelegramColors.textSecondary,
-              semanticLabel: message.deliveryDescription,
-            ),
-          const SizedBox(width: 2),
-          Icon(
-            message.encrypted ? Icons.lock : Icons.lock_open,
-            size: 10,
-            color: message.encrypted
-                ? TelegramColors.textSecondary
-                : Colors.orangeAccent,
-          ),
-          const SizedBox(width: 3),
-          Text(
-            timeStr,
-            style: TextStyle(
-              fontSize: 11,
-              color: TelegramColors.textSecondary,
-            ),
-          ),
-          if (showStatus) ...[
-            const SizedBox(width: 3),
-            Icon(
-              switch (message.status) {
-                MessageStatus.sending => Icons.schedule,
-                MessageStatus.delivered => Icons.done_all,
-                MessageStatus.unconfirmed => Icons.help_outline,
-                _ => Icons.done,
-              },
-              semanticLabel: message.deliveryStatusLabel,
-              size: 12,
-              color: TelegramColors.textSecondary,
-            ),
-          ],
-        ],
+      final stickerMeta = buildMetaRow(
+        TelegramColors.textSecondary,
+        lockSize: 10,
+        timeGap: 3,
+        timeSize: 11,
+        statusSize: 12,
       );
       return Padding(
         padding: EdgeInsets.only(
@@ -204,62 +218,13 @@ class MessageBubble extends StatelessWidget {
       );
     }
 
-    final metaWidget = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        if (message.status == MessageStatus.failed)
-          Icon(Icons.error_outline,
-              size: 11.5, color: TelegramColors.danger, semanticLabel: '发送失败')
-        else if (message.isTryingP2p)
-          const SizedBox.square(
-            dimension: 11.5,
-            child: CircularProgressIndicator(
-              strokeWidth: 1.5,
-              color: Colors.grey,
-              semanticsLabel: '正在尝试 P2P 直连',
-            ),
-          )
-        else
-          Icon(
-            switch (message.transport) {
-              TransportKind.p2p => Icons.swap_horiz_rounded,
-              TransportKind.nostr => Icons.bolt,
-              TransportKind.email => Icons.mail_outline,
-            },
-            size: 11.5,
-            color: message.deliveredAfterP2pFailure
-                ? Colors.orangeAccent
-                : message.transport == TransportKind.p2p
-                    ? TelegramColors.online
-                    : metaColor,
-            semanticLabel: message.deliveryDescription,
-          ),
-        const SizedBox(width: 2),
-        Icon(
-          message.encrypted ? Icons.lock : Icons.lock_open,
-          size: 10.5,
-          color: message.encrypted ? metaColor : Colors.orangeAccent,
-        ),
-        const SizedBox(width: 4),
-        Text(
-          timeStr,
-          style: TextStyle(fontSize: 11.5, color: metaColor, height: 1.0),
-        ),
-        if (showStatus) ...<Widget>[
-          const SizedBox(width: 3),
-          Icon(
-            switch (message.status) {
-              MessageStatus.sending => Icons.schedule,
-              MessageStatus.delivered => Icons.done_all,
-              MessageStatus.unconfirmed => Icons.help_outline,
-              _ => Icons.done,
-            },
-            semanticLabel: message.deliveryStatusLabel,
-            size: 13,
-            color: metaColor,
-          ),
-        ],
-      ],
+    final metaWidget = buildMetaRow(
+      metaColor,
+      lockSize: 10.5,
+      timeGap: 4,
+      timeSize: 11.5,
+      statusSize: 13,
+      timeHeight: 1.0,
     );
 
     final metaWidth =

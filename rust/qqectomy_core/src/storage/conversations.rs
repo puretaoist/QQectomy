@@ -1,5 +1,10 @@
 use super::*;
 
+const CONV_COLS: &str = "id, kind, title, peer_pubkey, peer_email, members_json, \
+    last_message, last_time, unread_count, preferred_route, \
+    request_state, group_owner, group_version, left_or_removed, muted, \
+    avatar_sha256";
+
 impl Storage {
     /// 事务合并重复会话（例如旧 `mail:<email>` 与新绑定 `dm:<pubkey>` 合并，不丢消息/线程/未读）。
     pub fn merge_conversations_tx(&self, from_id: &str, into_id: &str) -> Result<(), StorageError> {
@@ -9,11 +14,7 @@ impl Storage {
         let tx = self.conn.unchecked_transaction()?;
         if let Some(old_conv) = tx
             .query_row(
-                "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
-                        last_message, last_time, unread_count, preferred_route,
-                        request_state, group_owner, group_version, left_or_removed, muted,
-                        avatar_sha256
-                 FROM conversations WHERE id = ?1",
+                &format!("SELECT {CONV_COLS} FROM conversations WHERE id = ?1"),
                 params![from_id],
                 row_to_conversation,
             )
@@ -76,34 +77,32 @@ impl Storage {
         let route = route_to_str(c.preferred_route);
         let members_json = serde_json::to_string(&c.members)?;
         self.conn.execute(
-            "INSERT INTO conversations(
-                id, kind, title, peer_pubkey, peer_email, members_json,
-                last_message, last_time, unread_count, preferred_route,
-                request_state, group_owner, group_version, left_or_removed, muted,
-                avatar_sha256
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
-             ON CONFLICT(id) DO UPDATE SET
-                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
-                peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
-                peer_email = COALESCE(excluded.peer_email, conversations.peer_email),
-                members_json = excluded.members_json,
-                last_message = CASE
-                    WHEN excluded.last_message != '' AND excluded.last_time >= conversations.last_time
-                        THEN excluded.last_message
-                    ELSE conversations.last_message
-                END,
-                last_time = MAX(conversations.last_time, excluded.last_time),
-                unread_count = CASE
-                    WHEN excluded.unread_count > conversations.unread_count THEN excluded.unread_count
-                    ELSE conversations.unread_count
-                END,
-                preferred_route = excluded.preferred_route,
-                request_state = excluded.request_state,
-                group_owner = COALESCE(excluded.group_owner, conversations.group_owner),
-                group_version = MAX(conversations.group_version, excluded.group_version),
-                left_or_removed = excluded.left_or_removed,
-                muted = excluded.muted,
-                avatar_sha256 = excluded.avatar_sha256",
+            &format!(
+                "INSERT INTO conversations({CONV_COLS}) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
+                    peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
+                    peer_email = COALESCE(excluded.peer_email, conversations.peer_email),
+                    members_json = excluded.members_json,
+                    last_message = CASE
+                        WHEN excluded.last_message != '' AND excluded.last_time >= conversations.last_time
+                            THEN excluded.last_message
+                        ELSE conversations.last_message
+                    END,
+                    last_time = MAX(conversations.last_time, excluded.last_time),
+                    unread_count = CASE
+                        WHEN excluded.unread_count > conversations.unread_count THEN excluded.unread_count
+                        ELSE conversations.unread_count
+                    END,
+                    preferred_route = excluded.preferred_route,
+                    request_state = excluded.request_state,
+                    group_owner = COALESCE(excluded.group_owner, conversations.group_owner),
+                    group_version = MAX(conversations.group_version, excluded.group_version),
+                    left_or_removed = excluded.left_or_removed,
+                    muted = excluded.muted,
+                    avatar_sha256 = excluded.avatar_sha256"
+            ),
             params![
                 c.id,
                 kind,
@@ -130,11 +129,7 @@ impl Storage {
         let mut conv = self
             .conn
             .query_row(
-                "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
-                        last_message, last_time, unread_count, preferred_route,
-                        request_state, group_owner, group_version, left_or_removed, muted,
-                        avatar_sha256
-                 FROM conversations WHERE id = ?1",
+                &format!("SELECT {CONV_COLS} FROM conversations WHERE id = ?1"),
                 params![id],
                 row_to_conversation,
             )
@@ -146,15 +141,12 @@ impl Storage {
     }
 
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, title, peer_pubkey, peer_email, members_json,
-                    last_message, last_time, unread_count, preferred_route,
-                    request_state, group_owner, group_version, left_or_removed, muted,
-                    avatar_sha256
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CONV_COLS}
              FROM conversations
              WHERE request_state != 'rejected'
-             ORDER BY last_time DESC, id ASC",
-        )?;
+             ORDER BY last_time DESC, id ASC"
+        ))?;
         let rows = stmt.query_map([], row_to_conversation)?;
         let mut out = Vec::new();
         for r in rows {
@@ -245,6 +237,20 @@ impl Storage {
         Ok(())
     }
 
+    fn recount_unread(&self, conversation_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE conversations
+             SET unread_count = (
+                 SELECT COUNT(*) FROM messages
+                 WHERE conversation_id = ?1 AND outgoing = 0
+                   AND rowid > read_seq
+             )
+             WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_conversation_read_through(
         &self,
         id: &str,
@@ -258,16 +264,7 @@ impl Storage {
                  WHERE id = ?1",
                 params![id, msg_id],
             )?;
-            self.conn.execute(
-                "UPDATE conversations
-                 SET unread_count = (
-                     SELECT COUNT(*) FROM messages
-                     WHERE conversation_id = ?1 AND outgoing = 0
-                       AND rowid > read_seq
-                 )
-                 WHERE id = ?1",
-                params![id],
-            )?;
+            self.recount_unread(id)?;
         } else if let Some(ts) = up_to_ts {
             self.conn.execute(
                 "UPDATE conversations
@@ -275,16 +272,7 @@ impl Storage {
                  WHERE id = ?1",
                 params![id, ts],
             )?;
-            self.conn.execute(
-                "UPDATE conversations
-                 SET unread_count = (
-                     SELECT COUNT(*) FROM messages
-                     WHERE conversation_id = ?1 AND outgoing = 0
-                       AND rowid > read_seq
-                 )
-                 WHERE id = ?1",
-                params![id],
-            )?;
+            self.recount_unread(id)?;
         } else {
             self.mark_conversation_read(id)?;
         }

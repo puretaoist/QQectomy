@@ -5,10 +5,7 @@ class AppBreakpoints {
   const AppBreakpoints._();
 
   static const double tablet = 600;
-  static const double expanded = 840;
-  static const double contentMaxWidth = 720;
   static const double bubbleMaxWidth = 520;
-  static const double sidebarTabBarReserve = 72;
 
   static bool isTablet(double width) => width >= tablet;
 

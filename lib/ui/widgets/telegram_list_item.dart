@@ -372,3 +372,99 @@ class TgButton extends StatelessWidget {
     );
   }
 }
+
+/// 统一的 Telegram 风格圆角分组卡片容器（供设置页与个人资料页复用）。
+class TgCard extends StatelessWidget {
+  const TgCard({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(14),
+    this.inset = 12,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+  final double inset;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: EdgeInsets.symmetric(horizontal: inset),
+        child: Container(
+          padding: padding,
+          decoration: BoxDecoration(
+            color: TelegramColors.isDark
+                ? TelegramColors.bgHeader
+                : TelegramColors.bgSidebar,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: child,
+        ),
+      );
+}
+
+/// 通用单输入框确认弹窗（自动管理 controller 生命周期）。
+Future<String?> showTgPromptDialog(
+  BuildContext context, {
+  required String title,
+  required String label,
+  String initialText = '',
+  String? hintText,
+  String confirmLabel = '保存',
+  bool obscureText = false,
+  TextInputType? keyboardType,
+}) async {
+  final ctl = TextEditingController(text: initialText);
+  try {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          obscureText: obscureText,
+          keyboardType: keyboardType,
+          decoration: InputDecoration(labelText: label, hintText: hintText),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dlgCtx, true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    return ok == true ? ctl.text : null;
+  } finally {
+    if (obscureText) ctl.clear();
+    ctl.dispose();
+  }
+}
+
+/// 执行异步操作并在异常时自动通过 SnackBar 提示。
+Future<bool> runWithErrorSnackBar(
+  ScaffoldMessengerState messenger,
+  Future<void> Function() action, {
+  String? successText,
+}) async {
+  try {
+    await action();
+    if (successText != null) {
+      messenger.showSnackBar(SnackBar(content: Text(successText)));
+    }
+    return true;
+  } on Object catch (e) {
+    messenger.showSnackBar(SnackBar(content: Text('$e')));
+    return false;
+  }
+}
+
+String formatByteSize(int bytes) {
+  if (bytes < 1024) return '${bytes}B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+}

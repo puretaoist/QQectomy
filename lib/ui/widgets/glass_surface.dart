@@ -8,7 +8,7 @@ import 'package:flutter/material.dart';
 import '../theme/telegram_theme.dart';
 import 'glass_capsule_border.dart';
 
-enum _GlassKind { custom, mainTabs, chatTop, input }
+enum _GlassKind { mainTabs, chatTop, input }
 
 /// 对应 Telegram `DownscaleScrollableNoiseSuppressor` 的玻璃滤镜链：
 /// `blur` 模糊 + `Saturation` 饱和度增强，经 `ImageFilter.compose` 合并为
@@ -22,26 +22,10 @@ class _GlassFilter {
   static List<double> get _saturationMatrix {
     const s = saturation;
     return <double>[
-      0.213 + 0.787 * s,
-      0.715 - 0.715 * s,
-      0.072 - 0.072 * s,
-      0,
-      0,
-      0.213 - 0.213 * s,
-      0.715 + 0.285 * s,
-      0.072 - 0.072 * s,
-      0,
-      0,
-      0.213 - 0.213 * s,
-      0.715 - 0.715 * s,
-      0.072 + 0.928 * s,
-      0,
-      0,
-      0,
-      0,
-      0,
-      1,
-      0,
+      0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0, 0,
+      0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0, 0,
+      0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0, 0,
+      0, 0, 0, 1, 0,
     ];
   }
 
@@ -56,17 +40,6 @@ class _GlassFilter {
 }
 
 class GlassSurface extends StatelessWidget {
-  const GlassSurface({
-    super.key,
-    required this.child,
-    this.radius = 23,
-    this.color,
-    this.blurSigma = GlassCapsule.blurSigma,
-    this.showBorder = true,
-    this.padding,
-    this.alignment,
-  }) : _kind = _GlassKind.custom;
-
   /// 主界面 Tab 胶囊（mainTabs 参数）。
   const GlassSurface.capsule({
     super.key,
@@ -75,9 +48,7 @@ class GlassSurface extends StatelessWidget {
     this.showBorder = true,
     this.padding,
     this.alignment,
-  })  : _kind = _GlassKind.mainTabs,
-        color = null,
-        blurSigma = GlassCapsule.blurSigma;
+  }) : _kind = _GlassKind.mainTabs;
 
   /// 聊天页顶栏胶囊（topPanelChatActivity 参数）。
   const GlassSurface.chatTop({
@@ -87,9 +58,7 @@ class GlassSurface extends StatelessWidget {
     this.showBorder = true,
     this.padding,
     this.alignment,
-  })  : _kind = _GlassKind.chatTop,
-        color = null,
-        blurSigma = GlassCapsule.blurSigma;
+  }) : _kind = _GlassKind.chatTop;
 
   /// 聊天页输入岛（ChatActivity blurredBackgroundColorProvider 参数）。
   const GlassSurface.input({
@@ -99,14 +68,10 @@ class GlassSurface extends StatelessWidget {
     this.showBorder = true,
     this.padding,
     this.alignment,
-  })  : _kind = _GlassKind.input,
-        color = null,
-        blurSigma = GlassCapsule.blurSigma;
+  }) : _kind = _GlassKind.input;
 
   final Widget child;
   final double radius;
-  final Color? color;
-  final double blurSigma;
   final bool showBorder;
   final EdgeInsetsGeometry? padding;
   final AlignmentGeometry? alignment;
@@ -114,76 +79,52 @@ class GlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final br = BorderRadius.circular(radius);
-    late final Color base;
-    late final Color strokeTop;
-    late final Color strokeBottom;
-    switch (_kind) {
-      case _GlassKind.mainTabs:
-        base = GlassCapsule.tabFill();
-        strokeTop = GlassCapsule.strokeTop();
-        strokeBottom = GlassCapsule.strokeBottom();
-        break;
-      case _GlassKind.chatTop:
-        base = GlassCapsule.chatTopFill();
-        strokeTop = GlassCapsule.chatTopStrokeTop();
-        strokeBottom = GlassCapsule.chatTopStrokeBottom();
-        break;
-      case _GlassKind.input:
-        base = GlassCapsule.inputFill();
-        strokeTop = GlassCapsule.inputStrokeTop();
-        strokeBottom = GlassCapsule.inputStrokeBottom();
-        break;
-      case _GlassKind.custom:
-        base = color ?? TelegramColors.bgGlassPanel.withValues(alpha: 0.78);
-        strokeTop = dark ? const Color(0x1AFFFFFF) : Colors.white;
-        strokeBottom = strokeTop;
-        break;
-    }
+    final (base, strokeTop, strokeBottom) = switch (_kind) {
+      _GlassKind.mainTabs => (
+          GlassCapsule.tabFill(),
+          GlassCapsule.strokeTop(),
+          GlassCapsule.strokeBottom(),
+        ),
+      _GlassKind.chatTop => (
+          GlassCapsule.chatTopFill(),
+          GlassCapsule.chatTopStrokeTop(),
+          GlassCapsule.chatTopStrokeBottom(),
+        ),
+      _GlassKind.input => (
+          GlassCapsule.inputFill(),
+          GlassCapsule.inputStrokeTop(),
+          GlassCapsule.inputStrokeBottom(),
+        ),
+    };
 
     // 模糊、增饱和与染色只作用于背景，不能过滤 child（否则文字会糊）。
-    // Stack 分层：底层 BackdropFilter（模糊+增饱和+半透明染色），顶层内容。
     final content = Stack(
       fit: StackFit.passthrough,
       children: <Widget>[
         Positioned.fill(
           child: IgnorePointer(
             child: BackdropFilter(
-              filter: _GlassFilter.filter(blurSigma),
+              filter: _GlassFilter.filter(GlassCapsule.blurSigma),
               child: ColoredBox(color: base),
             ),
           ),
         ),
-        Container(
-          padding: padding,
-          alignment: alignment,
-          foregroundDecoration: _kind == _GlassKind.custom && showBorder
-              ? BoxDecoration(
-                  borderRadius: br,
-                  border: Border.all(color: strokeTop, width: 0.55),
-                )
-              : null,
-          child: child,
-        ),
+        Container(padding: padding, alignment: alignment, child: child),
       ],
     );
 
-    Widget bordered = content;
-    if (_kind != _GlassKind.custom && showBorder) {
-      bordered = GlassCapsuleBorder(
-        radius: radius,
-        topColor: strokeTop,
-        bottomColor: strokeBottom,
-        strokeWidth: GlassCapsule.strokeWidth,
-        child: content,
-      );
-    }
+    final bordered = showBorder
+        ? GlassCapsuleBorder(
+            radius: radius,
+            topColor: strokeTop,
+            bottomColor: strokeBottom,
+            strokeWidth: GlassCapsule.strokeWidth,
+            child: content,
+          )
+        : content;
 
-    return ClipRRect(
-      borderRadius: br,
-      child: bordered,
-    );
+    return ClipRRect(borderRadius: br, child: bordered);
   }
 }
 

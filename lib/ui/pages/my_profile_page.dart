@@ -453,15 +453,10 @@ class MyProfilePage extends ConsumerWidget {
       ),
     );
     if (action == null) return;
-    try {
-      if (action == 'pick') {
-        await ctrl.pickAndSetAvatar();
-      } else if (action == 'remove') {
-        await ctrl.clearAvatar();
-      }
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
-    }
+    await runWithErrorSnackBar(
+      messenger,
+      () => action == 'pick' ? ctrl.pickAndSetAvatar() : ctrl.clearAvatar(),
+    );
   }
 
   Future<void> _editName(
@@ -469,34 +464,14 @@ class MyProfilePage extends ConsumerWidget {
     EchoController ctrl,
     String current,
   ) async {
-    final ctl = TextEditingController(text: current);
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: const Text('修改显示昵称'),
-          content: TextField(
-            controller: ctl,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: '昵称'),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('保存'),
-            ),
-          ],
-        ),
-      );
-      if (ok == true && ctl.text.trim().isNotEmpty) {
-        await ctrl.setDisplayName(ctl.text.trim());
-      }
-    } finally {
-      ctl.dispose();
+    final text = await showTgPromptDialog(
+      context,
+      title: '修改显示昵称',
+      label: '昵称',
+      initialText: current,
+    );
+    if (text != null && text.trim().isNotEmpty) {
+      await ctrl.setDisplayName(text.trim());
     }
   }
 
@@ -658,16 +633,14 @@ class MyProfilePage extends ConsumerWidget {
         ),
       );
       if (ok != true || !context.mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        await ctrl.createAccount(
+      await runWithErrorSnackBar(
+        ScaffoldMessenger.of(context),
+        () => ctrl.createAccount(
           displayName: nameCtl.text.trim().isEmpty ? '新账号' : nameCtl.text.trim(),
           localNote: noteCtl.text.trim(),
-        );
-        messenger.showSnackBar(const SnackBar(content: Text('已创建并切换到新隔离账号')));
-      } on Object catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('$e')));
-      }
+        ),
+        successText: '已创建并切换到新隔离账号',
+      );
     } finally {
       nameCtl.dispose();
       noteCtl.dispose();
@@ -736,20 +709,16 @@ class MyProfilePage extends ConsumerWidget {
         ),
       );
       if (ok != true || !context.mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        await ctrl.importAccount(
+      await runWithErrorSnackBar(
+        ScaffoldMessenger.of(context),
+        () => ctrl.importAccount(
           nsec: nsecCtl.text,
           displayName: nameCtl.text,
           localNote: noteCtl.text,
           switchImmediately: switchNow,
-        );
-        messenger.showSnackBar(
-          SnackBar(content: Text(switchNow ? '已导入并切换到该账号' : '已导入到本地账号列表')),
-        );
-      } on Object catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('$e')));
-      }
+        ),
+        successText: switchNow ? '已导入并切换到该账号' : '已导入到本地账号列表',
+      );
     } finally {
       nsecCtl.clear();
       nsecCtl.dispose();
@@ -763,34 +732,14 @@ class MyProfilePage extends ConsumerWidget {
     EchoController ctrl,
     EchoAccountSummary acc,
   ) async {
-    final ctl = TextEditingController(text: acc.localNote);
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: const Text('修改本地账号备注'),
-          content: TextField(
-            controller: ctl,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: '本地备注（仅本机可见）'),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('保存'),
-            ),
-          ],
-        ),
-      );
-      if (ok == true) {
-        await ctrl.updateAccountNote(acc.pubkeyHex, ctl.text);
-      }
-    } finally {
-      ctl.dispose();
+    final text = await showTgPromptDialog(
+      context,
+      title: '修改本地账号备注',
+      label: '本地备注（仅本机可见）',
+      initialText: acc.localNote,
+    );
+    if (text != null) {
+      await ctrl.updateAccountNote(acc.pubkeyHex, text);
     }
   }
 
@@ -837,16 +786,14 @@ class MyProfilePage extends ConsumerWidget {
         ),
       );
       if (ok != true || !context.mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        await ctrl.deleteAccount(
+      await runWithErrorSnackBar(
+        ScaffoldMessenger.of(context),
+        () => ctrl.deleteAccount(
           pubkeyHex: acc.pubkeyHex,
           confirmNpubPrefix: confirmCtl.text,
-        );
-        messenger.showSnackBar(const SnackBar(content: Text('已删除本地账号')));
-      } on Object catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('$e')));
-      }
+        ),
+        successText: '已删除本地账号',
+      );
     } finally {
       confirmCtl.dispose();
     }

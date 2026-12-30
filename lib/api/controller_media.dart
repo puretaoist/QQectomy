@@ -125,19 +125,12 @@ mixin _EchoMedia on _EchoState {
     return normalizeAvatarFile(file.path);
   }
 
-  Future<void> setAvatarFromBytes(List<int> bytes) async {
-    await client.command(Cmd.setAvatar, <String, dynamic>{
-      'data_b64': base64Encode(bytes),
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> setAvatarFromBytes(List<int> bytes) =>
+      _runAndReload(Cmd.setAvatar, <String, dynamic>{
+        'data_b64': base64Encode(bytes),
+      });
 
-  Future<void> clearAvatar() async {
-    await client.command(Cmd.clearAvatar);
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> clearAvatar() => _runAndReload(Cmd.clearAvatar);
 
   Future<void> pickAndSetGroupAvatar(String conversationId) async {
     final bytes = await _pickNormalizedAvatar();
@@ -148,22 +141,15 @@ mixin _EchoMedia on _EchoState {
   Future<void> setGroupAvatarFromBytes(
     String conversationId,
     List<int> bytes,
-  ) async {
-    await client.command(Cmd.setGroupAvatar, <String, dynamic>{
-      'conversation_id': conversationId,
-      'data_b64': base64Encode(bytes),
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  ) => _runAndReload(Cmd.setGroupAvatar, <String, dynamic>{
+        'conversation_id': conversationId,
+        'data_b64': base64Encode(bytes),
+      });
 
-  Future<void> clearGroupAvatar(String conversationId) async {
-    await client.command(Cmd.clearGroupAvatar, <String, dynamic>{
-      'conversation_id': conversationId,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> clearGroupAvatar(String conversationId) =>
+      _runAndReload(Cmd.clearGroupAvatar, <String, dynamic>{
+        'conversation_id': conversationId,
+      });
 
   Future<void> refreshStorageStats() async {
     final raw = await client.command(Cmd.getStorageStats);
@@ -171,19 +157,10 @@ mixin _EchoMedia on _EchoState {
     notifyListeners();
   }
 
-  Future<void> setMediaQuotaMb(int mb) async {
-    await client.command(Cmd.setMediaQuotaMb, <String, dynamic>{
-      'quota_mb': mb,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> setMediaQuotaMb(int mb) =>
+      _runAndReload(Cmd.setMediaQuotaMb, <String, dynamic>{'quota_mb': mb});
 
-  Future<void> clearMediaCache() async {
-    await client.command(Cmd.clearMediaCache);
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> clearMediaCache() => _runAndReload(Cmd.clearMediaCache);
 
   Future<List<EchoStickerItem>> refreshStickers({bool notify = true}) async {
     final generation = _accountGeneration;
@@ -222,14 +199,6 @@ mixin _EchoMedia on _EchoState {
     final png = await normalizeStickerFile(path);
     final raw = await client.command(Cmd.saveSticker, <String, dynamic>{
       'data_b64': base64Encode(png),
-    });
-    await refreshStickers();
-    return raw is Map<String, dynamic> ? EchoStickerItem.fromJson(raw) : null;
-  }
-
-  Future<EchoStickerItem?> saveStickerFromBytes(List<int> bytes) async {
-    final raw = await client.command(Cmd.saveSticker, <String, dynamic>{
-      'data_b64': base64Encode(bytes),
     });
     await refreshStickers();
     return raw is Map<String, dynamic> ? EchoStickerItem.fromJson(raw) : null;

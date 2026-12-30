@@ -1,6 +1,17 @@
 /// L3 纯 Dart 数据模型（与 Rust `rust/echo_core/src/models.dart` 一一对应）。
 library;
 
+String _s(Map<String, dynamic> j, String k, [String d = '']) =>
+    (j[k] ?? d) as String;
+int _i(Map<String, dynamic> j, String k, [int d = 0]) =>
+    (j[k] as num?)?.toInt() ?? d;
+bool _b(Map<String, dynamic> j, String k, [bool d = false]) =>
+    (j[k] as bool?) ?? d;
+List<String> _sl(Map<String, dynamic> j, String k) =>
+    ((j[k] as List<dynamic>?) ?? const <dynamic>[])
+        .map((e) => e.toString())
+        .toList(growable: false);
+
 bool isStickerFileName(String? name) {
   if (name == null || !name.startsWith('sticker_') || !name.endsWith('.png')) {
     return false;
@@ -109,14 +120,14 @@ class EchoIdentity {
   });
 
   factory EchoIdentity.fromJson(Map<String, dynamic> j) => EchoIdentity(
-        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
-        npub: (j['npub'] ?? '') as String,
-        displayName: (j['display_name'] ?? '我') as String,
-        localNote: (j['local_note'] ?? '') as String,
-        accountDir: (j['account_dir'] ?? '') as String,
-        vaultMode: (j['vault_mode'] ?? '') as String,
-        vaultNotice: (j['vault_notice'] ?? '') as String,
-        appLockEnabled: (j['app_lock_enabled'] as bool?) ?? false,
+        pubkeyHex: _s(j, 'pubkey_hex'),
+        npub: _s(j, 'npub'),
+        displayName: _s(j, 'display_name', '我'),
+        localNote: _s(j, 'local_note'),
+        accountDir: _s(j, 'account_dir'),
+        vaultMode: _s(j, 'vault_mode'),
+        vaultNotice: _s(j, 'vault_notice'),
+        appLockEnabled: _b(j, 'app_lock_enabled'),
         avatarSha256: j['avatar_sha256'] as String?,
         avatarPath: j['avatar_path'] as String?,
       );
@@ -141,12 +152,12 @@ class EchoAccountSummary {
 
   factory EchoAccountSummary.fromJson(Map<String, dynamic> j) =>
       EchoAccountSummary(
-        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
-        npub: (j['npub'] ?? '') as String,
-        displayName: (j['display_name'] ?? '我') as String,
-        localNote: (j['local_note'] ?? '') as String,
-        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
-        lastUsedAt: (j['last_used_at'] as num?)?.toInt() ?? 0,
+        pubkeyHex: _s(j, 'pubkey_hex'),
+        npub: _s(j, 'npub'),
+        displayName: _s(j, 'display_name', '我'),
+        localNote: _s(j, 'local_note'),
+        createdAt: _i(j, 'created_at'),
+        lastUsedAt: _i(j, 'last_used_at'),
       );
 }
 
@@ -179,17 +190,17 @@ class EchoBackupPreview {
 
   factory EchoBackupPreview.fromJson(Map<String, dynamic> j) =>
       EchoBackupPreview(
-        version: (j['version'] as num?)?.toInt() ?? 1,
-        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
-        pubkeyHex: (j['pubkey_hex'] ?? '') as String,
-        npub: (j['npub'] ?? '') as String,
-        displayName: (j['display_name'] ?? '') as String,
-        messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
-        conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
-        mediaBytes: (j['media_bytes'] as num?)?.toInt() ?? 0,
-        includesMedia: (j['includes_media'] as bool?) ?? false,
-        conflictExists: (j['conflict_exists'] as bool?) ?? false,
-        filePath: (j['file_path'] ?? '') as String,
+        version: _i(j, 'version', 1),
+        createdAt: _i(j, 'created_at'),
+        pubkeyHex: _s(j, 'pubkey_hex'),
+        npub: _s(j, 'npub'),
+        displayName: _s(j, 'display_name'),
+        messageCount: _i(j, 'message_count'),
+        conversationCount: _i(j, 'conversation_count'),
+        mediaBytes: _i(j, 'media_bytes'),
+        includesMedia: _b(j, 'includes_media'),
+        conflictExists: _b(j, 'conflict_exists'),
+        filePath: _s(j, 'file_path'),
       );
 }
 
@@ -240,17 +251,17 @@ class EchoContact {
       };
 
   factory EchoContact.fromJson(Map<String, dynamic> j) => EchoContact(
-        id: (j['id'] ?? '') as String,
-        name: (j['name'] ?? '') as String,
-        localAlias: (j['local_alias'] ?? '') as String,
-        publicName: (j['public_name'] ?? '') as String,
+        id: _s(j, 'id'),
+        name: _s(j, 'name'),
+        localAlias: _s(j, 'local_alias'),
+        publicName: _s(j, 'public_name'),
         pubkeyHex: j['pubkey_hex'] as String?,
         npub: j['npub'] as String?,
         email: j['email'] as String?,
-        emailVerified: (j['email_verified'] as bool?) ?? false,
-        trustState: (j['trust_state'] ?? 'local') as String,
-        favorite: (j['favorite'] as bool?) ?? false,
-        muted: (j['muted'] as bool?) ?? false,
+        emailVerified: _b(j, 'email_verified'),
+        trustState: _s(j, 'trust_state', 'local'),
+        favorite: _b(j, 'favorite'),
+        muted: _b(j, 'muted'),
         avatarSha256: j['avatar_sha256'] as String?,
         avatarPath: j['avatar_path'] as String?,
       );
@@ -307,24 +318,22 @@ class EchoConversation {
       members.any((m) => m.contains('@'));
 
   factory EchoConversation.fromJson(Map<String, dynamic> j) => EchoConversation(
-        id: (j['id'] ?? '') as String,
+        id: _s(j, 'id'),
         kind: ConversationKind.fromWire(j['kind'] as String?),
-        title: (j['title'] ?? '') as String,
+        title: _s(j, 'title'),
         peerPubkey: j['peer_pubkey'] as String?,
         peerEmail: j['peer_email'] as String?,
-        members: ((j['members'] as List<dynamic>?) ?? const <dynamic>[])
-            .map((e) => e.toString())
-            .toList(growable: false),
-        lastMessage: (j['last_message'] ?? '') as String,
-        lastTime: (j['last_time'] as num?)?.toInt() ?? 0,
-        unreadCount: (j['unread_count'] as num?)?.toInt() ?? 0,
+        members: _sl(j, 'members'),
+        lastMessage: _s(j, 'last_message'),
+        lastTime: _i(j, 'last_time'),
+        unreadCount: _i(j, 'unread_count'),
         preferredRoute:
             RoutePreference.fromWire(j['preferred_route'] as String?),
-        requestState: (j['request_state'] ?? 'accepted') as String,
+        requestState: _s(j, 'request_state', 'accepted'),
         groupOwner: j['group_owner'] as String?,
-        groupVersion: (j['group_version'] as num?)?.toInt() ?? 1,
-        leftOrRemoved: (j['left_or_removed'] as bool?) ?? false,
-        muted: (j['muted'] as bool?) ?? false,
+        groupVersion: _i(j, 'group_version', 1),
+        leftOrRemoved: _b(j, 'left_or_removed'),
+        muted: _b(j, 'muted'),
         avatarSha256: j['avatar_sha256'] as String?,
         avatarPath: j['avatar_path'] as String?,
       );
@@ -435,19 +444,19 @@ class EchoMessage {
   });
 
   factory EchoMessage.fromJson(Map<String, dynamic> j) => EchoMessage(
-        id: (j['id'] ?? '') as String,
-        conversationId: (j['conversation_id'] ?? '') as String,
-        senderId: (j['sender_id'] ?? '') as String,
-        senderName: (j['sender_name'] ?? '') as String,
-        body: (j['body'] ?? '') as String,
+        id: _s(j, 'id'),
+        conversationId: _s(j, 'conversation_id'),
+        senderId: _s(j, 'sender_id'),
+        senderName: _s(j, 'sender_name'),
+        body: _s(j, 'body'),
         transport: TransportKind.fromWire(j['transport'] as String?),
-        encrypted: (j['encrypted'] as bool?) ?? false,
-        outgoing: (j['outgoing'] as bool?) ?? false,
+        encrypted: _b(j, 'encrypted'),
+        outgoing: _b(j, 'outgoing'),
         status: MessageStatus.fromWire(j['status'] as String?),
-        createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+        createdAt: _i(j, 'created_at'),
         attachmentName: j['attachment_name'] as String?,
         attachmentPath: j['attachment_path'] as String?,
-        attachmentSize: (j['attachment_size'] as num?)?.toInt() ?? 0,
+        attachmentSize: _i(j, 'attachment_size'),
         error: j['error'] as String?,
         fallbackReason: j['fallback_reason'] as String?,
       );
@@ -477,15 +486,15 @@ class EchoEmailConfig {
   });
 
   factory EchoEmailConfig.fromJson(Map<String, dynamic> j) => EchoEmailConfig(
-        enabled: (j['enabled'] as bool?) ?? false,
-        email: (j['email'] ?? '') as String,
-        authCode: (j['auth_code'] ?? '') as String,
-        imapHost: (j['imap_host'] ?? 'imap.qq.com') as String,
-        imapPort: (j['imap_port'] as num?)?.toInt() ?? 993,
-        smtpHost: (j['smtp_host'] ?? 'smtp.qq.com') as String,
-        smtpPort: (j['smtp_port'] as num?)?.toInt() ?? 465,
-        chatFolder: (j['chat_folder'] ?? 'QQectomy') as String,
-        lastUid: (j['last_uid'] as num?)?.toInt() ?? 0,
+        enabled: _b(j, 'enabled'),
+        email: _s(j, 'email'),
+        authCode: _s(j, 'auth_code'),
+        imapHost: _s(j, 'imap_host', 'imap.qq.com'),
+        imapPort: _i(j, 'imap_port', 993),
+        smtpHost: _s(j, 'smtp_host', 'smtp.qq.com'),
+        smtpPort: _i(j, 'smtp_port', 465),
+        chatFolder: _s(j, 'chat_folder', 'QQectomy'),
+        lastUid: _i(j, 'last_uid'),
       );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -517,9 +526,9 @@ class EchoRelayStatus {
   });
 
   factory EchoRelayStatus.fromJson(Map<String, dynamic> j) => EchoRelayStatus(
-        url: (j['url'] ?? '') as String,
-        enabled: (j['enabled'] as bool?) ?? true,
-        connected: (j['connected'] as bool?) ?? false,
+        url: _s(j, 'url'),
+        enabled: _b(j, 'enabled', true),
+        connected: _b(j, 'connected'),
         lastError: j['last_error'] as String?,
         rttMs: (j['rtt_ms'] as num?)?.toInt(),
       );
@@ -541,12 +550,11 @@ class EchoStorageStats {
   });
 
   factory EchoStorageStats.fromJson(Map<String, dynamic> j) => EchoStorageStats(
-        dbBytes: (j['db_bytes'] as num?)?.toInt() ?? 0,
-        mediaBytes: (j['media_bytes'] as num?)?.toInt() ?? 0,
-        mediaQuotaBytes:
-            (j['media_quota_bytes'] as num?)?.toInt() ?? 128 * 1024 * 1024,
-        messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
-        conversationCount: (j['conversation_count'] as num?)?.toInt() ?? 0,
+        dbBytes: _i(j, 'db_bytes'),
+        mediaBytes: _i(j, 'media_bytes'),
+        mediaQuotaBytes: _i(j, 'media_quota_bytes', 128 * 1024 * 1024),
+        messageCount: _i(j, 'message_count'),
+        conversationCount: _i(j, 'conversation_count'),
       );
 }
 
@@ -566,11 +574,11 @@ class EchoStickerItem {
   });
 
   factory EchoStickerItem.fromJson(Map<String, dynamic> j) => EchoStickerItem(
-        sha256: (j['sha256'] ?? '') as String,
-        mime: (j['mime'] ?? 'image/png') as String,
+        sha256: _s(j, 'sha256'),
+        mime: _s(j, 'mime', 'image/png'),
         path: j['path'] as String?,
-        uses: (j['uses'] as num?)?.toInt() ?? 0,
-        lastUsed: (j['last_used'] as num?)?.toInt() ?? 0,
+        uses: _i(j, 'uses'),
+        lastUsed: _i(j, 'last_used'),
       );
 }
 
@@ -601,12 +609,12 @@ class EchoP2pPeerStatus {
 
   factory EchoP2pPeerStatus.fromJson(Map<String, dynamic> j) =>
       EchoP2pPeerStatus(
-        peerPubkey: (j['peer_pubkey'] ?? '') as String,
-        sessionId: (j['session_id'] ?? '') as String,
-        remoteAddr: (j['remote_addr'] ?? '') as String,
-        connected: (j['connected'] as bool?) ?? false,
-        lastSeenAt: (j['last_seen_at'] as num?)?.toInt() ?? 0,
-        pathKind: (j['path_kind'] ?? '') as String,
+        peerPubkey: _s(j, 'peer_pubkey'),
+        sessionId: _s(j, 'session_id'),
+        remoteAddr: _s(j, 'remote_addr'),
+        connected: _b(j, 'connected'),
+        lastSeenAt: _i(j, 'last_seen_at'),
+        pathKind: _s(j, 'path_kind'),
       );
 }
 
@@ -656,20 +664,14 @@ class EchoP2pStatus {
   }
 
   factory EchoP2pStatus.fromJson(Map<String, dynamic> j) => EchoP2pStatus(
-        enabled: (j['enabled'] as bool?) ?? true,
-        blockedByProxy: (j['blocked_by_proxy'] as bool?) ?? false,
+        enabled: _b(j, 'enabled', true),
+        blockedByProxy: _b(j, 'blocked_by_proxy'),
         blockReason: j['block_reason'] as String?,
-        localCandidates:
-            ((j['local_candidates'] as List<dynamic>?) ?? const <dynamic>[])
-                .map((e) => e.toString())
-                .toList(growable: false),
+        localCandidates: _sl(j, 'local_candidates'),
         publicCandidate: j['public_candidate'] as String?,
-        ipv6Candidates:
-            ((j['ipv6_candidates'] as List<dynamic>?) ?? const <dynamic>[])
-                .map((e) => e.toString())
-                .toList(growable: false),
-        natType: (j['nat_type'] ?? '') as String,
-        strictProxyPrivacy: (j['strict_proxy_privacy'] as bool?) ?? false,
+        ipv6Candidates: _sl(j, 'ipv6_candidates'),
+        natType: _s(j, 'nat_type'),
+        strictProxyPrivacy: _b(j, 'strict_proxy_privacy'),
         activePeers:
             ((j['active_peers'] as List<dynamic>?) ?? const <dynamic>[])
                 .whereType<Map<String, dynamic>>()
@@ -706,14 +708,14 @@ class EchoP2pTransferProgress {
 
   factory EchoP2pTransferProgress.fromJson(Map<String, dynamic> j) =>
       EchoP2pTransferProgress(
-        transferId: (j['transfer_id'] ?? '') as String,
-        conversationId: (j['conversation_id'] ?? '') as String,
-        sha256: (j['sha256'] ?? '') as String,
-        fileName: (j['file_name'] ?? '') as String,
-        totalBytes: (j['total_bytes'] as num?)?.toInt() ?? 0,
-        transferredBytes: (j['transferred_bytes'] as num?)?.toInt() ?? 0,
-        outgoing: (j['outgoing'] as bool?) ?? false,
-        status: (j['status'] ?? 'in_progress') as String,
+        transferId: _s(j, 'transfer_id'),
+        conversationId: _s(j, 'conversation_id'),
+        sha256: _s(j, 'sha256'),
+        fileName: _s(j, 'file_name'),
+        totalBytes: _i(j, 'total_bytes'),
+        transferredBytes: _i(j, 'transferred_bytes'),
+        outgoing: _b(j, 'outgoing'),
+        status: _s(j, 'status', 'in_progress'),
         error: j['error'] as String?,
       );
 }

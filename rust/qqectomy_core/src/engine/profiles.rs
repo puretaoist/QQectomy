@@ -1,11 +1,11 @@
 use super::{avatar, delivery, EchoEngine, EngineLock};
 use crate::accounts::save_registry;
 use crate::crypto::{parse_pubkey, sha256_hex};
-use crate::models::{ConversationKind, CoreEvent};
+use crate::models::ConversationKind;
 use crate::nostr::now_unix_secs;
 use crate::social::{
-    sign_group_update_with_avatar, valid_avatar_sha256, validate_avatar_png, AvatarMeta,
-    SocialControl, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX,
+    valid_avatar_sha256, validate_avatar_png, AvatarMeta, SocialControl, AVATAR_MIME_PNG,
+    SOCIAL_CTRL_PREFIX,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -125,29 +125,10 @@ impl EchoEngine {
             .map_err(|_| "群头像数据不是有效 Base64".to_string())?;
         let (width, height) = validate_avatar_png(&bytes)?;
         let sha = sha256_hex(&bytes);
-        let kp = self.keys.guard().clone();
-        let my_pk = kp.pubkey_hex();
+        let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
         let now = now_unix_secs();
-        let (conv, gid) = {
+        {
             let st = self.storage.guard();
-            let mut conv = st
-                .get_conversation(conversation_id.trim())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "群会话不存在".to_string())?;
-            if conv.kind != ConversationKind::Group {
-                return Err("仅群聊支持设置群头像".to_string());
-            }
-            if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
-                return Err("仅群主可修改群头像".to_string());
-            }
-            if conv.left_or_removed {
-                return Err("群已解散，无法修改群头像".to_string());
-            }
-            let gid = conv
-                .id
-                .strip_prefix("grp:")
-                .ok_or_else(|| "无效群 ID".to_string())?
-                .to_string();
             let old_avatar = conv.avatar_sha256.clone();
             st.store_media_blob("avatar.png", &bytes, now)
                 .map_err(|e| e.to_string())?;
@@ -158,35 +139,8 @@ impl EchoEngine {
             conv.group_version += 1;
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
             Self::release_avatar_pin_if_unused(&st, old_avatar.as_deref(), None, now);
-            (conv, gid)
-        };
-        let targets: Vec<String> = conv
-            .members
-            .iter()
-            .filter(|m| !m.contains('@') && *m != &my_pk)
-            .cloned()
-            .collect();
-        if let Ok(ctrl) = sign_group_update_with_avatar(
-            &kp,
-            gid,
-            conv.title.clone(),
-            conv.members.clone(),
-            conv.group_version,
-            false,
-            Some(sha.clone()),
-            Some(AVATAR_MIME_PNG.to_string()),
-            Some(bytes.len() as u64),
-            None,
-            now,
-        ) {
-            self.send_social_control(&targets, &ctrl);
         }
-        Self::push_event(
-            &self.events,
-            CoreEvent::ConversationUpdated {
-                conversation: conv.clone(),
-            },
-        );
+        self.broadcast_owned_group_update(&conv, &gid, &kp, Some(sha), &[]);
         let mut value = serde_json::to_value(conv).unwrap();
         value["width"] = json!(width);
         value["height"] = json!(height);
@@ -194,64 +148,17 @@ impl EchoEngine {
     }
 
     pub(super) fn cmd_clear_group_avatar(&self, conversation_id: String) -> Result<Value, String> {
-        let kp = self.keys.guard().clone();
-        let my_pk = kp.pubkey_hex();
+        let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
         let now = now_unix_secs();
-        let (conv, gid) = {
+        {
             let st = self.storage.guard();
-            let mut conv = st
-                .get_conversation(conversation_id.trim())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "群会话不存在".to_string())?;
-            if conv.kind != ConversationKind::Group {
-                return Err("仅群聊支持清除群头像".to_string());
-            }
-            if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
-                return Err("仅群主可修改群头像".to_string());
-            }
-            if conv.left_or_removed {
-                return Err("群已解散，无法修改群头像".to_string());
-            }
-            let gid = conv
-                .id
-                .strip_prefix("grp:")
-                .ok_or_else(|| "无效群 ID".to_string())?
-                .to_string();
-            let old_avatar = conv.avatar_sha256.clone();
-            conv.avatar_sha256 = None;
+            let old_avatar = conv.avatar_sha256.take();
             conv.avatar_path = None;
             conv.group_version += 1;
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
             Self::release_avatar_pin_if_unused(&st, old_avatar.as_deref(), None, now);
-            (conv, gid)
-        };
-        let targets: Vec<String> = conv
-            .members
-            .iter()
-            .filter(|m| !m.contains('@') && *m != &my_pk)
-            .cloned()
-            .collect();
-        if let Ok(ctrl) = sign_group_update_with_avatar(
-            &kp,
-            gid,
-            conv.title.clone(),
-            conv.members.clone(),
-            conv.group_version,
-            false,
-            Some(String::new()),
-            None,
-            None,
-            None,
-            now,
-        ) {
-            self.send_social_control(&targets, &ctrl);
         }
-        Self::push_event(
-            &self.events,
-            CoreEvent::ConversationUpdated {
-                conversation: conv.clone(),
-            },
-        );
+        self.broadcast_owned_group_update(&conv, &gid, &kp, Some(String::new()), &[]);
         Ok(serde_json::to_value(conv).unwrap())
     }
 

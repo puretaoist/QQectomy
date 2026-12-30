@@ -7,8 +7,9 @@ use crate::models::{
 };
 use crate::nostr::{build_nip17_gift_wraps_ext, now_unix_secs, NostrEvent, NostrPool};
 use crate::p2p::{
-    infer_mime_type, NostrFileManifest, NostrInlineMedia, P2pChatText, P2pFileOffer, P2pNode,
-    NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
+    infer_mime_type, NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, P2pChatText,
+    P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES,
+    NOSTR_SMALL_MEDIA_CHUNK_PREFIX, NOSTR_SMALL_MEDIA_PREFIX,
 };
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
@@ -853,15 +854,12 @@ impl Delivery {
         if !self.plan.inline_nostr_media {
             return Err("大附件禁止经 Nostr 传输".to_string());
         }
-        let inline = NostrInlineMedia {
-            v: 1,
-            message_id: self.message_id.clone(),
-            body: self.body.clone(),
-            descriptor: descriptor.clone(),
-            data_b64: B64.encode(bytes),
-        };
-        let json = serde_json::to_string(&inline).map_err(|err| err.to_string())?;
-        self.wraps(&format!("{NOSTR_SMALL_MEDIA_PREFIX}{json}"), true)
+        let payloads = encode_small_media_payloads(&self.message_id, &self.body, descriptor, bytes)?;
+        let mut all_wraps = Vec::new();
+        for payload in payloads {
+            all_wraps.extend(self.wraps(&payload, true)?);
+        }
+        Ok(all_wraps)
     }
 
     fn completion(&self, transport: TransportKind, reason: Option<&str>) -> Completion {
@@ -976,7 +974,13 @@ impl Delivery {
                     created_at: self.now,
                     descriptor: descriptor.clone(),
                 };
-                node.send_file(peer.clone(), offer, path.clone(), Duration::from_secs(10))
+                // 有 Nostr 小内容降级的小图/贴纸最多等 4s P2P 建连，大文件保留 10s 建连预算
+                let p2p_timeout = if self.plan.inline_nostr_media {
+                    Duration::from_secs(4)
+                } else {
+                    Duration::from_secs(10)
+                };
+                node.send_file(peer.clone(), offer, path.clone(), p2p_timeout)
                     .await
                     .map(|_| ())
                     .map_err(|err| err.to_string())
@@ -1170,6 +1174,68 @@ impl Delivery {
             self.finish(TransportKind::Email, result, reason.as_deref());
         }
     }
+}
+
+pub(super) fn encode_small_media_payloads(
+    message_id: &str,
+    body: &str,
+    descriptor: &ContentDescriptor,
+    bytes: &[u8],
+) -> Result<Vec<String>, String> {
+    if bytes.is_empty() {
+        return Err("附件内容为空".to_owned());
+    }
+    // 极小附件（<= 3KB 且附言较短）保持单事件兼容格式；更大的贴纸/小图自动按 3KB 分片，
+    // 确保每个双层 NIP-44 Gift Wrap 稳控在 16KB 以内，兼容全部公共中继。
+    if bytes.len() <= NOSTR_SMALL_MEDIA_CHUNK_BYTES && body.len() <= 512 {
+        let inline = NostrInlineMedia {
+            v: 1,
+            message_id: message_id.to_owned(),
+            body: body.to_owned(),
+            descriptor: descriptor.clone(),
+            data_b64: B64.encode(bytes),
+        };
+        let json = serde_json::to_string(&inline).map_err(|err| err.to_string())?;
+        return Ok(vec![format!("{NOSTR_SMALL_MEDIA_PREFIX}{json}")]);
+    }
+
+    let first_limit = if body.len() > 2048 {
+        1024
+    } else {
+        NOSTR_SMALL_MEDIA_CHUNK_BYTES
+    };
+    let mut slices: Vec<&[u8]> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let lim = if slices.is_empty() {
+            first_limit
+        } else {
+            NOSTR_SMALL_MEDIA_CHUNK_BYTES
+        };
+        let end = (pos + lim).min(bytes.len());
+        slices.push(&bytes[pos..end]);
+        pos = end;
+    }
+    let total = u16::try_from(slices.len()).map_err(|_| "小内容分片数量超限".to_owned())?;
+    let mut out = Vec::with_capacity(slices.len());
+    for (idx, part) in slices.into_iter().enumerate() {
+        let chunk = NostrInlineMediaChunk {
+            v: 1,
+            message_id: message_id.to_owned(),
+            body: if idx == 0 {
+                body.to_owned()
+            } else {
+                String::new()
+            },
+            descriptor: descriptor.clone(),
+            idx: idx as u16,
+            total,
+            data_b64: B64.encode(part),
+        };
+        let json = serde_json::to_string(&chunk).map_err(|err| err.to_string())?;
+        out.push(format!("{NOSTR_SMALL_MEDIA_CHUNK_PREFIX}{json}"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

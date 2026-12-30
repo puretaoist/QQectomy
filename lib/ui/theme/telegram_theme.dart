@@ -303,16 +303,11 @@ class TelegramColors {
 }
 
 class TelegramMetrics {
-  static const sidebarWidth = 320.0;
-  static const headerHeight = 56.0;
-  static const inputHeight = 48.0;
   static const chatRowHeight = 72.0;
   static const avatarSize = 52.0;
   static const chatRowPadding = 10.0;
   static const chatAvatarGap = 10.0;
-  static const bubbleAvatarSize = 34.0;
   static const bubbleRadius = 16.0;
-  static const bubbleTailRadius = 6.0;
   static const inputRadius = 22.0;
   static const dateChipRadius = 12.0;
   static const fontDateChip = 12.0;
@@ -321,10 +316,15 @@ class TelegramMetrics {
   static const fontTitle = 16.0;
 }
 
-ThemeData buildTelegramTheme({
-  required TelegramPalette palette,
-  bool useSystemFonts = true,
-}) {
+OutlineInputBorder _inputBorder([Color? color, double width = 1.2]) =>
+    OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: color == null
+          ? BorderSide.none
+          : BorderSide(color: color, width: width),
+    );
+
+ThemeData buildTelegramTheme({required TelegramPalette palette}) {
   final dark = palette.isDark;
   return ThemeData(
     useMaterial3: true,
@@ -383,26 +383,11 @@ ThemeData buildTelegramTheme({
       labelStyle: TextStyle(color: palette.textSecondary, fontSize: 14.5),
       floatingLabelStyle: TextStyle(color: palette.accent, fontSize: 12.5),
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide.none,
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide.none,
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: palette.accent, width: 1.4),
-      ),
-      errorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: palette.danger, width: 1.2),
-      ),
-      focusedErrorBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: palette.danger, width: 1.4),
-      ),
+      border: _inputBorder(),
+      enabledBorder: _inputBorder(),
+      focusedBorder: _inputBorder(palette.accent, 1.4),
+      errorBorder: _inputBorder(palette.danger, 1.2),
+      focusedErrorBorder: _inputBorder(palette.danger, 1.4),
       errorStyle: TextStyle(color: palette.danger),
     ),
     switchTheme: SwitchThemeData(
@@ -467,7 +452,6 @@ ThemeData buildTelegramTheme({
         foregroundColor: Colors.white,
       ),
     ),
-    fontFamily: useSystemFonts ? null : 'Roboto',
     pageTransitionsTheme: const PageTransitionsTheme(
       builders: <TargetPlatform, PageTransitionsBuilder>{
         TargetPlatform.android: TgPageTransitionsBuilder(),

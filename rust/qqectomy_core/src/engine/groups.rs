@@ -1,4 +1,5 @@
 use super::{EchoEngine, EngineLock};
+use crate::crypto::EchoKeyPair;
 use crate::models::{Conversation, ConversationKind, CoreEvent, RoutePreference};
 use crate::nostr::now_unix_secs;
 use crate::social::{
@@ -8,61 +9,70 @@ use crate::social::{
 use serde_json::Value;
 
 impl EchoEngine {
-    pub(super) fn cmd_rename_group(
+    pub(super) fn load_owned_group(
         &self,
-        conversation_id: String,
-        title: String,
-    ) -> Result<Value, String> {
-        let new_title = title.trim();
-        if new_title.is_empty() {
-            return Err("群名称不能为空".to_string());
-        }
+        conversation_id: &str,
+    ) -> Result<(Conversation, String, String, EchoKeyPair), String> {
         let kp = self.keys.guard().clone();
         let my_pk = kp.pubkey_hex();
-        let now = now_unix_secs();
-        let (conv, gid) = {
-            let st = self.storage.guard();
-            let mut conv = st
-                .get_conversation(conversation_id.trim())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "群会话不存在".to_string())?;
-            if conv.kind != ConversationKind::Group {
-                return Err("仅支持修改群聊名称".to_string());
-            }
-            if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
-                return Err("仅群主可修改群名称".to_string());
-            }
-            if conv.left_or_removed {
-                return Err("群已解散，无法修改群名称".to_string());
-            }
-            let gid = conv
-                .id
-                .strip_prefix("grp:")
-                .ok_or_else(|| "无效群 ID".to_string())?
-                .to_string();
-            conv.title = new_title.to_string();
-            conv.group_version += 1;
-            st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
-            (conv, gid)
-        };
-        let targets: Vec<String> = conv
+        let conv = self
+            .storage
+            .guard()
+            .get_conversation(conversation_id.trim())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "群会话不存在".to_string())?;
+        if conv.kind != ConversationKind::Group {
+            return Err("仅群聊支持此操作".to_string());
+        }
+        if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
+            return Err("仅群主可执行此操作".to_string());
+        }
+        if conv.left_or_removed {
+            return Err("该群已解散".to_string());
+        }
+        let gid = conv
+            .id
+            .strip_prefix("grp:")
+            .ok_or_else(|| "无效群 ID".to_string())?
+            .to_string();
+        Ok((conv, gid, my_pk, kp))
+    }
+
+    pub(super) fn broadcast_owned_group_update(
+        &self,
+        conv: &Conversation,
+        gid: &str,
+        kp: &EchoKeyPair,
+        avatar_sha: Option<String>,
+        include_extra_targets: &[String],
+    ) {
+        let my_pk = kp.pubkey_hex();
+        let mut targets: Vec<String> = conv
             .members
             .iter()
+            .chain(include_extra_targets.iter())
             .filter(|m| !m.contains('@') && *m != &my_pk)
             .cloned()
             .collect();
+        targets.sort();
+        targets.dedup();
+        let members = if conv.left_or_removed {
+            Vec::new()
+        } else {
+            conv.members.clone()
+        };
         if let Ok(ctrl) = sign_group_update_with_avatar(
-            &kp,
-            gid,
+            kp,
+            gid.to_string(),
             conv.title.clone(),
-            conv.members.clone(),
+            members,
             conv.group_version,
-            false,
-            conv.avatar_sha256.clone(),
+            conv.left_or_removed,
+            avatar_sha,
             None,
             None,
             None,
-            now,
+            now_unix_secs(),
         ) {
             self.send_social_control(&targets, &ctrl);
         }
@@ -72,6 +82,25 @@ impl EchoEngine {
                 conversation: conv.clone(),
             },
         );
+    }
+
+    pub(super) fn cmd_rename_group(
+        &self,
+        conversation_id: String,
+        title: String,
+    ) -> Result<Value, String> {
+        let new_title = title.trim();
+        if new_title.is_empty() {
+            return Err("群名称不能为空".to_string());
+        }
+        let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
+        conv.title = new_title.to_string();
+        conv.group_version += 1;
+        self.storage
+            .guard()
+            .upsert_conversation(&conv)
+            .map_err(|e| e.to_string())?;
+        self.broadcast_owned_group_update(&conv, &gid, &kp, conv.avatar_sha256.clone(), &[]);
         Ok(serde_json::to_value(conv).unwrap())
     }
 
@@ -80,70 +109,27 @@ impl EchoEngine {
         conversation_id: String,
         members: Vec<String>,
     ) -> Result<Value, String> {
-        let kp = self.keys.guard().clone();
-        let my_pk = kp.pubkey_hex();
+        let my_pk = self.keys.guard().pubkey_hex();
         let my_email = self
             .load_hydrated_email_config()
             .ok()
             .filter(|c| !c.email.is_empty())
             .map(|c| c.email);
         let normalized = normalize_group_members(&my_pk, my_email.as_deref(), &members)?;
-        let now = now_unix_secs();
-        let (conv, gid, notify_targets) = {
-            let st = self.storage.guard();
-            let mut conv = st
-                .get_conversation(conversation_id.trim())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "群会话不存在".to_string())?;
-            if conv.kind != ConversationKind::Group {
-                return Err("仅群聊支持管理成员".to_string());
-            }
-            if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
-                return Err("仅群主可增删群成员".to_string());
-            }
-            if conv.left_or_removed {
-                return Err("群已解散，无法修改群成员".to_string());
-            }
-            let gid = conv
-                .id
-                .strip_prefix("grp:")
-                .ok_or_else(|| "无效群 ID".to_string())?
-                .to_string();
-            // 既通知剩余成员，也通知被移除成员使其本地锁定为已移出状态
-            let mut targets: Vec<String> = conv
-                .members
-                .iter()
-                .chain(normalized.iter())
-                .filter(|m| !m.contains('@') && *m != &my_pk)
-                .cloned()
-                .collect();
-            targets.sort();
-            targets.dedup();
-            conv.members = normalized;
-            conv.group_version += 1;
-            st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
-            (conv, gid, targets)
-        };
-        if let Ok(ctrl) = sign_group_update_with_avatar(
+        let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
+        // 既通知剩余成员，也通知被移除成员使其本地锁定为已移出状态
+        let old_members = std::mem::replace(&mut conv.members, normalized);
+        conv.group_version += 1;
+        self.storage
+            .guard()
+            .upsert_conversation(&conv)
+            .map_err(|e| e.to_string())?;
+        self.broadcast_owned_group_update(
+            &conv,
+            &gid,
             &kp,
-            gid,
-            conv.title.clone(),
-            conv.members.clone(),
-            conv.group_version,
-            false,
             conv.avatar_sha256.clone(),
-            None,
-            None,
-            None,
-            now,
-        ) {
-            self.send_social_control(&notify_targets, &ctrl);
-        }
-        Self::push_event(
-            &self.events,
-            CoreEvent::ConversationUpdated {
-                conversation: conv.clone(),
-            },
+            &old_members,
         );
         Ok(serde_json::to_value(conv).unwrap())
     }
@@ -207,39 +193,14 @@ impl EchoEngine {
     }
 
     pub(super) fn cmd_disband_group(&self, conversation_id: String) -> Result<Value, String> {
-        let kp = self.keys.guard().clone();
-        let my_pk = kp.pubkey_hex();
+        let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
         let now = now_unix_secs();
-        let (conv, gid, targets) = {
+        let old_members = std::mem::take(&mut conv.members);
+        conv.group_version += 1;
+        conv.left_or_removed = true;
+        conv.last_message = "该群已解散".to_string();
+        {
             let st = self.storage.guard();
-            let mut conv = st
-                .get_conversation(conversation_id.trim())
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "群会话不存在".to_string())?;
-            if conv.kind != ConversationKind::Group {
-                return Err("仅群聊支持解散".to_string());
-            }
-            if conv.group_owner.as_deref() != Some(my_pk.as_str()) {
-                return Err("仅群主可解散群聊".to_string());
-            }
-            if conv.left_or_removed {
-                return Err("该群已解散".to_string());
-            }
-            let gid = conv
-                .id
-                .strip_prefix("grp:")
-                .ok_or_else(|| "无效群 ID".to_string())?
-                .to_string();
-            let targets: Vec<String> = conv
-                .members
-                .iter()
-                .filter(|m| !m.contains('@') && *m != &my_pk)
-                .cloned()
-                .collect();
-            conv.group_version += 1;
-            conv.left_or_removed = true;
-            conv.members.clear();
-            conv.last_message = "该群已解散".to_string();
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
             Self::release_avatar_pin_if_unused(
                 &st,
@@ -247,28 +208,13 @@ impl EchoEngine {
                 Some(&conv.id),
                 now,
             );
-            (conv, gid, targets)
-        };
-        if let Ok(ctrl) = sign_group_update_with_avatar(
-            &kp,
-            gid,
-            conv.title.clone(),
-            vec![],
-            conv.group_version,
-            true,
-            conv.avatar_sha256.clone(),
-            None,
-            None,
-            None,
-            now,
-        ) {
-            self.send_social_control(&targets, &ctrl);
         }
-        Self::push_event(
-            &self.events,
-            CoreEvent::ConversationUpdated {
-                conversation: conv.clone(),
-            },
+        self.broadcast_owned_group_update(
+            &conv,
+            &gid,
+            &kp,
+            conv.avatar_sha256.clone(),
+            &old_members,
         );
         Ok(serde_json::to_value(conv).unwrap())
     }

@@ -391,6 +391,7 @@ pub fn verify_profile_update(
     verify_schnorr(sender_pubkey, &digest, sig_hex)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn group_state_digest(
     group_id: &str,
     title: &str,
@@ -422,6 +423,47 @@ pub fn group_state_digest(
     h.finalize().into()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sign_group_ctrl(
+    owner: &EchoKeyPair,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    disbanded: Option<bool>,
+    avatar_sha256: Option<String>,
+    avatar_mime: Option<String>,
+    avatar_size: Option<u64>,
+    avatar_data_b64: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let owner_pubkey = owner.pubkey_hex();
+    let digest = group_state_digest(
+        &group_id,
+        &title,
+        &owner_pubkey,
+        &members,
+        version,
+        disbanded.unwrap_or(false),
+        avatar_sha256.as_deref(),
+        ts,
+    );
+    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
+    let avatar = AvatarMeta {
+        sha256: avatar_sha256,
+        mime: avatar_mime,
+        size: avatar_size,
+    };
+    Ok(match disbanded {
+        None => SocialControl::GroupInvite {
+            group_id, title, owner_pubkey, members, version, avatar, avatar_data_b64, ts, sig_hex,
+        },
+        Some(disbanded) => SocialControl::GroupUpdate {
+            group_id, title, owner_pubkey, members, version, disbanded, avatar, avatar_data_b64, ts, sig_hex,
+        },
+    })
+}
+
 pub fn sign_group_invite(
     owner: &EchoKeyPair,
     group_id: String,
@@ -448,33 +490,10 @@ pub fn sign_group_invite_with_avatar(
     avatar_data_b64: Option<String>,
     ts: i64,
 ) -> Result<SocialControl, String> {
-    let owner_pk = owner.pubkey_hex();
-    let digest = group_state_digest(
-        &group_id,
-        &title,
-        &owner_pk,
-        &members,
-        version,
-        false,
-        avatar_sha256.as_deref(),
-        ts,
-    );
-    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
-    Ok(SocialControl::GroupInvite {
-        group_id,
-        title,
-        owner_pubkey: owner_pk,
-        members,
-        version,
-        avatar: AvatarMeta {
-            sha256: avatar_sha256,
-            mime: avatar_mime,
-            size: avatar_size,
-        },
-        avatar_data_b64,
-        ts,
-        sig_hex,
-    })
+    sign_group_ctrl(
+        owner, group_id, title, members, version, None,
+        avatar_sha256, avatar_mime, avatar_size, avatar_data_b64, ts,
+    )
 }
 
 pub fn sign_group_update(
@@ -505,34 +524,10 @@ pub fn sign_group_update_with_avatar(
     avatar_data_b64: Option<String>,
     ts: i64,
 ) -> Result<SocialControl, String> {
-    let owner_pk = owner.pubkey_hex();
-    let digest = group_state_digest(
-        &group_id,
-        &title,
-        &owner_pk,
-        &members,
-        version,
-        disbanded,
-        avatar_sha256.as_deref(),
-        ts,
-    );
-    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
-    Ok(SocialControl::GroupUpdate {
-        group_id,
-        title,
-        owner_pubkey: owner_pk,
-        members,
-        version,
-        disbanded,
-        avatar: AvatarMeta {
-            sha256: avatar_sha256,
-            mime: avatar_mime,
-            size: avatar_size,
-        },
-        avatar_data_b64,
-        ts,
-        sig_hex,
-    })
+    sign_group_ctrl(
+        owner, group_id, title, members, version, Some(disbanded),
+        avatar_sha256, avatar_mime, avatar_size, avatar_data_b64, ts,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

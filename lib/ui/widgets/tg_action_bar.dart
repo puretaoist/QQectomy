@@ -14,7 +14,6 @@ class TgActionBar extends StatelessWidget {
     this.onBack,
     this.leading,
     this.subtitle,
-    this.transparent = false,
   });
 
   final String title;
@@ -23,7 +22,6 @@ class TgActionBar extends StatelessWidget {
   final VoidCallback? onBack;
   final Widget? leading;
   final String? subtitle;
-  final bool transparent;
 
   static double heightOf(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
@@ -53,7 +51,7 @@ class TgActionBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: transparent ? Colors.transparent : TelegramColors.bgHeader,
+      color: TelegramColors.bgHeader,
       padding: EdgeInsets.only(top: topInset),
       child: SizedBox(
         height: heightOf(context),

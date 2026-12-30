@@ -140,6 +140,13 @@ abstract class _EchoState extends ChangeNotifier {
   Future<void> _syncVisibleRead() async {}
   Future<void> refreshLatestMessages(String conversationId);
 
+  Future<dynamic> _runAndReload(String cmd, [Map<String, dynamic>? args]) async {
+    final res = await client.command(cmd, args);
+    await _reloadCoreState();
+    if (!_disposed) notifyListeners();
+    return res;
+  }
+
   int get connectedRelayCount =>
       relays.where((r) => r.enabled && r.connected).length;
 
@@ -402,31 +409,23 @@ class EchoController extends _EchoState
     required String name,
     String? npubOrHex,
     String? email,
-  }) async {
-    final raw = await client.command(Cmd.upsertDirectChat, <String, dynamic>{
-      'name': name,
-      'npub_or_hex': npubOrHex,
-      'email': email,
-    });
-    final conv = EchoConversation.fromJson(raw as Map<String, dynamic>);
-    await _reloadCoreState();
-    notifyListeners();
-    return conv;
-  }
+  }) async => EchoConversation.fromJson(
+        await _runAndReload(Cmd.upsertDirectChat, <String, dynamic>{
+          'name': name,
+          'npub_or_hex': npubOrHex,
+          'email': email,
+        }) as Map<String, dynamic>,
+      );
 
   Future<EchoConversation> createGroupChat({
     required String title,
     required List<String> members,
-  }) async {
-    final raw = await client.command(Cmd.createGroupChat, <String, dynamic>{
-      'title': title,
-      'members': members,
-    });
-    final conv = EchoConversation.fromJson(raw as Map<String, dynamic>);
-    await _reloadCoreState();
-    notifyListeners();
-    return conv;
-  }
+  }) async => EchoConversation.fromJson(
+        await _runAndReload(Cmd.createGroupChat, <String, dynamic>{
+          'title': title,
+          'members': members,
+        }) as Map<String, dynamic>,
+      );
 
   Future<EchoConversation> openSavedMessages() async {
     final raw = await client.command(Cmd.openSavedMessages);
@@ -442,17 +441,13 @@ class EchoController extends _EchoState
     bool? favorite,
     bool? muted,
     String? trustState,
-  }) async {
-    await client.command(Cmd.updateContact, <String, dynamic>{
-      'id': id,
-      if (localAlias != null) 'local_alias': localAlias,
-      if (favorite != null) 'favorite': favorite,
-      if (muted != null) 'muted': muted,
-      if (trustState != null) 'trust_state': trustState,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  }) => _runAndReload(Cmd.updateContact, <String, dynamic>{
+        'id': id,
+        if (localAlias != null) 'local_alias': localAlias,
+        if (favorite != null) 'favorite': favorite,
+        if (muted != null) 'muted': muted,
+        if (trustState != null) 'trust_state': trustState,
+      });
 
   Future<void> deleteContact(
     String id, {
@@ -477,51 +472,32 @@ class EchoController extends _EchoState
   Future<void> respondMessageRequest({
     required String conversationId,
     required String action,
-  }) async {
-    await client.command(Cmd.respondMessageRequest, <String, dynamic>{
-      'conversation_id': conversationId,
-      'action': action,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  }) => _runAndReload(Cmd.respondMessageRequest, <String, dynamic>{
+        'conversation_id': conversationId,
+        'action': action,
+      });
 
-  Future<void> renameGroup(String conversationId, String title) async {
-    await client.command(Cmd.renameGroup, <String, dynamic>{
-      'conversation_id': conversationId,
-      'title': title,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> renameGroup(String conversationId, String title) =>
+      _runAndReload(Cmd.renameGroup, <String, dynamic>{
+        'conversation_id': conversationId,
+        'title': title,
+      });
 
-  Future<void> updateGroupMembers(
-    String conversationId,
-    List<String> members,
-  ) async {
-    await client.command(Cmd.updateGroupMembers, <String, dynamic>{
-      'conversation_id': conversationId,
-      'members': members,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> updateGroupMembers(String conversationId, List<String> members) =>
+      _runAndReload(Cmd.updateGroupMembers, <String, dynamic>{
+        'conversation_id': conversationId,
+        'members': members,
+      });
 
-  Future<void> leaveGroup(String conversationId) async {
-    await client.command(Cmd.leaveGroup, <String, dynamic>{
-      'conversation_id': conversationId,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> leaveGroup(String conversationId) =>
+      _runAndReload(Cmd.leaveGroup, <String, dynamic>{
+        'conversation_id': conversationId,
+      });
 
-  Future<void> disbandGroup(String conversationId) async {
-    await client.command(Cmd.disbandGroup, <String, dynamic>{
-      'conversation_id': conversationId,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> disbandGroup(String conversationId) =>
+      _runAndReload(Cmd.disbandGroup, <String, dynamic>{
+        'conversation_id': conversationId,
+      });
 
   Future<void> setRoutePreference(
     String conversationId,
@@ -652,40 +628,26 @@ class EchoController extends _EchoState
         .toList(growable: false);
   }
 
-  Future<void> setDisplayName(String name) async {
-    await client.command(Cmd.setDisplayName, <String, dynamic>{'name': name});
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> setDisplayName(String name) =>
+      _runAndReload(Cmd.setDisplayName, <String, dynamic>{'name': name});
 
-  Future<void> addRelay(String url) async {
-    await client.command(Cmd.addRelay, <String, dynamic>{'url': url});
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> addRelay(String url) =>
+      _runAndReload(Cmd.addRelay, <String, dynamic>{'url': url});
 
-  Future<void> removeRelay(String url) async {
-    await client.command(Cmd.removeRelay, <String, dynamic>{'url': url});
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> removeRelay(String url) =>
+      _runAndReload(Cmd.removeRelay, <String, dynamic>{'url': url});
 
-  Future<void> toggleRelay(String url, bool enabled) async {
-    await client.command(Cmd.toggleRelay, <String, dynamic>{
-      'url': url,
-      'enabled': enabled,
-    });
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> toggleRelay(String url, bool enabled) =>
+      _runAndReload(Cmd.toggleRelay, <String, dynamic>{
+        'url': url,
+        'enabled': enabled,
+      });
 
   Future<void> setNostrProxy(String proxy) async {
-    await client.command(Cmd.setNostrProxy, <String, dynamic>{
-      'proxy': proxy.trim(),
-    });
     nostrProxy = proxy.trim();
-    await _reloadCoreState();
-    notifyListeners();
+    await _runAndReload(Cmd.setNostrProxy, <String, dynamic>{
+      'proxy': nostrProxy,
+    });
   }
 
   Future<void> setP2pStrictPrivacy(bool enabled) async {
@@ -712,17 +674,9 @@ class EchoController extends _EchoState
     notifyListeners();
   }
 
-  Future<void> reconnectRelays() async {
-    await client.command(Cmd.reconnectRelays);
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> reconnectRelays() => _runAndReload(Cmd.reconnectRelays);
 
-  Future<void> resetDefaultRelays() async {
-    await client.command(Cmd.resetDefaultRelays);
-    await _reloadCoreState();
-    notifyListeners();
-  }
+  Future<void> resetDefaultRelays() => _runAndReload(Cmd.resetDefaultRelays);
 
   Future<void> saveEmailConfig(EchoEmailConfig cfg) async {
     final raw = await client.command(Cmd.saveEmailConfig, <String, dynamic>{

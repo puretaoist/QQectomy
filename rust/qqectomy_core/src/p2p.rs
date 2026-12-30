@@ -79,9 +79,12 @@ pub const P2P_STUN_KEEPALIVE_SECS: u64 = 25;
 pub const P2P_IDLE_SECS: u64 = 60;
 pub const P2P_SIGNAL_PREFIX: &str = "\x1eQQECTOMY_P2P_V1:";
 pub const NOSTR_SMALL_MEDIA_PREFIX: &str = "\x1eQQECTOMY_MEDIA_V1:";
+pub const NOSTR_SMALL_MEDIA_CHUNK_PREFIX: &str = "\x1eQQECTOMY_MEDIA_CHUNK_V1:";
 pub const NOSTR_FILE_MANIFEST_PREFIX: &str = "\x1eQQECTOMY_MANIFEST_V1:";
-/// Nostr NIP-44 内嵌小内容原始体积阈值（28KB 原始字节 ≈ 38KB Base64，安全低于 65535B 上限）。
+/// Nostr NIP-44 内嵌小内容原始体积上限（28KB，超过 3KB 自动按分片发送，单事件稳控在 16KB 以内）。
 pub const SMALL_MEDIA_NOSTR_LIMIT_BYTES: u64 = 28 * 1024;
+/// Nostr 小内容单分片原始字节上限（3KB 原始 -> 双层 NIP-44 后 ~11KB，兼容含 16KB 限制的全部公共中继）。
+pub const NOSTR_SMALL_MEDIA_CHUNK_BYTES: usize = 3072;
 
 const PKT_PROBE: u8 = 0x01;
 const PKT_PROBE_ACK: u8 = 0x02;
@@ -199,13 +202,26 @@ pub struct P2pSignalEnvelope {
     pub nat_type: Option<NatType>,
 }
 
-/// 经 Nostr 发送的加密小内容（头像/缩略图等 <= 28KB）。
+/// 经 Nostr 发送的加密小内容（头像/贴纸/缩略图等 <= 3KB 单事件直发）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NostrInlineMedia {
     pub v: u8,
     pub message_id: String,
     pub body: String,
     pub descriptor: ContentDescriptor,
+    pub data_b64: String,
+}
+
+/// 经 Nostr 分片发送的加密小内容（3KB～28KB 自动分片，避免双层 NIP-44 后超过中继 16KB/64KB 内容限制）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostrInlineMediaChunk {
+    pub v: u8,
+    pub message_id: String,
+    #[serde(default)]
+    pub body: String,
+    pub descriptor: ContentDescriptor,
+    pub idx: u16,
+    pub total: u16,
     pub data_b64: String,
 }
 
@@ -290,59 +306,26 @@ struct ProbePayload {
     sig_hex: String,
 }
 
-/// 64 包滑动窗口防重放器（拒绝重复包和落后超过 64 的旧包）。
-#[derive(Debug, Default)]
-pub struct ReplayWindow {
+/// 通用位图滑动窗口防重放器（支持 `WORDS * 64` 包宽窗口）。
+#[derive(Debug)]
+struct BitReplayWindow<const WORDS: usize> {
     initialized: bool,
     max_seq: u64,
-    bitmap: u64,
+    words: [u64; WORDS],
 }
 
-impl ReplayWindow {
-    pub fn check_and_record(&mut self, seq: u64) -> bool {
-        if seq == 0 {
-            return false;
-        }
-        if !self.initialized {
-            self.initialized = true;
-            self.max_seq = seq;
-            self.bitmap = 1;
-            return true;
-        }
-        if seq > self.max_seq {
-            let shift = seq - self.max_seq;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
-            self.max_seq = seq;
-            true
-        } else {
-            let diff = self.max_seq - seq;
-            if diff >= 64 {
-                return false;
-            }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
-                return false;
-            }
-            self.bitmap |= mask;
-            true
+impl<const WORDS: usize> Default for BitReplayWindow<WORDS> {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            max_seq: 0,
+            words: [0u64; WORDS],
         }
     }
 }
 
-/// 2048 包宽滑动窗口防重放器（供高吞吐大窗口会话使用，避免 1024 块在途时乱序被误杀）。
-#[derive(Debug, Default)]
-struct WideReplayWindow {
-    initialized: bool,
-    max_seq: u64,
-    words: [u64; 32],
-}
-
-impl WideReplayWindow {
-    const WINDOW_BITS: u64 = 2048;
+impl<const WORDS: usize> BitReplayWindow<WORDS> {
+    const WINDOW_BITS: u64 = (WORDS as u64) * 64;
 
     fn check_and_record(&mut self, seq: u64) -> bool {
         if seq == 0 {
@@ -351,19 +334,19 @@ impl WideReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.words = [0u64; 32];
+            self.words = [0u64; WORDS];
             self.words[0] = 1;
             return true;
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
             if shift >= Self::WINDOW_BITS {
-                self.words = [0u64; 32];
+                self.words = [0u64; WORDS];
             } else {
                 let word_shift = (shift / 64) as usize;
                 let bit_shift = (shift % 64) as u32;
-                let mut next = [0u64; 32];
-                for i in (word_shift..32).rev() {
+                let mut next = [0u64; WORDS];
+                for i in (word_shift..WORDS).rev() {
                     let mut v = self.words[i - word_shift] << bit_shift;
                     if bit_shift > 0 && i > word_shift {
                         v |= self.words[i - word_shift - 1] >> (64 - bit_shift);
@@ -388,6 +371,16 @@ impl WideReplayWindow {
             self.words[idx] |= mask;
             true
         }
+    }
+}
+
+/// 64 包滑动窗口防重放器（拒绝重复包和落后超过 64 的旧包）。
+#[derive(Debug, Default)]
+pub struct ReplayWindow(BitReplayWindow<1>);
+
+impl ReplayWindow {
+    pub fn check_and_record(&mut self, seq: u64) -> bool {
+        self.0.check_and_record(seq)
     }
 }
 
@@ -885,6 +878,42 @@ fn random_session_id() -> [u8; 16] {
     id
 }
 
+fn spawn_port_spray(
+    sock: Arc<UdpSocket>,
+    peer_ip: IpAddr,
+    ports: Vec<u16>,
+    probe_pkt: Vec<u8>,
+    round_pause_ms: u64,
+    cancel: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_millis(3500);
+        while Instant::now() < deadline
+            && !cancel.load(Ordering::SeqCst)
+            && !shutdown.load(Ordering::SeqCst)
+        {
+            for chunk in ports.chunks(16) {
+                if Instant::now() >= deadline
+                    || cancel.load(Ordering::SeqCst)
+                    || shutdown.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                for &port in chunk {
+                    let _ = sock
+                        .send_to(&probe_pkt, SocketAddr::new(peer_ip, port))
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if round_pause_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(round_pause_ms)).await;
+            }
+        }
+    });
+}
+
 struct PeerSession {
     peer_pubkey: String,
     session_id: [u8; 16],
@@ -903,7 +932,7 @@ struct PeerSession {
     tx_cipher: Option<XChaCha20Poly1305>,
     rx_cipher: Option<XChaCha20Poly1305>,
     tx_seq: u64,
-    replay: WideReplayWindow,
+    replay: BitReplayWindow<32>,
     last_activity: Instant,
     last_keepalive_sent: Option<Instant>,
     last_seen_unix: i64,
@@ -918,6 +947,39 @@ impl Drop for PeerSession {
 }
 
 impl PeerSession {
+    fn new(
+        peer_pubkey: String,
+        session_id: [u8; 16],
+        initiator: bool,
+        my_eph: EchoKeyPair,
+        connect_timeout: Duration,
+    ) -> Self {
+        Self {
+            peer_pubkey,
+            session_id,
+            initiator,
+            my_eph,
+            peer_eph_hex: None,
+            peer_nat_type: None,
+            candidates: Vec::new(),
+            remote_addr: None,
+            aux_socket: None,
+            aux_cancel: None,
+            punch_started: false,
+            punch_cancel: None,
+            connected: false,
+            connect_timeout,
+            tx_cipher: None,
+            rx_cipher: None,
+            tx_seq: 0,
+            replay: BitReplayWindow::default(),
+            last_activity: Instant::now(),
+            last_keepalive_sent: None,
+            last_seen_unix: now_unix_secs(),
+            connect_waiters: Vec::new(),
+        }
+    }
+
     fn session_id_hex(&self) -> String {
         hex::encode(self.session_id)
     }
@@ -1752,21 +1814,106 @@ impl P2pActor {
         }
     }
 
+    fn build_signal(
+        &self,
+        session_id: String,
+        kind: SignalKind,
+        eph_hex: String,
+    ) -> P2pSignalEnvelope {
+        P2pSignalEnvelope {
+            v: P2P_PROTOCOL_VERSION,
+            session_id,
+            kind,
+            ephemeral_pubkey_hex: eph_hex,
+            candidates: self.all_candidates(),
+            capabilities: default_capabilities(),
+            ts: now_unix_secs(),
+            error_code: None,
+            nat_type: self.signal_nat_type(),
+        }
+    }
+
+    fn emit_progress(
+        &self,
+        offer: &P2pFileOffer,
+        transferred_bytes: u64,
+        outgoing: bool,
+        status: &str,
+        error: Option<String>,
+    ) {
+        (self.on_progress)(P2pTransferProgress {
+            transfer_id: offer.transfer_id.clone(),
+            conversation_id: offer.conversation_id.clone(),
+            sha256: offer.descriptor.sha256.clone(),
+            file_name: offer.descriptor.file_name.clone(),
+            total_bytes: offer.descriptor.size,
+            transferred_bytes,
+            outgoing,
+            status: status.to_string(),
+            error,
+        });
+    }
+
+    async fn send_file_verified(
+        &mut self,
+        peer_pubkey: &str,
+        transfer_id: &str,
+        ok: bool,
+        error: Option<String>,
+    ) {
+        let _ = self
+            .send_control_frame(
+                peer_pubkey,
+                &ControlFrame::FileVerified {
+                    transfer_id: transfer_id.to_string(),
+                    ok,
+                    error,
+                },
+            )
+            .await;
+    }
+
+    fn fail_outgoing_transfers(&mut self, failed_ids: Vec<String>, timeout_ms: u64) {
+        for tid in failed_ids {
+            if let Some(mut out) = self.outgoing_transfers.remove(&tid) {
+                self.emit_progress(
+                    &out.offer,
+                    out.acked_offset,
+                    true,
+                    "failed",
+                    Some("P2P 文件传输超时".to_string()),
+                );
+                if let Some(tx) = out.done_tx.take() {
+                    let _ = tx.send(Err(P2pError::Timeout(timeout_ms)));
+                }
+            }
+        }
+    }
+
+    async fn drain_udp_packets(
+        &mut self,
+        sock: &UdpSocket,
+        buf: &mut [u8],
+        first_n: usize,
+        first_src: SocketAddr,
+    ) {
+        self.on_udp_packet(&buf[..first_n], first_src, false).await;
+        // 批量排空就绪 UDP 包，消除逐包 select! 调度开销
+        for _ in 0..63 {
+            match sock.try_recv_from(buf) {
+                Ok((n, src)) => self.on_udp_packet(&buf[..n], src, false).await,
+                Err(_) => break,
+            }
+        }
+    }
+
     fn trickle_candidates_to_handshaking(&self) {
-        let cands = self.all_candidates();
-        let nat_type = self.signal_nat_type();
         for sess in self.sessions_by_peer.values().filter(|s| !s.connected) {
-            let env = P2pSignalEnvelope {
-                v: P2P_PROTOCOL_VERSION,
-                session_id: sess.session_id_hex(),
-                kind: SignalKind::Candidates,
-                ephemeral_pubkey_hex: sess.my_eph.pubkey_hex(),
-                candidates: cands.clone(),
-                capabilities: default_capabilities(),
-                ts: now_unix_secs(),
-                error_code: None,
-                nat_type,
-            };
+            let env = self.build_signal(
+                sess.session_id_hex(),
+                SignalKind::Candidates,
+                sess.my_eph.pubkey_hex(),
+            );
             let _ = self.outbound_signal_tx.send(OutboundSignal {
                 peer_pubkey: sess.peer_pubkey.clone(),
                 envelope: env,
@@ -1869,29 +2016,7 @@ impl P2pActor {
                             }
                         }
                     }
-                    tokio::spawn(async move {
-                        let deadline = Instant::now() + Duration::from_millis(3500);
-                        while Instant::now() < deadline
-                            && !cancel.load(Ordering::SeqCst)
-                            && !shutdown.load(Ordering::SeqCst)
-                        {
-                            for chunk in ports.chunks(16) {
-                                if Instant::now() >= deadline
-                                    || cancel.load(Ordering::SeqCst)
-                                    || shutdown.load(Ordering::SeqCst)
-                                {
-                                    break;
-                                }
-                                for &port in chunk {
-                                    let _ = sock
-                                        .send_to(&probe_pkt, SocketAddr::new(peer_ip, port))
-                                        .await;
-                                }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                        }
-                    });
+                    spawn_port_spray(sock, peer_ip, ports, probe_pkt, 120, cancel, shutdown);
                 }
                 NatType::HardSymmetric => {
                     let mut ports = Vec::with_capacity(384);
@@ -1905,28 +2030,7 @@ impl P2pActor {
                             ports.push(port);
                         }
                     }
-                    tokio::spawn(async move {
-                        let deadline = Instant::now() + Duration::from_millis(3500);
-                        while Instant::now() < deadline
-                            && !cancel.load(Ordering::SeqCst)
-                            && !shutdown.load(Ordering::SeqCst)
-                        {
-                            for chunk in ports.chunks(16) {
-                                if Instant::now() >= deadline
-                                    || cancel.load(Ordering::SeqCst)
-                                    || shutdown.load(Ordering::SeqCst)
-                                {
-                                    break;
-                                }
-                                for &port in chunk {
-                                    let _ = sock
-                                        .send_to(&probe_pkt, SocketAddr::new(peer_ip, port))
-                                        .await;
-                                }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        }
-                    });
+                    spawn_port_spray(sock, peer_ip, ports, probe_pkt, 0, cancel, shutdown);
                 }
                 _ => {}
             }
@@ -2233,30 +2337,13 @@ impl P2pActor {
                 }
                 res = socket_v4.recv_from(&mut recv_buf_v4) => {
                     if let Ok((n, src)) = res {
-                        self.on_udp_packet(&recv_buf_v4[..n], src, false).await;
-                        // 批量排空就绪 UDP 包，消除逐包 select! 调度开销
-                        for _ in 0..63 {
-                            match socket_v4.try_recv_from(&mut recv_buf_v4) {
-                                Ok((n2, src2)) => {
-                                    self.on_udp_packet(&recv_buf_v4[..n2], src2, false).await;
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                        self.drain_udp_packets(&socket_v4, &mut recv_buf_v4, n, src).await;
                     }
                 }
                 res = recv_optional_udp(socket_v6.as_ref(), &mut recv_buf_v6) => {
                     if let Ok((n, src)) = res {
-                        self.on_udp_packet(&recv_buf_v6[..n], src, false).await;
                         if let Some(ref s6) = socket_v6 {
-                            for _ in 0..63 {
-                                match s6.try_recv_from(&mut recv_buf_v6) {
-                                    Ok((n2, src2)) => {
-                                        self.on_udp_packet(&recv_buf_v6[..n2], src2, false).await;
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
+                            self.drain_udp_packets(s6, &mut recv_buf_v6, n, src).await;
                         }
                     }
                 }
@@ -2305,42 +2392,10 @@ impl P2pActor {
         }
         let session_id = random_session_id();
         let my_eph = EchoKeyPair::generate();
-        let env = P2pSignalEnvelope {
-            v: P2P_PROTOCOL_VERSION,
-            session_id: hex::encode(session_id),
-            kind: SignalKind::Offer,
-            ephemeral_pubkey_hex: my_eph.pubkey_hex(),
-            candidates: self.all_candidates(),
-            capabilities: default_capabilities(),
-            ts: now_unix_secs(),
-            error_code: None,
-            nat_type: self.signal_nat_type(),
-        };
+        let env = self.build_signal(hex::encode(session_id), SignalKind::Offer, my_eph.pubkey_hex());
 
-        let mut sess = PeerSession {
-            peer_pubkey: peer_pubkey.clone(),
-            session_id,
-            initiator: true,
-            my_eph,
-            peer_eph_hex: None,
-            peer_nat_type: None,
-            candidates: vec![],
-            remote_addr: None,
-            aux_socket: None,
-            aux_cancel: None,
-            punch_started: false,
-            punch_cancel: None,
-            connected: false,
-            connect_timeout: timeout,
-            tx_cipher: None,
-            rx_cipher: None,
-            tx_seq: 0,
-            replay: WideReplayWindow::default(),
-            last_activity: Instant::now(),
-            last_keepalive_sent: None,
-            last_seen_unix: now_unix_secs(),
-            connect_waiters: vec![reply],
-        };
+        let mut sess = PeerSession::new(peer_pubkey.clone(), session_id, true, my_eph, timeout);
+        sess.connect_waiters.push(reply);
         if let Some(mut old) = self.sessions_by_peer.remove(&peer_pubkey) {
             self.peer_by_session.remove(&old.session_id);
             sess.connect_waiters.append(&mut old.connect_waiters);
@@ -2381,43 +2436,17 @@ impl P2pActor {
                     }
                 }
                 let my_eph = EchoKeyPair::generate();
-                let answer = P2pSignalEnvelope {
-                    v: P2P_PROTOCOL_VERSION,
-                    session_id: env.session_id.clone(),
-                    kind: SignalKind::Answer,
-                    ephemeral_pubkey_hex: my_eph.pubkey_hex(),
-                    candidates: self.all_candidates(),
-                    capabilities: default_capabilities(),
-                    ts: now_unix_secs(),
-                    error_code: None,
-                    nat_type: self.signal_nat_type(),
-                };
+                let answer = self.build_signal(
+                    env.session_id.clone(),
+                    SignalKind::Answer,
+                    my_eph.pubkey_hex(),
+                );
                 let default_timeout =
                     Duration::from_millis(self.config.timeout_ms.clamp(3000, 10_000));
-                let mut sess = PeerSession {
-                    peer_pubkey: from_pubkey.clone(),
-                    session_id: sid,
-                    initiator: false,
-                    my_eph,
-                    peer_eph_hex: None,
-                    peer_nat_type: env.nat_type,
-                    candidates: parsed_cands,
-                    remote_addr: None,
-                    aux_socket: None,
-                    aux_cancel: None,
-                    punch_started: false,
-                    punch_cancel: None,
-                    connected: false,
-                    connect_timeout: default_timeout,
-                    tx_cipher: None,
-                    rx_cipher: None,
-                    tx_seq: 0,
-                    replay: WideReplayWindow::default(),
-                    last_activity: Instant::now(),
-                    last_keepalive_sent: None,
-                    last_seen_unix: now_unix_secs(),
-                    connect_waiters: vec![],
-                };
+                let mut sess =
+                    PeerSession::new(from_pubkey.clone(), sid, false, my_eph, default_timeout);
+                sess.peer_nat_type = env.nat_type;
+                sess.candidates = parsed_cands;
                 if sess.ensure_keys(&env.ephemeral_pubkey_hex).is_err() {
                     return;
                 }
@@ -2691,8 +2720,6 @@ impl P2pActor {
         reply: oneshot::Sender<Result<(), P2pError>>,
     ) {
         let tid = offer.transfer_id.clone();
-        let conv_id = offer.conversation_id.clone();
-        let desc = offer.descriptor.clone();
         let already_connected = self
             .sessions_by_peer
             .get(&peer_pubkey)
@@ -2709,7 +2736,7 @@ impl P2pActor {
         let chunk_size = file_chunk_size(&tid);
         let now = Instant::now();
         self.outgoing_transfers.insert(
-            tid.clone(),
+            tid,
             OutgoingTransfer {
                 offer: offer.clone(),
                 peer_pubkey: peer_pubkey.clone(),
@@ -2742,17 +2769,7 @@ impl P2pActor {
                 done_tx: Some(reply),
             },
         );
-        (self.on_progress)(P2pTransferProgress {
-            transfer_id: tid,
-            conversation_id: conv_id,
-            sha256: desc.sha256,
-            file_name: desc.file_name,
-            total_bytes: desc.size,
-            transferred_bytes: 0,
-            outgoing: true,
-            status: "in_progress".to_string(),
-            error: None,
-        });
+        self.emit_progress(&offer, 0, true, "in_progress", None);
 
         if already_connected {
             let _ = self
@@ -2789,34 +2806,26 @@ impl P2pActor {
                     },
                 )
                 .await;
-            (self.on_progress)(P2pTransferProgress {
-                transfer_id: out.offer.transfer_id,
-                conversation_id: out.offer.conversation_id,
-                sha256: out.offer.descriptor.sha256,
-                file_name: out.offer.descriptor.file_name,
-                total_bytes: out.offer.descriptor.size,
-                transferred_bytes: out.acked_offset,
-                outgoing: true,
-                status: "cancelled".to_string(),
-                error: Some("已取消".to_string()),
-            });
+            self.emit_progress(
+                &out.offer,
+                out.acked_offset,
+                true,
+                "cancelled",
+                Some("已取消".to_string()),
+            );
             if let Some(tx) = out.done_tx.take() {
                 let _ = tx.send(Err(P2pError::Cancelled));
             }
         }
         if let Some(inc) = self.incoming_transfers.remove(transfer_id) {
             self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
-            (self.on_progress)(P2pTransferProgress {
-                transfer_id: inc.offer.transfer_id,
-                conversation_id: inc.offer.conversation_id,
-                sha256: inc.offer.descriptor.sha256,
-                file_name: inc.offer.descriptor.file_name,
-                total_bytes: inc.offer.descriptor.size,
-                transferred_bytes: inc.received_offset,
-                outgoing: false,
-                status: "cancelled".to_string(),
-                error: Some("已取消".to_string()),
-            });
+            self.emit_progress(
+                &inc.offer,
+                inc.received_offset,
+                false,
+                "cancelled",
+                Some("已取消".to_string()),
+            );
         }
     }
 
@@ -2915,21 +2924,12 @@ impl P2pActor {
                 }
                 if let Some(mut out) = self.outgoing_transfers.remove(&transfer_id) {
                     let status = if ok { "completed" } else { "failed" };
-                    (self.on_progress)(P2pTransferProgress {
-                        transfer_id: out.offer.transfer_id,
-                        conversation_id: out.offer.conversation_id,
-                        sha256: out.offer.descriptor.sha256,
-                        file_name: out.offer.descriptor.file_name,
-                        total_bytes: out.offer.descriptor.size,
-                        transferred_bytes: if ok {
-                            out.offer.descriptor.size
-                        } else {
-                            out.acked_offset
-                        },
-                        outgoing: true,
-                        status: status.to_string(),
-                        error: error.clone(),
-                    });
+                    let transferred = if ok {
+                        out.offer.descriptor.size
+                    } else {
+                        out.acked_offset
+                    };
+                    self.emit_progress(&out.offer, transferred, true, status, error.clone());
                     if let Some(tx) = out.done_tx.take() {
                         if ok {
                             let _ = tx.send(Ok(()));
@@ -2992,16 +2992,7 @@ impl P2pActor {
                         final_path,
                         stored_file_name: stored_name,
                     });
-                    let _ = self
-                        .send_control_frame(
-                            peer_pubkey,
-                            &ControlFrame::FileVerified {
-                                transfer_id: tid,
-                                ok: true,
-                                error: None,
-                            },
-                        )
-                        .await;
+                    self.send_file_verified(peer_pubkey, &tid, true, None).await;
                     return;
                 }
             }
@@ -3090,7 +3081,7 @@ impl P2pActor {
         data: &[u8],
     ) {
         let mut ack_payload: Option<Vec<u8>> = None;
-        let mut progress_ev = None;
+        let mut progress_ev: Option<(P2pFileOffer, u64)> = None;
         let now = Instant::now();
         if let Some(inc) = self.incoming_transfers.get_mut(transfer_id) {
             if inc.peer_pubkey != peer_pubkey {
@@ -3110,17 +3101,7 @@ impl P2pActor {
             {
                 inc.last_progress_bytes = inc.received_offset;
                 inc.last_progress_at = now;
-                progress_ev = Some(P2pTransferProgress {
-                    transfer_id: transfer_id.to_string(),
-                    conversation_id: inc.offer.conversation_id.clone(),
-                    sha256: inc.offer.descriptor.sha256.clone(),
-                    file_name: inc.offer.descriptor.file_name.clone(),
-                    total_bytes: total,
-                    transferred_bytes: inc.received_offset,
-                    outgoing: false,
-                    status: "in_progress".to_string(),
-                    error: None,
-                });
+                progress_ev = Some((inc.offer.clone(), inc.received_offset));
             }
 
             // 合并延迟 SACK：正常顺序每 16 块或 12ms 回一次（降 16× ACK 包），出现乱序空洞或完成时立即回 SACK
@@ -3141,8 +3122,8 @@ impl P2pActor {
                 inc.last_ack_sent = now;
             }
         }
-        if let Some(ev) = progress_ev {
-            (self.on_progress)(ev);
+        if let Some((offer, bytes)) = progress_ev {
+            self.emit_progress(&offer, bytes, false, "in_progress", None);
         }
         if let Some(ack) = ack_payload {
             let _ = self.send_encrypted_frame(peer_pubkey, &ack).await;
@@ -3156,11 +3137,8 @@ impl P2pActor {
                 entry.matches(peer_pubkey, transfer_id, expected_sha)
             })
         {
-            let _ = self.send_control_frame(peer_pubkey, &ControlFrame::FileVerified {
-                transfer_id: transfer_id.to_owned(),
-                ok: true,
-                error: None,
-            }).await;
+            self.send_file_verified(peer_pubkey, transfer_id, true, None)
+                .await;
             return;
         }
         if !self
@@ -3197,7 +3175,7 @@ impl P2pActor {
                     self.verified_transfers.push_back(VerifiedTransfer {
                         peer: peer_pubkey.to_owned(),
                         id: transfer_id.to_owned(),
-                        sha: actual.clone(),
+                        sha: actual,
                         at: Instant::now(),
                     });
                     let _ = self.incoming_tx.send(P2pIncomingEvent::FileReceived {
@@ -3206,64 +3184,42 @@ impl P2pActor {
                         final_path,
                         stored_file_name: stored_name,
                     });
-                    (self.on_progress)(P2pTransferProgress {
-                        transfer_id: transfer_id.to_string(),
-                        conversation_id: inc.offer.conversation_id,
-                        sha256: actual,
-                        file_name: inc.offer.descriptor.file_name,
-                        total_bytes: inc.offer.descriptor.size,
-                        transferred_bytes: inc.offer.descriptor.size,
-                        outgoing: false,
-                        status: "completed".to_string(),
-                        error: None,
-                    });
-                    let _ = self
-                        .send_control_frame(
-                            peer_pubkey,
-                            &ControlFrame::FileVerified {
-                                transfer_id: transfer_id.to_string(),
-                                ok: true,
-                                error: None,
-                            },
-                        )
+                    self.emit_progress(
+                        &inc.offer,
+                        inc.offer.descriptor.size,
+                        false,
+                        "completed",
+                        None,
+                    );
+                    self.send_file_verified(peer_pubkey, transfer_id, true, None)
                         .await;
                 } else {
                     let _ = fs::remove_file(&inc.part_path);
-                    let _ = self
-                        .send_control_frame(
-                            peer_pubkey,
-                            &ControlFrame::FileVerified {
-                                transfer_id: transfer_id.to_string(),
-                                ok: false,
-                                error: Some("文件原子落盘失败".to_string()),
-                            },
-                        )
-                        .await;
+                    self.send_file_verified(
+                        peer_pubkey,
+                        transfer_id,
+                        false,
+                        Some("文件原子落盘失败".to_string()),
+                    )
+                    .await;
                 }
             }
             _ => {
                 let _ = fs::remove_file(&inc.part_path);
-                (self.on_progress)(P2pTransferProgress {
-                    transfer_id: transfer_id.to_string(),
-                    conversation_id: inc.offer.conversation_id,
-                    sha256: inc.offer.descriptor.sha256,
-                    file_name: inc.offer.descriptor.file_name,
-                    total_bytes: inc.offer.descriptor.size,
-                    transferred_bytes: inc.received_offset,
-                    outgoing: false,
-                    status: "failed".to_string(),
-                    error: Some("SHA-256 校验失败，已清理损坏临时文件".to_string()),
-                });
-                let _ = self
-                    .send_control_frame(
-                        peer_pubkey,
-                        &ControlFrame::FileVerified {
-                            transfer_id: transfer_id.to_string(),
-                            ok: false,
-                            error: Some("SHA-256 校验失败".to_string()),
-                        },
-                    )
-                    .await;
+                self.emit_progress(
+                    &inc.offer,
+                    inc.received_offset,
+                    false,
+                    "failed",
+                    Some("SHA-256 校验失败，已清理损坏临时文件".to_string()),
+                );
+                self.send_file_verified(
+                    peer_pubkey,
+                    transfer_id,
+                    false,
+                    Some("SHA-256 校验失败".to_string()),
+                )
+                .await;
             }
         }
     }
@@ -3275,7 +3231,7 @@ impl P2pActor {
         cum_offset: u64,
         sack_ranges: &[(u32, u32)],
     ) {
-        let mut progress_ev = None;
+        let mut progress_ev: Option<(P2pFileOffer, u64)> = None;
         let mut should_pump = false;
         let now = Instant::now();
         if let Some(t) = self.outgoing_transfers.get_mut(transfer_id) {
@@ -3384,21 +3340,11 @@ impl P2pActor {
             {
                 t.last_progress_bytes = t.acked_offset;
                 t.last_progress_at = now;
-                progress_ev = Some(P2pTransferProgress {
-                    transfer_id: t.offer.transfer_id.clone(),
-                    conversation_id: t.offer.conversation_id.clone(),
-                    sha256: t.offer.descriptor.sha256.clone(),
-                    file_name: t.offer.descriptor.file_name.clone(),
-                    total_bytes: total,
-                    transferred_bytes: t.acked_offset,
-                    outgoing: true,
-                    status: "in_progress".to_string(),
-                    error: None,
-                });
+                progress_ev = Some((t.offer.clone(), t.acked_offset));
             }
         }
-        if let Some(ev) = progress_ev {
-            (self.on_progress)(ev);
+        if let Some((offer, bytes)) = progress_ev {
+            self.emit_progress(&offer, bytes, true, "in_progress", None);
         }
         if should_pump {
             self.pump_outgoing_window(transfer_id).await;
@@ -3620,24 +3566,7 @@ impl P2pActor {
             self.pump_outgoing_window(&tid).await;
         }
         let timeout_ms = self.config.timeout_ms.clamp(3000, 10_000);
-        for tid in failed_ids {
-            if let Some(mut out) = self.outgoing_transfers.remove(&tid) {
-                (self.on_progress)(P2pTransferProgress {
-                    transfer_id: out.offer.transfer_id,
-                    conversation_id: out.offer.conversation_id,
-                    sha256: out.offer.descriptor.sha256,
-                    file_name: out.offer.descriptor.file_name,
-                    total_bytes: out.offer.descriptor.size,
-                    transferred_bytes: out.acked_offset,
-                    outgoing: true,
-                    status: "failed".to_string(),
-                    error: Some("P2P 文件传输超时".to_string()),
-                });
-                if let Some(tx) = out.done_tx.take() {
-                    let _ = tx.send(Err(P2pError::Timeout(timeout_ms)));
-                }
-            }
-        }
+        self.fail_outgoing_transfers(failed_ids, timeout_ms);
     }
 
     async fn on_tick(&mut self) {
@@ -3717,17 +3646,13 @@ impl P2pActor {
         for tid in stale_incoming {
             if let Some(inc) = self.incoming_transfers.remove(&tid) {
                 self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
-                (self.on_progress)(P2pTransferProgress {
-                    transfer_id: inc.offer.transfer_id,
-                    conversation_id: inc.offer.conversation_id,
-                    sha256: inc.offer.descriptor.sha256,
-                    file_name: inc.offer.descriptor.file_name,
-                    total_bytes: inc.offer.descriptor.size,
-                    transferred_bytes: inc.received_offset,
-                    outgoing: false,
-                    status: "failed".to_string(),
-                    error: Some("P2P 接收超时".to_string()),
-                });
+                self.emit_progress(
+                    &inc.offer,
+                    inc.received_offset,
+                    false,
+                    "failed",
+                    Some("P2P 接收超时".to_string()),
+                );
             }
         }
 
@@ -3755,24 +3680,7 @@ impl P2pActor {
                     .await;
             }
         }
-        for tid in failed_ids {
-            if let Some(mut out) = self.outgoing_transfers.remove(&tid) {
-                (self.on_progress)(P2pTransferProgress {
-                    transfer_id: out.offer.transfer_id,
-                    conversation_id: out.offer.conversation_id,
-                    sha256: out.offer.descriptor.sha256,
-                    file_name: out.offer.descriptor.file_name,
-                    total_bytes: out.offer.descriptor.size,
-                    transferred_bytes: out.acked_offset,
-                    outgoing: true,
-                    status: "failed".to_string(),
-                    error: Some("P2P 文件传输超时".to_string()),
-                });
-                if let Some(tx) = out.done_tx.take() {
-                    let _ = tx.send(Err(P2pError::Timeout(timeout_ms)));
-                }
-            }
-        }
+        self.fail_outgoing_transfers(failed_ids, timeout_ms);
     }
 }
 
@@ -3828,88 +3736,153 @@ mod tests {
         assert!(w.check_and_record(37)); // 恰好在窗口内允许
     }
 
+    struct LoopbackPair {
+        node_a: Arc<P2pNode>,
+        node_b: Arc<P2pNode>,
+        a_pk: String,
+        b_pk: String,
+        dir_a: PathBuf,
+        dir_b: PathBuf,
+        inc_b_rx: mpsc::UnboundedReceiver<P2pIncomingEvent>,
+        bridge_ab: tokio::task::JoinHandle<()>,
+        bridge_ba: tokio::task::JoinHandle<()>,
+    }
+
+    impl LoopbackPair {
+        async fn spawn(tag: &str, timeout_ms: u64) -> Self {
+            let alice_keys = EchoKeyPair::generate();
+            let bob_keys = EchoKeyPair::generate();
+            let dir_a = tmp_dir(&format!("{tag}_a"));
+            let dir_b = tmp_dir(&format!("{tag}_b"));
+
+            let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+            let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+            let (inc_a_tx, _inc_a_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+            let (inc_b_tx, inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+
+            let cfg = P2pConfig {
+                enabled: true,
+                stun_servers: vec![], // 环回测试不连公网 STUN
+                timeout_ms,
+            };
+            let rt = Handle::current();
+            let noop_status = Arc::new(|_: P2pStatus| {});
+            let noop_prog = Arc::new(|_: P2pTransferProgress| {});
+            let local = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+            let node_a = Arc::new(P2pNode::spawn(
+                &rt,
+                alice_keys.clone(),
+                dir_a.clone(),
+                cfg.clone(),
+                false,
+                None,
+                local,
+                sig_a_tx,
+                inc_a_tx,
+                noop_status.clone(),
+                noop_prog.clone(),
+            ));
+            let node_b = Arc::new(P2pNode::spawn(
+                &rt,
+                bob_keys.clone(),
+                dir_b.clone(),
+                cfg,
+                false,
+                None,
+                local,
+                sig_b_tx,
+                inc_b_tx,
+                noop_status,
+                noop_prog,
+            ));
+
+            // 模拟 Nostr Gift Wrap 双向信令桥
+            let a_pk = alice_keys.pubkey_hex();
+            let b_pk = bob_keys.pubkey_hex();
+            let nb = node_b.clone();
+            let a_pk_c = a_pk.clone();
+            let bridge_ab = tokio::spawn(async move {
+                while let Some(sig) = sig_a_rx.recv().await {
+                    nb.handle_signal(a_pk_c.clone(), sig.envelope);
+                }
+            });
+            let na = node_a.clone();
+            let b_pk_c = b_pk.clone();
+            let bridge_ba = tokio::spawn(async move {
+                while let Some(sig) = sig_b_rx.recv().await {
+                    na.handle_signal(b_pk_c.clone(), sig.envelope);
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Self {
+                node_a,
+                node_b,
+                a_pk,
+                b_pk,
+                dir_a,
+                dir_b,
+                inc_b_rx,
+                bridge_ab,
+                bridge_ba,
+            }
+        }
+
+        fn shutdown(self) {
+            self.node_a.shutdown();
+            self.node_b.shutdown();
+            self.bridge_ab.abort();
+            self.bridge_ba.abort();
+            let _ = fs::remove_dir_all(&self.dir_a);
+            let _ = fs::remove_dir_all(&self.dir_b);
+        }
+    }
+
+    fn make_file_offer(
+        transfer_id: &str,
+        message_id: &str,
+        conversation_id: String,
+        body: &str,
+        sha256: String,
+        size: u64,
+        file_name: &str,
+    ) -> P2pFileOffer {
+        P2pFileOffer {
+            transfer_id: transfer_id.to_string(),
+            message_id: message_id.to_string(),
+            conversation_id,
+            group_id: None,
+            group_title: None,
+            body: body.to_string(),
+            created_at: now_unix_secs(),
+            descriptor: ContentDescriptor {
+                sha256,
+                mime: "application/octet-stream".to_string(),
+                size,
+                file_name: file_name.to_string(),
+            },
+        }
+    }
+
     #[tokio::test]
     async fn loopback_handshake_text_and_chunked_file_with_resume() {
-        let alice_keys = EchoKeyPair::generate();
-        let bob_keys = EchoKeyPair::generate();
-        let dir_a = tmp_dir("alice");
-        let dir_b = tmp_dir("bob");
-
-        let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (inc_a_tx, _inc_a_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
-        let (inc_b_tx, mut inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
-
-        let cfg = P2pConfig {
-            enabled: true,
-            stun_servers: vec![], // 环回测试不连公网 STUN
-            timeout_ms: 3500,
-        };
-        let rt = Handle::current();
-        let noop_status = Arc::new(|_: P2pStatus| {});
-        let noop_prog = Arc::new(|_: P2pTransferProgress| {});
-
-        let node_a = Arc::new(P2pNode::spawn(
-            &rt,
-            alice_keys.clone(),
-            dir_a.clone(),
-            cfg.clone(),
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_a_tx,
-            inc_a_tx,
-            noop_status.clone(),
-            noop_prog.clone(),
-        ));
-        let node_b = Arc::new(P2pNode::spawn(
-            &rt,
-            bob_keys.clone(),
-            dir_b.clone(),
-            cfg,
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_b_tx,
-            inc_b_tx,
-            noop_status,
-            noop_prog,
-        ));
-
-        // 模拟 Nostr Gift Wrap 双向信令桥
-        let a_pk = alice_keys.pubkey_hex();
-        let b_pk = bob_keys.pubkey_hex();
-        let nb = node_b.clone();
-        let a_pk_c = a_pk.clone();
-        let bridge_ab = tokio::spawn(async move {
-            while let Some(sig) = sig_a_rx.recv().await {
-                nb.handle_signal(a_pk_c.clone(), sig.envelope);
-            }
-        });
-        let na = node_a.clone();
-        let b_pk_c = b_pk.clone();
-        let bridge_ba = tokio::spawn(async move {
-            while let Some(sig) = sig_b_rx.recv().await {
-                na.handle_signal(b_pk_c.clone(), sig.envelope);
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut pair = LoopbackPair::spawn("loopback", 3500).await;
 
         // 1. 认证打洞建立 E2EE 会话
-        node_a
-            .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        pair.node_a
+            .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
             .await
             .expect("loopback P2P handshake should succeed");
-        assert!(node_a.has_active_session(&b_pk));
+        assert!(pair.node_a.has_active_session(&pair.b_pk));
 
         // 2. 加密文字直发
-        node_a
+        pair.node_a
             .send_text(
-                b_pk.clone(),
+                pair.b_pk.clone(),
                 P2pChatText {
                     message_id: "msg:p2p-hello".to_string(),
-                    conversation_id: format!("dm:{b_pk}"),
+                    conversation_id: format!("dm:{}", pair.b_pk),
                     group_id: None,
                     group_title: None,
                     body: "P2P 直连加密消息".to_string(),
@@ -3919,13 +3892,13 @@ mod tests {
             .await
             .expect("P2P text should ack");
 
-        match tokio::time::timeout(Duration::from_secs(2), inc_b_rx.recv())
+        match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
             .await
             .unwrap()
             .unwrap()
         {
             P2pIncomingEvent::TextMessage { peer_pubkey, msg } => {
-                assert_eq!(peer_pubkey, a_pk);
+                assert_eq!(peer_pubkey, pair.a_pk);
                 assert_eq!(msg.body, "P2P 直连加密消息");
             }
             _ => panic!("expected TextMessage"),
@@ -3934,32 +3907,26 @@ mod tests {
         // 3. 大文件分块传输 + 预先写入半截 .part 验证断点续传 + SHA-256 原子落盘
         let payload: Vec<u8> = (0..45_000).map(|i| (i % 251) as u8).collect();
         let sha = sha256_hex(&payload);
-        let src_file = dir_a.join("video_sample.bin");
+        let src_file = pair.dir_a.join("video_sample.bin");
         fs::write(&src_file, &payload).unwrap();
         // 预先在 Bob 目录放置前 11_000 字节的 .part 模拟断线续传
-        fs::write(dir_b.join(format!("{sha}.part")), &payload[..11_000]).unwrap();
+        fs::write(pair.dir_b.join(format!("{sha}.part")), &payload[..11_000]).unwrap();
 
-        let offer = P2pFileOffer {
-            transfer_id: "tx-resume-1".to_string(),
-            message_id: "msg:file-1".to_string(),
-            conversation_id: format!("dm:{b_pk}"),
-            group_id: None,
-            group_title: None,
-            body: "视频文件".to_string(),
-            created_at: now_unix_secs(),
-            descriptor: ContentDescriptor {
-                sha256: sha.clone(),
-                mime: "application/octet-stream".to_string(),
-                size: payload.len() as u64,
-                file_name: "video_sample.bin".to_string(),
-            },
-        };
-        node_a
-            .send_file(b_pk.clone(), offer, src_file, Duration::from_secs(4))
+        let offer = make_file_offer(
+            "tx-resume-1",
+            "msg:file-1",
+            format!("dm:{}", pair.b_pk),
+            "视频文件",
+            sha.clone(),
+            payload.len() as u64,
+            "video_sample.bin",
+        );
+        pair.node_a
+            .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(4))
             .await
             .expect("chunked P2P file with resume should verify SHA-256");
 
-        match tokio::time::timeout(Duration::from_secs(2), inc_b_rx.recv())
+        match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -3971,116 +3938,43 @@ mod tests {
             } => {
                 assert_eq!(offer.descriptor.sha256, sha);
                 assert_eq!(fs::read(&final_path).unwrap(), payload);
-                assert!(!dir_b.join(format!("{sha}.part")).exists());
+                assert!(!pair.dir_b.join(format!("{sha}.part")).exists());
             }
             _ => panic!("expected FileReceived"),
         }
 
-        node_a.shutdown();
-        node_b.shutdown();
-        bridge_ab.abort();
-        bridge_ba.abort();
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
+        pair.shutdown();
     }
 
     #[tokio::test]
     async fn sha256_mismatch_is_rejected_and_part_cleaned() {
-        let alice_keys = EchoKeyPair::generate();
-        let bob_keys = EchoKeyPair::generate();
-        let dir_a = tmp_dir("corrupt_a");
-        let dir_b = tmp_dir("corrupt_b");
-        let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (inc_a_tx, _) = mpsc::unbounded_channel();
-        let (inc_b_tx, _) = mpsc::unbounded_channel();
-        let cfg = P2pConfig {
-            enabled: true,
-            stun_servers: vec![],
-            timeout_ms: 3500,
-        };
-        let rt = Handle::current();
-        let noop_s = Arc::new(|_: P2pStatus| {});
-        let noop_p = Arc::new(|_: P2pTransferProgress| {});
-        let node_a = Arc::new(P2pNode::spawn(
-            &rt,
-            alice_keys.clone(),
-            dir_a.clone(),
-            cfg.clone(),
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_a_tx,
-            inc_a_tx,
-            noop_s.clone(),
-            noop_p.clone(),
-        ));
-        let node_b = Arc::new(P2pNode::spawn(
-            &rt,
-            bob_keys.clone(),
-            dir_b.clone(),
-            cfg,
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_b_tx,
-            inc_b_tx,
-            noop_s,
-            noop_p,
-        ));
-        let a_pk = alice_keys.pubkey_hex();
-        let b_pk = bob_keys.pubkey_hex();
-        let nb = node_b.clone();
-        let a_pk_c = a_pk.clone();
-        let t1 = tokio::spawn(async move {
-            while let Some(s) = sig_a_rx.recv().await {
-                nb.handle_signal(a_pk_c.clone(), s.envelope);
-            }
-        });
-        let na = node_a.clone();
-        let b_pk_c = b_pk.clone();
-        let t2 = tokio::spawn(async move {
-            while let Some(s) = sig_b_rx.recv().await {
-                na.handle_signal(b_pk_c.clone(), s.envelope);
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        node_a
-            .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        let pair = LoopbackPair::spawn("corrupt", 3500).await;
+        pair.node_a
+            .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
             .await
             .unwrap();
 
-        let src_file = dir_a.join("tampered.bin");
+        let src_file = pair.dir_a.join("tampered.bin");
         fs::write(&src_file, b"real bytes that do not match claimed hash").unwrap();
         let fake_sha = "00".repeat(32);
-        let offer = P2pFileOffer {
-            transfer_id: "tx-bad".to_string(),
-            message_id: "msg:bad".to_string(),
-            conversation_id: format!("dm:{b_pk}"),
-            group_id: None,
-            group_title: None,
-            body: String::new(),
-            created_at: now_unix_secs(),
-            descriptor: ContentDescriptor {
-                sha256: fake_sha.clone(),
-                mime: "application/octet-stream".to_string(),
-                size: 41,
-                file_name: "tampered.bin".to_string(),
-            },
-        };
-        let err = node_a
-            .send_file(b_pk, offer, src_file, Duration::from_secs(3))
+        let offer = make_file_offer(
+            "tx-bad",
+            "msg:bad",
+            format!("dm:{}", pair.b_pk),
+            "",
+            fake_sha.clone(),
+            41,
+            "tampered.bin",
+        );
+        let err = pair
+            .node_a
+            .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(3))
             .await
             .unwrap_err();
         assert!(matches!(err, P2pError::HashMismatch(_)));
-        assert!(!dir_b.join(format!("{fake_sha}.part")).exists());
+        assert!(!pair.dir_b.join(format!("{fake_sha}.part")).exists());
 
-        node_a.shutdown();
-        node_b.shutdown();
-        t1.abort();
-        t2.abort();
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
+        pair.shutdown();
     }
 
     #[tokio::test]
@@ -4149,78 +4043,17 @@ mod tests {
 
     #[tokio::test]
     async fn peer_close_and_reconnect_reestablishes_session() {
-        let alice_keys = EchoKeyPair::generate();
-        let bob_keys = EchoKeyPair::generate();
-        let dir_a = tmp_dir("reconn_a");
-        let dir_b = tmp_dir("reconn_b");
-        let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (inc_a_tx, _) = mpsc::unbounded_channel();
-        let (inc_b_tx, mut inc_b_rx) = mpsc::unbounded_channel();
-        let cfg = P2pConfig {
-            enabled: true,
-            stun_servers: vec![],
-            timeout_ms: 3500,
-        };
-        let rt = Handle::current();
-        let noop_s = Arc::new(|_: P2pStatus| {});
-        let noop_p = Arc::new(|_: P2pTransferProgress| {});
-
-        let node_a = Arc::new(P2pNode::spawn(
-            &rt,
-            alice_keys.clone(),
-            dir_a.clone(),
-            cfg.clone(),
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_a_tx,
-            inc_a_tx,
-            noop_s.clone(),
-            noop_p.clone(),
-        ));
-        let node_b = Arc::new(P2pNode::spawn(
-            &rt,
-            bob_keys.clone(),
-            dir_b.clone(),
-            cfg,
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_b_tx,
-            inc_b_tx,
-            noop_s,
-            noop_p,
-        ));
-
-        let a_pk = alice_keys.pubkey_hex();
-        let b_pk = bob_keys.pubkey_hex();
-        let nb = node_b.clone();
-        let a_pk_c = a_pk.clone();
-        let t1 = tokio::spawn(async move {
-            while let Some(s) = sig_a_rx.recv().await {
-                nb.handle_signal(a_pk_c.clone(), s.envelope);
-            }
-        });
-        let na = node_a.clone();
-        let b_pk_c = b_pk.clone();
-        let t2 = tokio::spawn(async move {
-            while let Some(s) = sig_b_rx.recv().await {
-                na.handle_signal(b_pk_c.clone(), s.envelope);
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        node_a
-            .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        let mut pair = LoopbackPair::spawn("reconn", 3500).await;
+        pair.node_a
+            .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
             .await
             .unwrap();
-        assert!(node_a.has_active_session(&b_pk));
+        assert!(pair.node_a.has_active_session(&pair.b_pk));
 
         // 模拟远端断线（发送 Close 信令）
-        let sid = node_a.status().active_peers[0].session_id.clone();
-        node_a.handle_signal(
-            b_pk.clone(),
+        let sid = pair.node_a.status().active_peers[0].session_id.clone();
+        pair.node_a.handle_signal(
+            pair.b_pk.clone(),
             P2pSignalEnvelope {
                 v: P2P_PROTOCOL_VERSION,
                 session_id: sid,
@@ -4234,21 +4067,21 @@ mod tests {
             },
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(!node_a.has_active_session(&b_pk));
+        assert!(!pair.node_a.has_active_session(&pair.b_pk));
 
         // 断线后重新打洞建连并正常收发消息
-        node_a
-            .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        pair.node_a
+            .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
             .await
             .unwrap();
-        assert!(node_a.has_active_session(&b_pk));
+        assert!(pair.node_a.has_active_session(&pair.b_pk));
 
-        node_a
+        pair.node_a
             .send_text(
-                b_pk.clone(),
+                pair.b_pk.clone(),
                 P2pChatText {
                     message_id: "msg:after-reconnect".to_string(),
-                    conversation_id: format!("dm:{b_pk}"),
+                    conversation_id: format!("dm:{}", pair.b_pk),
                     group_id: None,
                     group_title: None,
                     body: "断线重连后消息".to_string(),
@@ -4258,7 +4091,7 @@ mod tests {
             .await
             .unwrap();
 
-        match tokio::time::timeout(Duration::from_secs(2), inc_b_rx.recv())
+        match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -4269,12 +4102,7 @@ mod tests {
             _ => panic!("expected TextMessage after reconnect"),
         }
 
-        node_a.shutdown();
-        node_b.shutdown();
-        t1.abort();
-        t2.abort();
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
+        pair.shutdown();
     }
 
     #[test]
@@ -4425,30 +4253,16 @@ mod tests {
         assert!(!node_b.has_active_session(&a_pk));
 
         // 跳过 PKT_PROBE / PKT_PROBE_ACK，直接发送合法 AEAD 加密 PKT_DATA
-        let mut fake_alice = PeerSession {
-            peer_pubkey: bob_keys.pubkey_hex(),
-            session_id: sid,
-            initiator: true,
-            my_eph: alice_eph,
-            peer_eph_hex: None,
-            peer_nat_type: None,
-            candidates: vec![bob_addr],
-            remote_addr: Some(bob_addr),
-            aux_socket: None,
-            aux_cancel: None,
-            punch_started: false,
-            punch_cancel: None,
-            connected: true,
-            connect_timeout: Duration::from_secs(3),
-            tx_cipher: None,
-            rx_cipher: None,
-            tx_seq: 0,
-            replay: WideReplayWindow::default(),
-            last_activity: Instant::now(),
-            last_keepalive_sent: None,
-            last_seen_unix: now_unix_secs(),
-            connect_waiters: vec![],
-        };
+        let mut fake_alice = PeerSession::new(
+            bob_keys.pubkey_hex(),
+            sid,
+            true,
+            alice_eph,
+            Duration::from_secs(3),
+        );
+        fake_alice.candidates.push(bob_addr);
+        fake_alice.remote_addr = Some(bob_addr);
+        fake_alice.connected = true;
         fake_alice
             .ensure_keys(&answer.ephemeral_pubkey_hex)
             .unwrap();
@@ -4490,7 +4304,7 @@ mod tests {
 
     #[test]
     fn wide_replay_window_supports_2048_packets_and_rejects_replays() {
-        let mut w = WideReplayWindow::default();
+        let mut w = BitReplayWindow::<32>::default();
         assert!(!w.check_and_record(0));
         assert!(w.check_and_record(1));
         assert!(!w.check_and_record(1));
@@ -4580,21 +4394,15 @@ mod tests {
         let now = Instant::now();
         let mut inc = IncomingTransfer {
             peer_pubkey: "aa".repeat(32),
-            offer: P2pFileOffer {
-                transfer_id: "tx-ooo".to_string(),
-                message_id: "msg:ooo".to_string(),
-                conversation_id: "dm:test".to_string(),
-                group_id: None,
-                group_title: None,
-                body: String::new(),
-                created_at: now_unix_secs(),
-                descriptor: ContentDescriptor {
-                    sha256: sha.clone(),
-                    mime: "application/octet-stream".to_string(),
-                    size: data.len() as u64,
-                    file_name: "sample.bin".to_string(),
-                },
-            },
+            offer: make_file_offer(
+                "tx-ooo",
+                "msg:ooo",
+                "dm:test".to_string(),
+                "",
+                sha.clone(),
+                data.len() as u64,
+                "sample.bin",
+            ),
             part_path: part_path.clone(),
             writer: BufWriter::with_capacity(P2P_WRITE_BUF_BYTES, file),
             hasher: Some(Sha256::new()),
@@ -4634,96 +4442,32 @@ mod tests {
 
     #[tokio::test]
     async fn multi_window_large_file_transfers_with_streaming_sha256() {
-        let alice_keys = EchoKeyPair::generate();
-        let bob_keys = EchoKeyPair::generate();
-        let dir_a = tmp_dir("big_a");
-        let dir_b = tmp_dir("big_b");
-        let (sig_a_tx, mut sig_a_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
-        let (inc_a_tx, _) = mpsc::unbounded_channel();
-        let (inc_b_tx, mut inc_b_rx) = mpsc::unbounded_channel();
-        let cfg = P2pConfig {
-            enabled: true,
-            stun_servers: vec![],
-            timeout_ms: 4000,
-        };
-        let rt = Handle::current();
-        let noop_s = Arc::new(|_: P2pStatus| {});
-        let noop_p = Arc::new(|_: P2pTransferProgress| {});
-        let node_a = Arc::new(P2pNode::spawn(
-            &rt,
-            alice_keys.clone(),
-            dir_a.clone(),
-            cfg.clone(),
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_a_tx,
-            inc_a_tx,
-            noop_s.clone(),
-            noop_p.clone(),
-        ));
-        let node_b = Arc::new(P2pNode::spawn(
-            &rt,
-            bob_keys.clone(),
-            dir_b.clone(),
-            cfg,
-            false,
-            None,
-            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
-            sig_b_tx,
-            inc_b_tx,
-            noop_s,
-            noop_p,
-        ));
-        let a_pk = alice_keys.pubkey_hex();
-        let b_pk = bob_keys.pubkey_hex();
-        let nb = node_b.clone();
-        let a_pk_c = a_pk.clone();
-        let t1 = tokio::spawn(async move {
-            while let Some(s) = sig_a_rx.recv().await {
-                nb.handle_signal(a_pk_c.clone(), s.envelope);
-            }
-        });
-        let na = node_a.clone();
-        let b_pk_c = b_pk.clone();
-        let t2 = tokio::spawn(async move {
-            while let Some(s) = sig_b_rx.recv().await {
-                na.handle_signal(b_pk_c.clone(), s.envelope);
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        node_a
-            .connect_peer(b_pk.clone(), Duration::from_secs(3))
+        let mut pair = LoopbackPair::spawn("big", 4000).await;
+        pair.node_a
+            .connect_peer(pair.b_pk.clone(), Duration::from_secs(3))
             .await
             .unwrap();
 
         // 512 KB 跨多轮 256KB 读缓存与动态拥塞窗口验证
         let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
         let sha = sha256_hex(&payload);
-        let src_file = dir_a.join("photo_512k.bin");
+        let src_file = pair.dir_a.join("photo_512k.bin");
         fs::write(&src_file, &payload).unwrap();
-        let offer = P2pFileOffer {
-            transfer_id: "tx-big-512k".to_string(),
-            message_id: "msg:big-512k".to_string(),
-            conversation_id: format!("dm:{b_pk}"),
-            group_id: None,
-            group_title: None,
-            body: String::new(),
-            created_at: now_unix_secs(),
-            descriptor: ContentDescriptor {
-                sha256: sha.clone(),
-                mime: "application/octet-stream".to_string(),
-                size: payload.len() as u64,
-                file_name: "photo_512k.bin".to_string(),
-            },
-        };
-        node_a
-            .send_file(b_pk, offer, src_file, Duration::from_secs(5))
+        let offer = make_file_offer(
+            "tx-big-512k",
+            "msg:big-512k",
+            format!("dm:{}", pair.b_pk),
+            "",
+            sha,
+            payload.len() as u64,
+            "photo_512k.bin",
+        );
+        pair.node_a
+            .send_file(pair.b_pk.clone(), offer, src_file, Duration::from_secs(5))
             .await
             .expect("512KB multi-window P2P transfer should succeed");
 
-        match tokio::time::timeout(Duration::from_secs(3), inc_b_rx.recv())
+        match tokio::time::timeout(Duration::from_secs(3), pair.inc_b_rx.recv())
             .await
             .unwrap()
             .unwrap()
@@ -4734,11 +4478,6 @@ mod tests {
             _ => panic!("expected FileReceived"),
         }
 
-        node_a.shutdown();
-        node_b.shutdown();
-        t1.abort();
-        t2.abort();
-        let _ = fs::remove_dir_all(&dir_a);
-        let _ = fs::remove_dir_all(&dir_b);
+        pair.shutdown();
     }
 }

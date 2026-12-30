@@ -1,30 +1,28 @@
 use super::*;
 use crate::models::is_sticker_attachment_name;
 
+const MSG_COLS: &str = "id, conversation_id, sender_id, sender_name, body, \
+    transport, encrypted, outgoing, status, created_at, \
+    attachment_name, attachment_path, attachment_size, error, fallback_reason";
+
 impl Storage {
     pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, conversation_id, sender_id, sender_name, body,
-                    transport, encrypted, outgoing, status, created_at,
-                    attachment_name, attachment_path, attachment_size, error, fallback_reason
-             FROM messages ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_message)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages ORDER BY created_at ASC, id ASC"
+        ))?;
+        let out = stmt
+            .query_map([], row_to_message)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(out)
     }
 
     /// 写入消息（按 `id` 幂等去重）；若为新消息返回 `Ok(true)` 并同步更新会话摘要和 FTS 索引。
     pub fn insert_message(&self, msg: &Message) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
-            "INSERT OR IGNORE INTO messages(
-                id, conversation_id, sender_id, sender_name, body,
-                transport, encrypted, outgoing, status, created_at,
-                attachment_name, attachment_path, attachment_size, error, fallback_reason
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            &format!(
+                "INSERT OR IGNORE INTO messages({MSG_COLS}) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"
+            ),
             params![
                 msg.id,
                 msg.conversation_id,
@@ -404,10 +402,7 @@ impl Storage {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, conversation_id, sender_id, sender_name, body,
-                        transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error, fallback_reason
-                 FROM messages WHERE id = ?1",
+                &format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"),
                 params![id],
                 row_to_message,
             )
@@ -432,57 +427,21 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<Message>, StorageError> {
         let lim = limit.clamp(1, 200) as i64;
-        let mut out = Vec::new();
-        if let Some(before) = before_ts {
-            if let Some(before_id) = before_id.filter(|id| !id.is_empty()) {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, conversation_id, sender_id, sender_name, body,
-                            transport, encrypted, outgoing, status, created_at,
-                            attachment_name, attachment_path, attachment_size, error, fallback_reason
-                     FROM messages
-                     WHERE conversation_id = ?1
-                       AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
-                     ORDER BY created_at DESC, id DESC
-                     LIMIT ?4",
-                )?;
-                let rows = stmt.query_map(
-                    params![conversation_id, before, before_id, lim],
-                    row_to_message,
-                )?;
-                for r in rows {
-                    out.push(r?);
-                }
-                out.reverse();
-                return Ok(out);
-            }
-            let mut stmt = self.conn.prepare(
-                "SELECT id, conversation_id, sender_id, sender_name, body,
-                        transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error, fallback_reason
-                 FROM messages
-                 WHERE conversation_id = ?1 AND created_at < ?2
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![conversation_id, before, lim], row_to_message)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, conversation_id, sender_id, sender_name, body,
-                        transport, encrypted, outgoing, status, created_at,
-                        attachment_name, attachment_path, attachment_size, error, fallback_reason
-                 FROM messages
-                 WHERE conversation_id = ?1
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![conversation_id, lim], row_to_message)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
+        let before_id = before_id.filter(|id| !id.is_empty());
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS}
+             FROM messages
+             WHERE conversation_id = ?1
+               AND (?2 IS NULL OR created_at < ?2 OR (?3 IS NOT NULL AND created_at = ?2 AND id < ?3))
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?4"
+        ))?;
+        let mut out = stmt
+            .query_map(
+                params![conversation_id, before_ts, before_id, lim],
+                row_to_message,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
         out.reverse();
         Ok(out)
     }
@@ -499,20 +458,16 @@ impl Storage {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let like = format!("%{escaped}%");
-        let mut stmt = self.conn.prepare(
-            "SELECT id, conversation_id, sender_id, sender_name, body,
-                    transport, encrypted, outgoing, status, created_at,
-                    attachment_name, attachment_path, attachment_size, error, fallback_reason
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS}
              FROM messages
              WHERE body LIKE ?1 ESCAPE '\\'
              ORDER BY created_at DESC, id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![like, lim], row_to_message)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
+             LIMIT ?2"
+        ))?;
+        let out = stmt
+            .query_map(params![like, lim], row_to_message)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(out)
     }
 }

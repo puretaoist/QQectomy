@@ -1,14 +1,35 @@
 use super::*;
 
+const CONTACT_COLS: &str = "id, name, local_alias, public_name, pubkey_hex, npub, email, \
+    email_verified, trust_state, favorite, muted, profile_version, \
+    avatar_sha256, updated_at";
+
 impl Storage {
+    fn find_contact_where(
+        &self,
+        where_clause: &str,
+        param: &str,
+    ) -> Result<Option<Contact>, StorageError> {
+        let mut contact = self
+            .conn
+            .query_row(
+                &format!("SELECT {CONTACT_COLS} FROM contacts WHERE {where_clause}"),
+                params![param],
+                row_to_contact,
+            )
+            .optional()?;
+        if let Some(ref mut c) = contact {
+            c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
+        }
+        Ok(contact)
+    }
+
     pub fn list_contacts(&self) -> Result<Vec<Contact>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
-                    email_verified, trust_state, favorite, muted, profile_version,
-                    avatar_sha256, updated_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CONTACT_COLS}
              FROM contacts
-             ORDER BY favorite DESC, updated_at DESC",
-        )?;
+             ORDER BY favorite DESC, updated_at DESC"
+        ))?;
         let rows = stmt.query_map([], row_to_contact)?;
         let mut out = Vec::new();
         for r in rows {
@@ -20,21 +41,7 @@ impl Storage {
     }
 
     pub fn get_contact(&self, id: &str) -> Result<Option<Contact>, StorageError> {
-        let mut contact = self
-            .conn
-            .query_row(
-                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
-                        email_verified, trust_state, favorite, muted, profile_version,
-                        avatar_sha256, updated_at
-                 FROM contacts WHERE id = ?1",
-                params![id],
-                row_to_contact,
-            )
-            .optional()?;
-        if let Some(ref mut c) = contact {
-            c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
-        }
-        Ok(contact)
+        self.find_contact_where("id = ?1", id)
     }
 
     pub fn delete_contact(&self, id: &str, delete_messages: bool) -> Result<(), StorageError> {
@@ -119,32 +126,31 @@ impl Storage {
             c.name.trim().to_string()
         };
         self.conn.execute(
-            "INSERT INTO contacts(
-                id, name, local_alias, public_name, pubkey_hex, npub, email,
-                email_verified, trust_state, favorite, muted, profile_version,
-                avatar_sha256, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-             ON CONFLICT(id) DO UPDATE SET
-                local_alias = CASE WHEN excluded.local_alias != '' THEN excluded.local_alias ELSE contacts.local_alias END,
-                public_name = CASE WHEN excluded.public_name != '' THEN excluded.public_name ELSE contacts.public_name END,
-                name = CASE
-                    WHEN excluded.local_alias != '' THEN excluded.local_alias
-                    WHEN contacts.local_alias != '' THEN contacts.local_alias
-                    WHEN excluded.public_name != '' THEN excluded.public_name
-                    WHEN contacts.public_name != '' THEN contacts.public_name
-                    WHEN excluded.name != '' THEN excluded.name
-                    ELSE contacts.name
-                END,
-                pubkey_hex = COALESCE(excluded.pubkey_hex, contacts.pubkey_hex),
-                npub = COALESCE(excluded.npub, contacts.npub),
-                email = COALESCE(excluded.email, contacts.email),
-                email_verified = MAX(contacts.email_verified, excluded.email_verified),
-                trust_state = excluded.trust_state,
-                favorite = excluded.favorite,
-                muted = excluded.muted,
-                profile_version = MAX(contacts.profile_version, excluded.profile_version),
-                avatar_sha256 = excluded.avatar_sha256,
-                updated_at = excluded.updated_at",
+            &format!(
+                "INSERT INTO contacts({CONTACT_COLS}) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                 ON CONFLICT(id) DO UPDATE SET
+                    local_alias = CASE WHEN excluded.local_alias != '' THEN excluded.local_alias ELSE contacts.local_alias END,
+                    public_name = CASE WHEN excluded.public_name != '' THEN excluded.public_name ELSE contacts.public_name END,
+                    name = CASE
+                        WHEN excluded.local_alias != '' THEN excluded.local_alias
+                        WHEN contacts.local_alias != '' THEN contacts.local_alias
+                        WHEN excluded.public_name != '' THEN excluded.public_name
+                        WHEN contacts.public_name != '' THEN contacts.public_name
+                        WHEN excluded.name != '' THEN excluded.name
+                        ELSE contacts.name
+                    END,
+                    pubkey_hex = COALESCE(excluded.pubkey_hex, contacts.pubkey_hex),
+                    npub = COALESCE(excluded.npub, contacts.npub),
+                    email = COALESCE(excluded.email, contacts.email),
+                    email_verified = MAX(contacts.email_verified, excluded.email_verified),
+                    trust_state = excluded.trust_state,
+                    favorite = excluded.favorite,
+                    muted = excluded.muted,
+                    profile_version = MAX(contacts.profile_version, excluded.profile_version),
+                    avatar_sha256 = excluded.avatar_sha256,
+                    updated_at = excluded.updated_at"
+            ),
             params![
                 c.id,
                 effective_name,
@@ -226,42 +232,14 @@ impl Storage {
 
     pub fn find_contact_by_email(&self, email: &str) -> Result<Option<Contact>, StorageError> {
         let lower = email.trim().to_lowercase();
-        let mut contact = self
-            .conn
-            .query_row(
-                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
-                        email_verified, trust_state, favorite, muted, profile_version,
-                        avatar_sha256, updated_at
-                 FROM contacts WHERE LOWER(email) = ?1 LIMIT 1",
-                params![lower],
-                row_to_contact,
-            )
-            .optional()?;
-        if let Some(ref mut c) = contact {
-            c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
-        }
-        Ok(contact)
+        self.find_contact_where("LOWER(email) = ?1 LIMIT 1", &lower)
     }
 
     pub fn find_contact_by_pubkey(
         &self,
         pubkey_hex: &str,
     ) -> Result<Option<Contact>, StorageError> {
-        let mut contact = self
-            .conn
-            .query_row(
-                "SELECT id, name, local_alias, public_name, pubkey_hex, npub, email,
-                        email_verified, trust_state, favorite, muted, profile_version,
-                        avatar_sha256, updated_at
-                 FROM contacts WHERE pubkey_hex = ?1 LIMIT 1",
-                params![pubkey_hex],
-                row_to_contact,
-            )
-            .optional()?;
-        if let Some(ref mut c) = contact {
-            c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
-        }
-        Ok(contact)
+        self.find_contact_where("pubkey_hex = ?1 LIMIT 1", pubkey_hex)
     }
 }
 

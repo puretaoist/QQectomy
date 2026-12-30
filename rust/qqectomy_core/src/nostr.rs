@@ -569,17 +569,7 @@ fn spawn_relay_worker(
                                         update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), None, &on_status);
                                     }
                                     if !retries.is_empty() {
-                                        let mut failed = false;
-                                        for event in &retries {
-                                            if write.feed(WsMsg::Text(event.wire.to_string().into())).await.is_err() {
-                                                failed = true;
-                                                break;
-                                            }
-                                        }
-                                        if !failed && write.flush().await.is_err() {
-                                            failed = true;
-                                        }
-                                        if failed {
+                                        if !feed_flush_texts(&mut write, retries.iter().map(|e| e.wire.to_string())).await {
                                             disconnect = "重试写入失败".to_owned();
                                             break;
                                         }
@@ -604,21 +594,15 @@ fn spawn_relay_worker(
                                                 }
                                             }
                                             let now = tokio::time::Instant::now();
-                                            let mut failed = false;
+                                            let mut wires = Vec::with_capacity(batch.len());
                                             for event in batch {
                                                 let wire = event.wire.to_string();
                                                 if !receipts.track(event, now, &url) {
                                                     update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), None, &on_status);
                                                 }
-                                                if write.feed(WsMsg::Text(wire.into())).await.is_err() {
-                                                    failed = true;
-                                                    break;
-                                                }
+                                                wires.push(wire);
                                             }
-                                            if !failed && write.flush().await.is_err() {
-                                                failed = true;
-                                            }
-                                            if failed {
+                                            if !feed_flush_texts(&mut write, wires).await {
                                                 disconnect = "发布写入失败".to_owned();
                                                 break;
                                             }
@@ -647,22 +631,12 @@ fn spawn_relay_worker(
                                                             pending_auth_id = None;
                                                             if arr[2].as_bool() == Some(true) {
                                                                 auth_req_pending = false;
-                                                                let mut auth_failed = write.feed(WsMsg::Text(build_live_req().into())).await.is_err();
-                                                                if !auth_failed && !did_initial_sync {
-                                                                    auth_failed = write.feed(WsMsg::Text(build_hist_req().into())).await.is_err();
+                                                                let mut frames = vec![build_live_req()];
+                                                                if !did_initial_sync {
+                                                                    frames.push(build_hist_req());
                                                                 }
-                                                                for ev in receipts.take_auth_retries(last_rx) {
-                                                                    if auth_failed {
-                                                                        break;
-                                                                    }
-                                                                    if write.feed(WsMsg::Text(ev.wire.to_string().into())).await.is_err() {
-                                                                        auth_failed = true;
-                                                                    }
-                                                                }
-                                                                if !auth_failed && write.flush().await.is_err() {
-                                                                    auth_failed = true;
-                                                                }
-                                                                if auth_failed {
+                                                                frames.extend(receipts.take_auth_retries(last_rx).into_iter().map(|ev| ev.wire.to_string()));
+                                                                if !feed_flush_texts(&mut write, frames).await {
                                                                     disconnect = "认证后重发失败".to_owned();
                                                                     break;
                                                                 }
@@ -1043,6 +1017,18 @@ async fn connect_ws_with_optional_proxy(
         .await
         .map_err(|e| format!("TLS/WS 握手失败: {e}"))?;
     Ok(ws_stream)
+}
+
+async fn feed_flush_texts<S, E>(write: &mut S, texts: impl IntoIterator<Item = String>) -> bool
+where
+    S: futures_util::Sink<WsMsg, Error = E> + Unpin,
+{
+    for text in texts {
+        if write.feed(WsMsg::Text(text.into())).await.is_err() {
+            return false;
+        }
+    }
+    write.flush().await.is_ok()
 }
 
 fn relay_detail(label: &str, reason: &str) -> String {

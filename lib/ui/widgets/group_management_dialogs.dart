@@ -4,45 +4,25 @@ import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../theme/telegram_theme.dart';
 import 'group_member_tile.dart';
+import 'telegram_list_item.dart';
 
 Future<void> showRenameGroupDialog(
   BuildContext context,
   EchoController ctrl,
   EchoConversation conv,
 ) async {
-  final ctl = TextEditingController(text: conv.title);
-  try {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('修改群名称（仅群主）'),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '新群名称'),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: const Text('保存并签名广播'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ctrl.renameGroup(conv.id, ctl.text);
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
-    }
-  } finally {
-    ctl.dispose();
-  }
+  final text = await showTgPromptDialog(
+    context,
+    title: '修改群名称（仅群主）',
+    label: '新群名称',
+    initialText: conv.title,
+    confirmLabel: '保存并签名广播',
+  );
+  if (text == null || !context.mounted) return;
+  await runWithErrorSnackBar(
+    ScaffoldMessenger.of(context),
+    () => ctrl.renameGroup(conv.id, text),
+  );
 }
 
 Future<void> showManageGroupMembersDialog(
@@ -167,10 +147,8 @@ Future<void> showManageGroupMembersDialog(
     ),
   );
   if (result == null || !context.mounted) return;
-  final messenger = ScaffoldMessenger.of(context);
-  try {
-    await ctrl.updateGroupMembers(conv.id, result);
-  } on Object catch (e) {
-    messenger.showSnackBar(SnackBar(content: Text('$e')));
-  }
+  await runWithErrorSnackBar(
+    ScaffoldMessenger.of(context),
+    () => ctrl.updateGroupMembers(conv.id, result),
+  );
 }

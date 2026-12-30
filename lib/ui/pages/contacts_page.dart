@@ -234,36 +234,14 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
   ) async {
     switch (action) {
       case 'alias':
-        final ctl = TextEditingController(text: c.localAlias);
-        final ok = await showDialog<bool>(
-          context: context,
-          builder: (dlgCtx) => AlertDialog(
-            title: const Text('修改本地备注名'),
-            content: TextField(
-              controller: ctl,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: '本地备注（留空恢复对方公开昵称）',
-              ),
-            ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(dlgCtx, false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dlgCtx, true),
-                child: const Text('保存'),
-              ),
-            ],
-          ),
+        final alias = await showTgPromptDialog(
+          context,
+          title: '修改本地备注名',
+          label: '本地备注（留空恢复对方公开昵称）',
+          initialText: c.localAlias,
         );
-        if (ok == true) {
-          final alias = ctl.text;
-          ctl.dispose();
+        if (alias != null) {
           await ctrl.updateContact(id: c.id, localAlias: alias);
-        } else {
-          ctl.dispose();
         }
         break;
       case 'favorite':

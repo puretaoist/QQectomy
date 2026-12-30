@@ -7,6 +7,7 @@ import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
 import 'group_management_dialogs.dart';
 import 'telegram_avatar.dart';
+import 'telegram_list_item.dart';
 
 void showMessageInfoSheet(BuildContext context, EchoMessage m) {
   final dt = DateTime.fromMillisecondsSinceEpoch(m.createdAt * 1000);
@@ -94,7 +95,7 @@ void showConversationInfoSheet(
           ),
           const SizedBox(height: 14),
           if (conv.peerPubkey != null && conv.peerPubkey!.isNotEmpty)
-            _copyableInfoLine(
+            _infoLine(
               'Nostr 公钥',
               conv.peerPubkey!,
               onCopy: () {
@@ -105,7 +106,7 @@ void showConversationInfoSheet(
               },
             ),
           if (conv.peerEmail != null && conv.peerEmail!.isNotEmpty)
-            _copyableInfoLine(
+            _infoLine(
               '兜底邮箱',
               conv.peerEmail!,
               onCopy: () {
@@ -133,30 +134,24 @@ void showConversationInfoSheet(
                     label: Text(
                       conv.avatarSha256 == null ? '设置群头像' : '更换群头像',
                     ),
-                    onPressed: () async {
+                    onPressed: () {
                       Navigator.of(context).pop();
-                      try {
-                        await ctrl.pickAndSetGroupAvatar(conv.id);
-                      } on Object catch (e) {
-                        messenger.showSnackBar(
-                          SnackBar(content: Text('$e')),
-                        );
-                      }
+                      runWithErrorSnackBar(
+                        messenger,
+                        () => ctrl.pickAndSetGroupAvatar(conv.id),
+                      );
                     },
                   ),
                   if (conv.avatarSha256 != null)
                     OutlinedButton.icon(
                       icon: const Icon(Icons.hide_image_outlined, size: 17),
                       label: const Text('移除群头像'),
-                      onPressed: () async {
+                      onPressed: () {
                         Navigator.of(context).pop();
-                        try {
-                          await ctrl.clearGroupAvatar(conv.id);
-                        } on Object catch (e) {
-                          messenger.showSnackBar(
-                            SnackBar(content: Text('$e')),
-                          );
-                        }
+                        runWithErrorSnackBar(
+                          messenger,
+                          () => ctrl.clearGroupAvatar(conv.id),
+                        );
                       },
                     ),
                   OutlinedButton.icon(
@@ -185,16 +180,13 @@ void showConversationInfoSheet(
                       '解散群聊',
                       style: TextStyle(color: TelegramColors.danger),
                     ),
-                    onPressed: () async {
+                    onPressed: () {
                       Navigator.of(context).pop();
-                      try {
-                        await ctrl.disbandGroup(conv.id);
-                        messenger.showSnackBar(
-                          const SnackBar(content: Text('已发送签名解散通知')),
-                        );
-                      } on Object catch (e) {
-                        messenger.showSnackBar(SnackBar(content: Text('$e')));
-                      }
+                      runWithErrorSnackBar(
+                        messenger,
+                        () => ctrl.disbandGroup(conv.id),
+                        successText: '已发送签名解散通知',
+                      );
                     },
                   ),
                 ],
@@ -202,16 +194,13 @@ void showConversationInfoSheet(
                   OutlinedButton.icon(
                     icon: const Icon(Icons.exit_to_app_rounded, size: 17),
                     label: const Text('退出群聊'),
-                    onPressed: () async {
+                    onPressed: () {
                       Navigator.of(context).pop();
-                      try {
-                        await ctrl.leaveGroup(conv.id);
-                        messenger.showSnackBar(
-                          const SnackBar(content: Text('已退出该群，旧消息仅本机保留')),
-                        );
-                      } on Object catch (e) {
-                        messenger.showSnackBar(SnackBar(content: Text('$e')));
-                      }
+                      runWithErrorSnackBar(
+                        messenger,
+                        () => ctrl.leaveGroup(conv.id),
+                        successText: '已退出该群，旧消息仅本机保留',
+                      );
                     },
                   ),
               ],
@@ -238,18 +227,11 @@ void showConversationInfoSheet(
                         FilledButton.tonalIcon(
                           icon: const Icon(Icons.swap_horiz_rounded, size: 18),
                           label: Text(connected ? 'P2P 已直连' : '尝试 P2P 直连'),
-                          onPressed: () async {
-                            try {
-                              await ctrl.connectP2pPeer(conv.peerPubkey!);
-                              messenger.showSnackBar(
-                                const SnackBar(
-                                  content: Text('已通过 Nostr 加密信令发起 P2P 打洞…'),
-                                ),
-                              );
-                            } on Object catch (e) {
-                              messenger.showSnackBar(SnackBar(content: Text('$e')));
-                            }
-                          },
+                          onPressed: () => runWithErrorSnackBar(
+                            messenger,
+                            () => ctrl.connectP2pPeer(conv.peerPubkey!),
+                            successText: '已通过 Nostr 加密信令发起 P2P 打洞…',
+                          ),
                         ),
                       ],
                     ),
@@ -264,65 +246,46 @@ void showConversationInfoSheet(
   );
 }
 
-Widget _infoLine(String k, String v, {bool danger = false}) => Padding(
-  padding: const EdgeInsets.symmetric(vertical: 4),
-  child: Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: <Widget>[
-      SizedBox(
-        width: 82,
-        child: Text(
-          k,
-          style: TextStyle(fontSize: 13.5, color: TelegramColors.textSecondary),
-        ),
-      ),
-      Expanded(
-        child: Text(
-          v,
-          style: TextStyle(
-            fontSize: 13.5,
-            color: danger
-                ? TelegramColors.danger
-                : TelegramColors.textPrimary,
-          ),
-        ),
-      ),
-    ],
-  ),
-);
-
-Widget _copyableInfoLine(
+Widget _infoLine(
   String k,
   String v, {
-  required VoidCallback onCopy,
-}) => Padding(
-  padding: const EdgeInsets.symmetric(vertical: 4),
-  child: Row(
-    children: <Widget>[
-      SizedBox(
-        width: 82,
-        child: Text(
-          k,
-          style: TextStyle(fontSize: 13.5, color: TelegramColors.textSecondary),
-        ),
+  bool danger = false,
+  VoidCallback? onCopy,
+}) =>
+    Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment:
+            onCopy != null ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 82,
+            child: Text(
+              k,
+              style: TextStyle(fontSize: 13.5, color: TelegramColors.textSecondary),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              v,
+              maxLines: onCopy != null ? 1 : null,
+              overflow: onCopy != null ? TextOverflow.ellipsis : null,
+              style: TextStyle(
+                fontSize: 13.5,
+                color: danger ? TelegramColors.danger : TelegramColors.textPrimary,
+              ),
+            ),
+          ),
+          if (onCopy != null)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                Icons.copy_rounded,
+                size: 16,
+                color: TelegramColors.accent,
+              ),
+              onPressed: onCopy,
+            ),
+        ],
       ),
-      Expanded(
-        child: Text(
-          v,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 13.5, color: TelegramColors.textPrimary),
-        ),
-      ),
-      IconButton(
-        visualDensity: VisualDensity.compact,
-        icon: Icon(
-          Icons.copy_rounded,
-          size: 16,
-          color: TelegramColors.accent,
-        ),
-        onPressed: onCopy,
-      ),
-    ],
-  ),
-);
+    );

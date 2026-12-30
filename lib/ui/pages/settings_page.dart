@@ -16,11 +16,9 @@ class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({
     super.key,
     this.bottomReserve = 80,
-    this.showBack = false,
   });
 
   final double bottomReserve;
-  final bool showBack;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -91,9 +89,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _folderCtl.text = cfg.chatFolder;
   }
 
-  Color get _cardBg => TelegramColors.isDark
-      ? TelegramColors.bgHeader
-      : TelegramColors.bgSidebar;
+  Widget _hostPortRow(
+    TextEditingController hostCtl,
+    TextEditingController portCtl,
+    String hostLabel,
+  ) =>
+      Row(
+        children: <Widget>[
+          Expanded(
+            flex: 3,
+            child: TextField(
+              controller: hostCtl,
+              decoration: InputDecoration(labelText: hostLabel),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: portCtl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: '端口'),
+            ),
+          ),
+        ],
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -109,7 +128,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         children: <Widget>[
           TgActionBar(
             topInset: topInset,
-            onBack: widget.showBack ? () => Navigator.of(context).pop() : null,
             title: '设置',
             subtitle:
                 'Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
@@ -159,15 +177,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
                 // 2. 密钥保险箱与应用锁
                 const TelegramSectionHeader(text: '安全与密钥保护'),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Column(
+                TgCard(
+                  child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Row(
@@ -215,22 +226,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ],
                     ),
                   ),
-                ),
 
                 // 3. Nostr 中继与代理
                 TelegramSectionHeader(
                   text:
                       'Nostr 公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
                 ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Column(
+                TgCard(
+                  child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Row(
@@ -400,19 +403,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ],
                     ),
                   ),
-                ),
 
                 // 3.5 P2P 直连与穿透状态
                 const TelegramSectionHeader(text: 'P2P 直连与穿透（图片/大文件加速）'),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Column(
+                TgCard(
+                  child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
@@ -457,35 +452,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             ),
                             Switch(
                               value: ctrl.p2pStatus.strictProxyPrivacy,
-                              onChanged: (v) async {
-                                final messenger = ScaffoldMessenger.of(context);
-                                try {
-                                  await ctrl.setP2pStrictPrivacy(v);
-                                } on Object catch (e) {
-                                  messenger.showSnackBar(
-                                    SnackBar(content: Text('$e')),
-                                  );
-                                }
-                              },
+                              onChanged: (v) => runWithErrorSnackBar(
+                                ScaffoldMessenger.of(context),
+                                () => ctrl.setP2pStrictPrivacy(v),
+                              ),
                             ),
                           ],
                         ),
                       ],
                     ),
                   ),
-                ),
 
                 // 3. 邮箱兜底（QQ 邮箱一键预设）
                 const TelegramSectionHeader(text: '邮箱兜底（兼容 QQ 邮箱）'),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Column(
+                TgCard(
+                  child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Row(
@@ -554,53 +535,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           ),
                         ),
                         const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              flex: 3,
-                              child: TextField(
-                                controller: _imapHostCtl,
-                                decoration: const InputDecoration(
-                                  labelText: 'IMAP 主机',
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: TextField(
-                                controller: _imapPortCtl,
-                                keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: '端口',
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        _hostPortRow(_imapHostCtl, _imapPortCtl, 'IMAP 主机'),
                         const SizedBox(height: 10),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              flex: 3,
-                              child: TextField(
-                                controller: _smtpHostCtl,
-                                decoration: const InputDecoration(
-                                  labelText: 'SMTP 主机',
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: TextField(
-                                controller: _smtpPortCtl,
-                                keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: '端口',
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        _hostPortRow(_smtpHostCtl, _smtpPortCtl, 'SMTP 主机'),
                         const SizedBox(height: 12),
                         Row(
                           children: <Widget>[
@@ -664,18 +601,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               label: '立即拉取邮件',
                               dense: true,
                               onPressed: _emailEnabled
-                                  ? () async {
-                                      final messenger = ScaffoldMessenger.of(
-                                        context,
-                                      );
-                                      try {
-                                        await ctrl.syncEmailNow();
-                                      } on Object catch (e) {
-                                        messenger.showSnackBar(
-                                          SnackBar(content: Text('$e')),
-                                        );
-                                      }
-                                    }
+                                  ? () => runWithErrorSnackBar(
+                                        ScaffoldMessenger.of(context),
+                                        ctrl.syncEmailNow,
+                                      )
                                   : null,
                             ),
                           ],
@@ -683,26 +612,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ],
                     ),
                   ),
-                ),
 
                 // 4. 存储与内存配额
                 const TelegramSectionHeader(text: '本地存储与媒体配额'),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: _cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Column(
+                TgCard(
+                  child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          '数据库：${_fmtBytes(ctrl.storageStats.dbBytes)}  ·  '
+                          '数据库：${formatByteSize(ctrl.storageStats.dbBytes)}  ·  '
                           '消息数：${ctrl.storageStats.messageCount} 条\n'
-                          '媒体缓存：${_fmtBytes(ctrl.storageStats.mediaBytes)} / '
-                          '${_fmtBytes(ctrl.storageStats.mediaQuotaBytes)}',
+                          '媒体缓存：${formatByteSize(ctrl.storageStats.mediaBytes)} / '
+                          '${formatByteSize(ctrl.storageStats.mediaQuotaBytes)}',
                           style: TextStyle(
                             fontSize: 13.5,
                             height: 1.5,
@@ -741,7 +662,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ],
                     ),
                   ),
-                ),
               ],
             ),
           ),
@@ -754,96 +674,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final urlCtl = TextEditingController(text: 'wss://');
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: const Text('添加 Nostr Relay'),
-          content: TextField(
-            controller: urlCtl,
-            decoration: const InputDecoration(labelText: 'wss://...'),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('添加'),
-            ),
-          ],
-        ),
-      );
-      if (ok == true) {
-        if (!context.mounted) return;
-        final messenger = ScaffoldMessenger.of(context);
-        try {
-          await ctrl.addRelay(urlCtl.text);
-        } on Object catch (e) {
-          messenger.showSnackBar(SnackBar(content: Text('$e')));
-        }
-      }
-    } finally {
-      urlCtl.dispose();
-    }
+    final url = await showTgPromptDialog(
+      context,
+      title: '添加 Nostr Relay',
+      label: 'wss://...',
+      initialText: 'wss://',
+      confirmLabel: '添加',
+    );
+    if (url == null || !context.mounted) return;
+    await runWithErrorSnackBar(
+      ScaffoldMessenger.of(context),
+      () => ctrl.addRelay(url),
+    );
   }
 
   Future<void> _manageAppLockPin(
     BuildContext context,
     EchoController ctrl,
   ) async {
-    final pinCtl = TextEditingController();
     final turningOff = ctrl.appLockEnabled;
-    try {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: Text(turningOff ? '关闭应用锁 PIN' : '设置应用锁 PIN'),
-          content: TextField(
-            controller: pinCtl,
-            obscureText: true,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(
-              labelText: turningOff ? '输入当前 PIN 确认关闭' : '设置 4～32 位应用锁 PIN',
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('确定'),
-            ),
-          ],
-        ),
-      );
-      if (ok != true || !context.mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        if (turningOff) {
-          await ctrl.clearAppLockPin(pinCtl.text);
-          messenger.showSnackBar(const SnackBar(content: Text('应用锁已关闭')));
-        } else {
-          await ctrl.setAppLockPin(pinCtl.text);
-          messenger.showSnackBar(const SnackBar(content: Text('应用锁 PIN 已启用')));
-        }
-      } on Object catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text('$e')));
-      }
-    } finally {
-      pinCtl.clear();
-      pinCtl.dispose();
-    }
-  }
-
-  static String _fmtBytes(int bytes) {
-    if (bytes < 1024) return '${bytes}B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
+    final pin = await showTgPromptDialog(
+      context,
+      title: turningOff ? '关闭应用锁 PIN' : '设置应用锁 PIN',
+      label: turningOff ? '输入当前 PIN 确认关闭' : '设置 4～32 位应用锁 PIN',
+      confirmLabel: '确定',
+      obscureText: true,
+      keyboardType: TextInputType.number,
+    );
+    if (pin == null || !context.mounted) return;
+    await runWithErrorSnackBar(
+      ScaffoldMessenger.of(context),
+      () => turningOff ? ctrl.clearAppLockPin(pin) : ctrl.setAppLockPin(pin),
+      successText: turningOff ? '应用锁已关闭' : '应用锁 PIN 已启用',
+    );
   }
 }
