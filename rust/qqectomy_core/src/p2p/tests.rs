@@ -16,6 +16,20 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn verification_preserves_remote_error_kind() {
+    assert!(verification_result(true, None).is_ok());
+    for msg in ["本地写入失败", "文件原子落盘失败"] {
+        assert!(matches!(verification_result(false, Some(msg)), Err(P2pError::Io(e)) if e == msg));
+    }
+    assert!(matches!(verification_result(false, None),
+        Err(P2pError::HashMismatch(e)) if e == "对端校验失败"));
+    assert!(
+        matches!(verification_result(false, Some("SHA-256 校验失败")),
+        Err(P2pError::HashMismatch(e)) if e == "SHA-256 校验失败")
+    );
+}
+
+#[test]
 fn stun_binding_encode_and_xor_mapped_decode() {
     let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     let req = build_stun_binding_request(tx);
@@ -191,6 +205,21 @@ async fn loopback_handshake_text_and_chunked_file_with_resume() {
         .await
         .expect("loopback P2P handshake should succeed");
     assert!(pair.node_a.has_active_session(&pair.b_pk));
+    let sid = pair.node_a.status().active_peers[0].session_id.clone();
+    pair.node_a.handle_signal(
+        pair.b_pk.clone(),
+        P2pSignalEnvelope {
+            v: P2P_PROTOCOL_VERSION,
+            session_id: hex::encode(random_session_id()),
+            kind: SignalKind::Offer,
+            ephemeral_pubkey_hex: EchoKeyPair::generate().pubkey_hex(),
+            candidates: vec![],
+            capabilities: default_capabilities(),
+            ts: now_unix_secs() - 600,
+            error_code: None,
+            nat_type: None,
+        },
+    );
 
     // 2. 加密文字直发
     pair.node_a
@@ -207,6 +236,7 @@ async fn loopback_handshake_text_and_chunked_file_with_resume() {
         )
         .await
         .expect("P2P text should ack");
+    assert_eq!(pair.node_a.status().active_peers[0].session_id, sid);
 
     match tokio::time::timeout(Duration::from_secs(2), pair.inc_b_rx.recv())
         .await
@@ -300,7 +330,7 @@ async fn sha256_mismatch_is_rejected_and_part_cleaned() {
 async fn unreachable_peer_times_out_cleanly() {
     let keys = EchoKeyPair::generate();
     let dir = tmp_dir("timeout");
-    let (sig_tx, _sig_rx) = mpsc::unbounded_channel();
+    let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
     let (inc_tx, _inc_rx) = mpsc::unbounded_channel();
     let node = P2pNode::spawn(
         &Handle::current(),
@@ -319,10 +349,12 @@ async fn unreachable_peer_times_out_cleanly() {
         Arc::new(|_| {}),
         Arc::new(|_| {}),
     );
-    let res = node
-        .connect_peer("ff".repeat(32), Duration::from_millis(300))
-        .await;
+    let connect = || node.connect_peer("ff".repeat(32), Duration::from_millis(300));
+    let (res, second) = tokio::join!(connect(), connect());
     assert!(matches!(res, Err(P2pError::Timeout(_))));
+    assert!(matches!(second, Err(P2pError::Timeout(_))));
+    assert_eq!(sig_rx.try_recv().unwrap().envelope.kind, SignalKind::Offer);
+    assert!(sig_rx.try_recv().is_err());
     node.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -623,6 +655,35 @@ async fn pkt_data_auto_promotes_unconnected_session() {
     }
     assert!(node_b.has_active_session(&a_pk));
     assert_eq!(node_b.status().active_peers[0].path_kind, "lan");
+
+    // 对端保持静默，检查文字会重发且失效会话不会继续被选中。
+    let msg = P2pChatText {
+        message_id: "msg:lost-ack".into(),
+        conversation_id: format!("dm:{a_pk}"),
+        group_id: None,
+        group_title: None,
+        body: "?".into(),
+        created_at: now_unix_secs(),
+    };
+    let failed = node_b.send_text(a_pk.clone(), msg).await;
+    assert!(matches!(failed, Err(P2pError::Timeout(_))));
+    assert!(!node_b.has_active_session(&a_pk));
+    let mut copies = 0;
+    let mut buf = [0u8; 4096];
+    while let Ok(Ok((n, _))) =
+        tokio::time::timeout(Duration::from_millis(100), raw_sock.recv_from(&mut buf)).await
+    {
+        let Ok(frame) = fake_alice.decrypt_data(&buf[..n]) else {
+            continue;
+        };
+        if frame.first() == Some(&FRAME_JSON) {
+            if let Ok(ControlFrame::ChatText(msg)) = serde_json::from_slice(&frame[1..]) {
+                assert_eq!(msg.message_id, "msg:lost-ack");
+                copies += 1;
+            }
+        }
+    }
+    assert_eq!(copies, 1 + TEXT_RETRY_MS.len());
 
     node_b.shutdown();
     let _ = fs::remove_dir_all(&dir_b);

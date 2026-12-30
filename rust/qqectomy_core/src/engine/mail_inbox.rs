@@ -4,8 +4,7 @@ use crate::email::{
     default_domain_for_host, fetch_new_emails, sanitize_email_address, IncomingEmail,
 };
 use crate::models::{
-    Conversation, ConversationKind, CoreEvent, EmailConfig, Message, MessageStatus,
-    RoutePreference, TransportKind,
+    Conversation, ConversationKind, CoreEvent, EmailConfig, Message, MessageStatus, TransportKind,
 };
 use crate::storage::Storage;
 use std::collections::VecDeque;
@@ -300,23 +299,10 @@ impl EchoEngine {
                     "pending_in".to_string()
                 };
                 let _ = st.upsert_conversation(&Conversation {
-                    id: conv_id.clone(),
-                    kind: conv_kind,
-                    title,
                     peer_pubkey: peer_pk,
                     peer_email,
                     members,
-                    last_message: String::new(),
-                    last_time: 0,
-                    unread_count: 0,
-                    preferred_route: RoutePreference::Auto,
-                    request_state: req_state,
-                    group_owner: None,
-                    group_version: 1,
-                    left_or_removed: false,
-                    muted: false,
-                    avatar_sha256: None,
-                    avatar_path: None,
+                    ..Conversation::empty(conv_id.clone(), conv_kind, title, req_state)
                 });
             }
         }

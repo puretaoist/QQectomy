@@ -44,6 +44,30 @@ class TgIconGradients {
   static const List<Color> gray = <Color>[Color(0xFF8699AA), Color(0xFF6E8397)];
 }
 
+Widget _rowLabels(
+  String title,
+  String? subtitle, {
+  required TextStyle titleStyle,
+  double subtitleSize = 13,
+  MainAxisSize mainAxisSize = MainAxisSize.max,
+}) => Column(
+  mainAxisSize: mainAxisSize,
+  mainAxisAlignment: MainAxisAlignment.center,
+  crossAxisAlignment: CrossAxisAlignment.start,
+  children: [
+    Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle),
+    if (subtitle != null) ...[
+      const SizedBox(height: 2),
+      Text(
+        subtitle,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: subtitleSize, color: TelegramColors.textSecondary),
+      ),
+    ],
+  ],
+);
+
 class TgSettingRow extends StatelessWidget {
   const TgSettingRow({
     super.key,
@@ -103,29 +127,11 @@ class TgSettingRow extends StatelessWidget {
             ),
             const SizedBox(width: 16),
             Expanded(
-              child: Column(
+              child: _rowLabels(
+                title,
+                subtitle,
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 16, color: titleColor),
-                  ),
-                  if (subtitle != null) ...<Widget>[
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: TelegramColors.textSecondary,
-                      ),
-                    ),
-                  ],
-                ],
+                titleStyle: TextStyle(fontSize: 16, color: titleColor),
               ),
             ),
             if (trailing != null) ...<Widget>[
@@ -176,33 +182,15 @@ class TgUserRow extends StatelessWidget {
           leading,
           const SizedBox(width: 13),
           Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: compact ? 15.5 : 16,
-                    fontWeight: FontWeight.w600,
-                    color: TelegramColors.textPrimary,
-                  ),
-                ),
-                if (subtitle != null) ...<Widget>[
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: compact ? 13 : 14,
-                      color: TelegramColors.textSecondary,
-                    ),
-                  ),
-                ],
-              ],
+            child: _rowLabels(
+              title,
+              subtitle,
+              titleStyle: TextStyle(
+                fontSize: compact ? 15.5 : 16,
+                fontWeight: FontWeight.w600,
+                color: TelegramColors.textPrimary,
+              ),
+              subtitleSize: compact ? 13 : 14,
             ),
           ),
           if (trailing != null) ...<Widget>[
@@ -233,27 +221,10 @@ class TgTextDetailRow extends StatelessWidget {
     child: Container(
       constraints: const BoxConstraints(minHeight: 58),
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 16, color: TelegramColors.textPrimary),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 13,
-              color: TelegramColors.textSecondary,
-            ),
-          ),
-        ],
+      child: _rowLabels(
+        title,
+        value,
+        titleStyle: TextStyle(fontSize: 16, color: TelegramColors.textPrimary),
       ),
     ),
   );
@@ -402,6 +373,23 @@ class TgCard extends StatelessWidget {
       );
 }
 
+List<Widget> tgDialogActions(
+  BuildContext dialogContext,
+  String confirmLabel, {
+  bool enabled = true,
+  bool danger = false,
+}) => [
+  TextButton(
+    onPressed: () => Navigator.pop(dialogContext, false),
+    child: const Text('取消'),
+  ),
+  FilledButton(
+    style: danger ? FilledButton.styleFrom(backgroundColor: TelegramColors.danger) : null,
+    onPressed: enabled ? () => Navigator.pop(dialogContext, true) : null,
+    child: Text(confirmLabel),
+  ),
+];
+
 /// 通用单输入框确认弹窗（自动管理 controller 生命周期）。
 Future<String?> showTgPromptDialog(
   BuildContext context, {
@@ -426,16 +414,7 @@ Future<String?> showTgPromptDialog(
           keyboardType: keyboardType,
           decoration: InputDecoration(labelText: label, hintText: hintText),
         ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dlgCtx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dlgCtx, true),
-            child: Text(confirmLabel),
-          ),
-        ],
+        actions: tgDialogActions(dlgCtx, confirmLabel),
       ),
     );
     return ok == true ? ctl.text : null;

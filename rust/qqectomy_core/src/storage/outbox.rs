@@ -16,8 +16,13 @@ impl Storage {
              SELECT id, conversation_id, 0, ?2, 'pending', ?2
              FROM messages
              WHERE id = ?1 AND outgoing = 1 AND transport = 'nostr' AND status = 'failed'
-               AND attachment_name IS NULL",
-            params![message_id, now],
+               AND (attachment_name IS NULL OR (attachment_path IS NOT NULL
+                    AND attachment_size BETWEEN 1 AND ?3))",
+            params![
+                message_id,
+                now,
+                crate::p2p::SMALL_MEDIA_NOSTR_LIMIT_BYTES as i64
+            ],
         )?;
         Ok(())
     }
@@ -27,25 +32,23 @@ impl Storage {
         now: i64,
         max_attempts: u32,
     ) -> Result<Vec<OutboxTask>, StorageError> {
-        let due: Vec<OutboxTask> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT message_id, conversation_id, attempts
-                 FROM outbox_tasks
-                 WHERE status IN ('pending', 'retry')
-                   AND next_attempt_at <= ?1
-                   AND attempts < ?2
-                 ORDER BY next_attempt_at ASC
-                 LIMIT 4",
-            )?;
-            let rows = stmt.query_map(params![now, max_attempts as i64], |r| {
+        let due = self.query_all(
+            "SELECT message_id, conversation_id, attempts
+             FROM outbox_tasks
+             WHERE status IN ('pending', 'retry')
+               AND next_attempt_at <= ?1
+               AND attempts < ?2
+             ORDER BY next_attempt_at ASC
+             LIMIT 4",
+            params![now, max_attempts as i64],
+            |r| {
                 Ok(OutboxTask {
                     message_id: r.get(0)?,
                     conversation_id: r.get(1)?,
                     attempts: r.get::<_, i64>(2)?.max(0) as u32,
                 })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+            },
+        )?;
         let mut claimed = Vec::new();
         for task in due {
             let changed = self.conn.execute(

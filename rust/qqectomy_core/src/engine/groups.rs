@@ -1,6 +1,6 @@
 use super::{EchoEngine, EngineLock};
 use crate::crypto::EchoKeyPair;
-use crate::models::{Conversation, ConversationKind, CoreEvent, RoutePreference};
+use crate::models::{Conversation, ConversationKind, CoreEvent};
 use crate::nostr::now_unix_secs;
 use crate::social::{
     normalize_group_members, random_group_id, sign_group_invite, sign_group_update_with_avatar,
@@ -240,23 +240,15 @@ impl EchoEngine {
         // 不可预测的随机 128 位群 ID，不再由群名/时间/成员哈希推导
         let gid = random_group_id();
         let conv = Conversation {
-            id: format!("grp:{gid}"),
-            kind: ConversationKind::Group,
-            title: clean_title.to_string(),
-            peer_pubkey: None,
-            peer_email: None,
             members: normalized.clone(),
-            last_message: String::new(),
             last_time: now,
-            unread_count: 0,
-            preferred_route: RoutePreference::Auto,
-            request_state: "accepted".to_string(),
             group_owner: Some(my_pk.clone()),
-            group_version: 1,
-            left_or_removed: false,
-            muted: false,
-            avatar_sha256: None,
-            avatar_path: None,
+            ..Conversation::empty(
+                format!("grp:{gid}"),
+                ConversationKind::Group,
+                clean_title.to_string(),
+                "accepted".to_string(),
+            )
         };
         self.storage
             .guard()

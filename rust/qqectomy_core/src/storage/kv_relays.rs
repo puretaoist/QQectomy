@@ -38,23 +38,19 @@ impl Storage {
     }
 
     pub fn list_relays(&self) -> Result<Vec<RelayStatus>, StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT url, enabled FROM relays ORDER BY url ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(RelayStatus {
-                url: r.get(0)?,
-                enabled: r.get::<_, i64>(1)? != 0,
-                connected: false,
-                last_error: None,
-                rtt_ms: None,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.query_all(
+            "SELECT url, enabled FROM relays ORDER BY url ASC",
+            [],
+            |r| {
+                Ok(RelayStatus {
+                    url: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    connected: false,
+                    last_error: None,
+                    rtt_ms: None,
+                })
+            },
+        )
     }
 
     pub fn upsert_relay(&self, url: &str, enabled: bool) -> Result<(), StorageError> {

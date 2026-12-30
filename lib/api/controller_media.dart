@@ -163,17 +163,43 @@ mixin _EchoMedia on _EchoState {
 
   Future<void> clearMediaCache() => _runAndReload(Cmd.clearMediaCache);
 
+  int _stickerPanels = 0;
+  Timer? _stickerRefresh;
+  int _stickerRevision = 0;
+
+  void attachStickerPanel() {
+    if (++_stickerPanels == 1) unawaited(refreshStickers());
+  }
+
+  void detachStickerPanel() {
+    if (--_stickerPanels == 0) _stickerRefresh?.cancel();
+  }
+
+  void _scheduleStickerRefresh() {
+    if (_disposed || _stickerPanels == 0 || _stickerRefresh?.isActive == true) {
+      return;
+    }
+    _stickerRefresh = Timer(const Duration(milliseconds: 350), () {
+      if (!_disposed && _stickerPanels > 0) unawaited(refreshStickers());
+    });
+  }
+
   Future<List<EchoStickerItem>> refreshStickers({bool notify = true}) async {
+    final revision = ++_stickerRevision;
     final generation = _accountGeneration;
     try {
       final raw = await client.command(Cmd.listStickers, <String, dynamic>{
         'limit': 200,
       });
-      if (_disposed || _accountGeneration != generation) return stickers;
+      if (_disposed ||
+          _accountGeneration != generation ||
+          revision != _stickerRevision) {
+        return stickers;
+      }
       final list = (raw as List<dynamic>? ?? const <dynamic>[])
           .whereType<Map<String, dynamic>>()
           .map(EchoStickerItem.fromJson)
-          .where((s) => s.path != null && File(s.path!).existsSync())
+          .where((s) => s.path != null)
           .toList(growable: false);
       stickers = list;
       if (notify && !_disposed) notifyListeners();

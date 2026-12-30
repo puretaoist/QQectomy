@@ -89,6 +89,38 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _folderCtl.text = cfg.chatFolder;
   }
 
+  Widget _settingControl(
+    String title,
+    String subtitle, {
+    required Widget control,
+    double titleSize = 15,
+    double subtitleSize = 12,
+  }) => Row(
+    children: [
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: titleSize,
+                fontWeight: FontWeight.w500,
+                color: TelegramColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              style: TextStyle(fontSize: subtitleSize, color: TelegramColors.textSecondary),
+            ),
+          ],
+        ),
+      ),
+      control,
+    ],
+  );
+
   Widget _hostPortRow(
     TextEditingController hostCtl,
     TextEditingController portCtl,
@@ -181,37 +213,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    '应用锁 PIN（启动与导出私钥前验证）',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w500,
-                                      color: TelegramColors.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    ctrl.appLockEnabled ? '已启用应用锁' : '未启用',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: TelegramColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            TgButton(
-                              label: ctrl.appLockEnabled ? '关闭 PIN' : '设置 PIN',
-                              dense: true,
-                              onPressed: () => _manageAppLockPin(context, ctrl),
-                            ),
-                          ],
+                        _settingControl(
+                          '应用锁 PIN（启动与导出私钥前验证）',
+                          ctrl.appLockEnabled ? '已启用应用锁' : '未启用',
+                          control: TgButton(
+                            label: ctrl.appLockEnabled ? '关闭 PIN' : '设置 PIN',
+                            dense: true,
+                            onPressed: () => _manageAppLockPin(context, ctrl),
+                          ),
                         ),
                         const SizedBox(height: 8),
                         Text(
@@ -425,39 +434,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           ),
                         ),
                         Divider(height: 18, color: TelegramColors.divider),
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    '配置代理时严格禁止 UDP P2P',
-                                    style: TextStyle(
-                                      fontSize: 14.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: TelegramColors.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '默认关闭：即使填写了 Nostr 代理也允许 UDP P2P 传图；开启后可在代理模式下防止真实 IP 暴露给好友',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: TelegramColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                        _settingControl(
+                          '配置代理时严格禁止 UDP P2P',
+                          '默认关闭：即使填写了 Nostr 代理也允许 UDP P2P 传图；开启后可在代理模式下防止真实 IP 暴露给好友',
+                          titleSize: 14.5,
+                          control: Switch(
+                            value: ctrl.p2pStatus.strictProxyPrivacy,
+                            onChanged: (v) => runWithErrorSnackBar(
+                              ScaffoldMessenger.of(context),
+                              () => ctrl.setP2pStrictPrivacy(v),
                             ),
-                            Switch(
-                              value: ctrl.p2pStatus.strictProxyPrivacy,
-                              onChanged: (v) => runWithErrorSnackBar(
-                                ScaffoldMessenger.of(context),
-                                () => ctrl.setP2pStrictPrivacy(v),
-                              ),
-                            ),
-                          ],
+                          ),
                         ),
                       ],
                     ),
@@ -469,37 +456,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    '启用邮箱通道（大附件 / 离线兜底）',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w500,
-                                      color: TelegramColors.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '状态：${ctrl.emailNote}',
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      color: TelegramColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            Switch(
-                              value: _emailEnabled,
-                              onChanged: (v) =>
-                                  setState(() => _emailEnabled = v),
-                            ),
-                          ],
+                        _settingControl(
+                          '启用邮箱通道（大附件 / 离线兜底）',
+                          '状态：${ctrl.emailNote}',
+                          subtitleSize: 12.5,
+                          control: Switch(
+                            value: _emailEnabled,
+                            onChanged: (v) =>
+                                setState(() => _emailEnabled = v),
+                          ),
                         ),
                         const SizedBox(height: 10),
                         TgButton(

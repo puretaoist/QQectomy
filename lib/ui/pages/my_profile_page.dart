@@ -505,16 +505,7 @@ class MyProfilePage extends ConsumerWidget {
               ],
             ],
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('确认导出'),
-            ),
-          ],
+          actions: tgDialogActions(dlgCtx, '确认导出'),
         ),
       );
       if (confirmed != true || !context.mounted) return;
@@ -620,16 +611,7 @@ class MyProfilePage extends ConsumerWidget {
               ),
             ],
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('创建并切换'),
-            ),
-          ],
+          actions: tgDialogActions(dlgCtx, '创建并切换'),
         ),
       );
       if (ok != true || !context.mounted) return;
@@ -695,16 +677,7 @@ class MyProfilePage extends ConsumerWidget {
                 ],
               ),
             ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(dlgCtx, false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dlgCtx, true),
-                child: const Text('导入'),
-              ),
-            ],
+            actions: tgDialogActions(dlgCtx, '导入'),
           ),
         ),
       );
@@ -772,17 +745,7 @@ class MyProfilePage extends ConsumerWidget {
               ),
             ],
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: TelegramColors.danger),
-              onPressed: () => Navigator.pop(dlgCtx, true),
-              child: const Text('确认删除'),
-            ),
-          ],
+          actions: tgDialogActions(dlgCtx, '确认删除', danger: true),
         ),
       );
       if (ok != true || !context.mounted) return;
@@ -841,16 +804,7 @@ class MyProfilePage extends ConsumerWidget {
                 ],
               ),
             ),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(dlgCtx, false),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dlgCtx, true),
-                child: const Text('导出加密备份'),
-              ),
-            ],
+            actions: tgDialogActions(dlgCtx, '导出加密备份'),
           ),
         ),
       );
@@ -953,16 +907,7 @@ class MyProfilePage extends ConsumerWidget {
                   ],
                 ),
               ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.pop(dlgCtx, false),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  onPressed: () => Navigator.pop(dlgCtx, true),
-                  child: const Text('解密并恢复'),
-                ),
-              ],
+              actions: tgDialogActions(dlgCtx, '解密并恢复'),
             ),
           ),
         );

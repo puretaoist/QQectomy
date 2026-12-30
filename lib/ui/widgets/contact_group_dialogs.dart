@@ -7,6 +7,7 @@ import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../theme/telegram_theme.dart';
 import 'group_member_tile.dart';
+import 'telegram_list_item.dart';
 
 final RegExp _hex64Re = RegExp(r'^[0-9a-fA-F]{64}$');
 
@@ -124,16 +125,7 @@ Future<EchoConversation?> showAddContactDialog(
               ],
             ),
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: canSubmit ? () => Navigator.pop(dlgCtx, true) : null,
-              child: const Text('添加并开始'),
-            ),
-          ],
+          actions: tgDialogActions(dlgCtx, '添加并开始', enabled: canSubmit),
         );
       },
     ),
@@ -276,21 +268,13 @@ Future<EchoConversation?> showCreateGroupDialog(
               ),
             ),
           ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(dlgCtx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed:
-                  titleCtl.text.trim().isNotEmpty &&
-                      totalWithSelf >= 2 &&
-                      !overLimit
-                  ? () => Navigator.pop(dlgCtx, true)
-                  : null,
-              child: const Text('创建并发送群邀请'),
-            ),
-          ],
+          actions: tgDialogActions(
+            dlgCtx,
+            '创建并发送群邀请',
+            enabled: titleCtl.text.trim().isNotEmpty &&
+                totalWithSelf >= 2 &&
+                !overLimit,
+          ),
         );
       },
     ),

@@ -15,9 +15,7 @@ mixin _EchoEvents on _EchoAccounts {
       _conversationSyncPending = true;
       return;
     }
-    conversations = raw
-        .map((e) => EchoConversation.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false)
+    conversations = _decodeRows(raw, EchoConversation.fromJson)
       ..sort(_compareConversations);
     _conversationSyncPending = false;
   }
@@ -70,15 +68,11 @@ mixin _EchoEvents on _EchoAccounts {
     final contactRaw =
         (await client.command(Cmd.listContacts)) as List<dynamic>;
     if (stale()) return;
-    contacts = contactRaw
-        .map((e) => EchoContact.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    contacts = _decodeRows(contactRaw, EchoContact.fromJson);
 
     final relayRaw = (await client.command(Cmd.listRelays)) as List<dynamic>;
     if (stale()) return;
-    relays = relayRaw
-        .map((e) => EchoRelayStatus.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    relays = _decodeRows(relayRaw, EchoRelayStatus.fromJson);
 
     final proxyRaw = await client.command(Cmd.getNostrProxy);
     if (stale()) return;
@@ -96,8 +90,7 @@ mixin _EchoEvents on _EchoAccounts {
     final statsRaw = await client.command(Cmd.getStorageStats);
     if (stale()) return;
     storageStats = EchoStorageStats.fromJson(statsRaw as Map<String, dynamic>);
-    await refreshStickers(notify: false);
-    if (stale()) return;
+    _scheduleStickerRefresh();
     unawaited(_requestMissingAvatars());
   }
 
@@ -150,7 +143,9 @@ mixin _EchoEvents on _EchoAccounts {
                 );
                 if (msg.id.isEmpty || msg.conversationId.isEmpty) continue;
                 if (_insertMessageInMemory(msg)) previews.add(msg);
-                if (!msg.outgoing && isStickerFileName(msg.attachmentName)) {
+                if (!msg.outgoing &&
+                    msg.attachmentPath != null &&
+                    isStickerFileName(msg.attachmentName)) {
                   stickersDirty = true;
                 }
                 syncConversations = true;
@@ -160,6 +155,11 @@ mixin _EchoEvents on _EchoAccounts {
                   ev['message'] as Map<String, dynamic>,
                 );
                 _upsertMessageInMemory(msg);
+                if (!msg.outgoing &&
+                    msg.attachmentPath != null &&
+                    isStickerFileName(msg.attachmentName)) {
+                  stickersDirty = true;
+                }
                 dirty = true;
               case 'conversation_updated':
                 // 事件可能早于最近一次已读。只用它触发校准，避免旧角标闪回。
@@ -172,12 +172,7 @@ mixin _EchoEvents on _EchoAccounts {
               case 'relay_status_changed':
                 final raw =
                     (ev['relays'] as List<dynamic>?) ?? const <dynamic>[];
-                relays = raw
-                    .map(
-                      (e) =>
-                          EchoRelayStatus.fromJson(e as Map<String, dynamic>),
-                    )
-                    .toList(growable: false);
+                relays = _decodeRows(raw, EchoRelayStatus.fromJson);
                 avatarsDirty = true;
                 dirty = true;
               case 'email_status_changed':
@@ -209,9 +204,7 @@ mixin _EchoEvents on _EchoAccounts {
           }
         }
         _applyPreviews(previews);
-        if (stickersDirty && !_disposed) {
-          await refreshStickers(notify: false);
-        }
+        if (stickersDirty) _scheduleStickerRefresh();
         if (dirty && !_disposed) notifyListeners();
         if (reloadAll) {
           try {
@@ -237,9 +230,7 @@ mixin _EchoEvents on _EchoAccounts {
               final contactRaw =
                   (await client.command(Cmd.listContacts)) as List<dynamic>;
               if (!_disposed && _accountGeneration == generation) {
-                contacts = contactRaw
-                    .map((e) => EchoContact.fromJson(e as Map<String, dynamic>))
-                    .toList(growable: false);
+                contacts = _decodeRows(contactRaw, EchoContact.fromJson);
               }
             } on Object {
               // 下一轮事件或手动刷新可恢复联系人列表。
@@ -263,7 +254,10 @@ mixin _EchoEvents on _EchoAccounts {
     for (final msg in messages) {
       final conv = byId[msg.conversationId];
       if (conv == null) continue;
-      final latest = msg.createdAt >= conv.lastTime;
+      final window = messagesOf(msg.conversationId);
+      final latest = msg.createdAt > conv.lastTime ||
+          (msg.createdAt == conv.lastTime &&
+              (window.isEmpty || compareMessages(msg, window.last) >= 0));
       final preview = stickerPreviewText(msg.body, msg.attachmentName);
       byId[conv.id] = conv.copyWith(
         lastMessage: latest ? preview : null,

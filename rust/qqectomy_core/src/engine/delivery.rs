@@ -26,7 +26,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type Attachment = (ContentDescriptor, Vec<u8>, PathBuf);
-type Completion = Box<dyn FnOnce(Result<(), String>) + Send>;
+type Completion = Box<dyn FnOnce(Result<(), PublishError>) + Send>;
+
+fn failed(message: String) -> PublishError {
+    PublishError::Failed { message }
+}
+
+// 保持 msg: + 24 位十六进制格式，同一秒按本进程的发送顺序排序。
+fn next_message_id(now: i64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let base = (now as u64) << 16;
+    let previous = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            Some(base.max(last + 1))
+        })
+        .unwrap();
+    let sequence = base.max(previous + 1) as u16;
+    let mut random = [0u8; 10];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut random);
+    format!("msg:{sequence:04x}{}", hex::encode(random))
+}
 
 fn restrict_group_retry(
     pending: &[String],
@@ -45,10 +65,14 @@ fn restrict_group_retry(
 }
 
 fn split_completion(completion: Completion) -> (Completion, Completion) {
-    let remaining = Arc::new(Mutex::new((2u8, Vec::<String>::new(), Some(completion))));
+    let remaining = Arc::new(Mutex::new((
+        2u8,
+        Vec::<PublishError>::new(),
+        Some(completion),
+    )));
     let callback = || {
         let remaining = remaining.clone();
-        Box::new(move |result: Result<(), String>| {
+        Box::new(move |result: Result<(), PublishError>| {
             let completed = {
                 let mut state = remaining.guard();
                 if let Err(error) = result {
@@ -59,7 +83,20 @@ fn split_completion(completion: Completion) -> (Completion, Completion) {
                     let result = if state.1.is_empty() {
                         Ok(())
                     } else {
-                        Err(state.1.join("；"))
+                        let message = state
+                            .1
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        Err(if state.1.iter().any(PublishError::is_unconfirmed) {
+                            PublishError::Unconfirmed {
+                                message,
+                                details: vec![],
+                            }
+                        } else {
+                            failed(message)
+                        })
                     };
                     state.2.take().map(|callback| (callback, result))
                 } else {
@@ -126,34 +163,46 @@ pub(super) fn publish_control_tracked(
     content: &str,
     on_result: impl FnOnce(Result<(), String>) + Send + 'static,
 ) {
-    let wraps = match build_nip17_gift_wraps_ext(keys, recipients, content, None, None, None, false)
-    {
-        Ok((_, wraps)) => wraps,
-        Err(err) => {
-            on_result(Err(err.to_string()));
-            return;
-        }
-    };
+    let wraps = build_nip17_gift_wraps_ext(keys, recipients, content, None, None, None, false)
+        .map(|(_, wraps)| wraps)
+        .map_err(|err| err.to_string());
+    publish_tracked(
+        pool,
+        wraps,
+        Box::new(move |result| on_result(result.map_err(|e| e.to_string()))),
+    );
+}
+
+// 发布既可能同步失败，也可能通过回执回调结束。两条路径只能完成同一次投递一次。
+fn publish_tracked(
+    pool: &Mutex<Option<NostrPool>>,
+    wraps: Result<Vec<NostrEvent>, String>,
+    on_result: Completion,
+) {
     let callback = Arc::new(Mutex::new(Some(on_result)));
     let pending = callback.clone();
-    let publish = pool
-        .guard()
-        .as_ref()
-        .ok_or_else(|| "Nostr 未就绪".to_owned())
-        .and_then(|pool| {
-            pool.publish_message_events(
+    let result = wraps.map_err(failed).and_then(|wraps| {
+        pool.guard()
+            .as_ref()
+            .ok_or(PublishError::NoConnectedRelay)?
+            .publish_message_events(
                 &wraps,
                 Box::new(move |result| {
-                    if let Some(cb) = pending.guard().take() {
-                        cb(result.map_err(|err| err.to_string()));
+                    let done = pending.guard().take();
+                    if let Some(done) = done {
+                        done(result);
                     }
                 }),
             )
-            .map_err(|err| err.to_string())
-        });
-    if let Err(err) = publish {
-        if let Some(cb) = callback.guard().take() {
-            cb(Err(err));
+            .map_err(|err| match err {
+                NostrError::NoConnectedRelay => PublishError::NoConnectedRelay,
+                other => failed(other.to_string()),
+            })
+    });
+    if let Err(error) = result {
+        let done = callback.guard().take();
+        if let Some(done) = done {
+            done(Err(error));
         }
     }
 }
@@ -336,7 +385,7 @@ impl SendContext {
             return Err("消息内容与附件不能同时为空".to_string());
         }
 
-        let (conv, email_cfg, display_name, account_media, kp, pending) = {
+        let (conv, email_cfg, display_name, account_media, kp, pending, original_time) = {
             let st = self.storage.guard();
             if expected_media.is_some_and(|expected| st.media_dir() != expected) {
                 return Err("账号已切换，停止重试".into());
@@ -361,8 +410,23 @@ impl SendContext {
                 }
                 _ => None,
             };
+            let original_time = match existing_id.as_deref() {
+                Some(id) => st
+                    .message_by_id(id)
+                    .map_err(|e| e.to_string())?
+                    .map(|m| m.created_at),
+                None => None,
+            };
             let keys = self.keys.guard().clone();
-            (conv, cfg, dn, st.media_dir().to_owned(), keys, pending)
+            (
+                conv,
+                cfg,
+                dn,
+                st.media_dir().to_owned(),
+                keys,
+                pending,
+                original_time,
+            )
         };
 
         let now = now_unix_secs();
@@ -553,7 +617,7 @@ impl SendContext {
             .map(|n| n.status())
             .unwrap_or_default();
         let mut p2p_available = p2p_status.enabled && !p2p_status.blocked_by_proxy;
-        let p2p_active_session = p2p_available
+        let mut p2p_active_session = p2p_available
             && p2p_node_opt.as_ref().is_some_and(|n| {
                 if conv.kind == ConversationKind::Direct {
                     nostr_recipients
@@ -566,7 +630,6 @@ impl SendContext {
             });
         // 连续 P2P 建连失败处于阶梯冷却期（30/60/120s）且存在可用降级通道时，直接走降级通道避免反复白等
         if p2p_available
-            && !p2p_active_session
             && conv.kind == ConversationKind::Direct
             && nostr_recipients
                 .first()
@@ -575,10 +638,11 @@ impl SendContext {
             let has_fast_fallback = match content_kind {
                 ContentKind::SmallMedia => nostr_online || (email_enabled && has_peer_email),
                 ContentKind::LargeFile => email_enabled && has_peer_email,
-                ContentKind::Text => true,
+                ContentKind::Text => nostr_online || (email_enabled && has_peer_email),
             };
             if has_fast_fallback {
                 p2p_available = false;
+                p2p_active_session = false;
             }
         }
 
@@ -599,19 +663,8 @@ impl SendContext {
         )?;
 
         // 所有降级尝试共享唯一消息 ID，确保接收端跨 P2P / Nostr / Email 严格去重
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
         let retry = existing_id.is_some();
-        let unified_mid = existing_id.unwrap_or_else(|| {
-            format!(
-                "msg:{}",
-                &sha256_hex(
-                    format!("{}:{nanos}:{}:{}", conv.id, kp.pubkey_hex(), trimmed).as_bytes()
-                )[..24]
-            )
-        });
+        let unified_mid = existing_id.unwrap_or_else(|| next_message_id(now));
         let delivery = Delivery {
             account_media,
             storage: self.storage.clone(),
@@ -627,7 +680,7 @@ impl SendContext {
             email_recipients,
             nostr_recipients,
             attachment: attachment_info,
-            now,
+            now: original_time.unwrap_or(now),
             plan,
         };
         // 若经 Nostr 发出私聊文字消息且当前尚无热 P2P 隧道，立即在后台静默预热 P2P，为后续发图做好准备
@@ -740,21 +793,8 @@ impl Delivery {
             }
             TransportKind::Nostr => {
                 self.insert(&message, retry)?;
-                let has_email_fallback = self.plan.fallback == Some(TransportKind::Email)
-                    && !self.email_recipients.is_empty()
-                    && email_enabled
-                    && self.conversation.kind == ConversationKind::Direct;
-                if has_email_fallback {
-                    runtime.spawn(
-                        self.send_nostr_with_email_fallback(message.fallback_reason.clone()),
-                    );
-                    return Ok(serde_json::to_value(message).unwrap());
-                }
-                let reason = message.fallback_reason.clone();
-                runtime.spawn(async move {
-                    let completion = self.completion(TransportKind::Nostr, reason.as_deref());
-                    self.queue_nostr(completion);
-                });
+                let allow_email = self.plan.fallback == Some(TransportKind::Email) && email_enabled;
+                runtime.spawn(self.send_nostr(message.fallback_reason.clone(), allow_email));
             }
             TransportKind::Email => {
                 self.insert(&message, retry)?;
@@ -769,7 +809,36 @@ impl Delivery {
         Ok(serde_json::to_value(message).unwrap())
     }
 
-    async fn send_nostr_with_email_fallback(self, reason: Option<String>) {
+    // 账号切换或消息已送达时，停止后续降级，避免跨账号写入和重复发送。
+    fn update_status(
+        &self,
+        status: MessageStatus,
+        transport: TransportKind,
+        error: Option<&str>,
+        reason: Option<&str>,
+    ) -> bool {
+        let store = self.storage.guard();
+        if store.media_dir() != self.account_media.as_path() {
+            return false;
+        }
+        let Ok(Some(message)) =
+            store.update_message_status(&self.message_id, status, transport, error, reason)
+        else {
+            return false;
+        };
+        EchoEngine::push_event(&self.events, CoreEvent::MessageUpdated { message });
+        true
+    }
+
+    async fn send_nostr(self, reason: Option<String>, allow_email: bool) {
+        if !allow_email
+            || self.conversation.kind != ConversationKind::Direct
+            || self.email_recipients.is_empty()
+        {
+            self.queue_nostr(self.completion(TransportKind::Nostr, reason.as_deref()))
+                .await;
+            return;
+        }
         match self.publish_nostr_once().await {
             Ok(()) => self.finish(TransportKind::Nostr, Ok(()), reason.as_deref()),
             Err(error) => {
@@ -781,86 +850,44 @@ impl Delivery {
                     } else {
                         MessageStatus::Failed
                     };
-                    let err_text = error.to_string();
-                    let store = self.storage.guard();
-                    if store.media_dir() == self.account_media.as_path() {
-                        if let Ok(Some(updated)) = store.update_message_status(
-                            &self.message_id,
-                            status,
-                            TransportKind::Nostr,
-                            Some(&err_text),
-                            reason.as_deref(),
-                        ) {
-                            EchoEngine::push_event(
-                                &self.events,
-                                CoreEvent::MessageUpdated { message: updated },
-                            );
-                        }
-                    }
+                    self.update_status(
+                        status,
+                        TransportKind::Nostr,
+                        Some(&error.to_string()),
+                        reason.as_deref(),
+                    );
                     return;
                 }
-                {
-                    let store = self.storage.guard();
-                    if store.media_dir() != self.account_media.as_path() {
-                        return;
-                    }
-                    let Ok(Some(updated)) = store.update_message_status(
-                        &self.message_id,
-                        MessageStatus::Sending,
-                        TransportKind::Email,
-                        None,
-                        Some("Nostr 明确未投递，已自动降级邮箱"),
-                    ) else {
-                        return;
-                    };
-                    EchoEngine::push_event(
-                        &self.events,
-                        CoreEvent::MessageUpdated { message: updated },
-                    );
-                }
-                let manifest = self.plan.send_nostr_manifest_on_email;
-                self.send_email_fallback(
-                    Some("Nostr 明确未投递，已自动降级邮箱".to_string()),
-                    manifest,
+                let reason = "Nostr 明确未投递，已自动降级邮箱";
+                if self.update_status(
+                    MessageStatus::Sending,
+                    TransportKind::Email,
                     None,
-                )
-                .await;
+                    Some(reason),
+                ) {
+                    let manifest = self.plan.send_nostr_manifest_on_email;
+                    self.send_email_fallback(Some(reason.to_owned()), manifest, None)
+                        .await;
+                }
             }
         }
     }
 
     async fn publish_nostr_once(&self) -> Result<(), PublishError> {
-        let wraps = self
-            .message_wraps()
-            .map_err(|message| PublishError::Failed { message })?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let guard = self.nostr_pool.guard();
-            let pool = guard
-                .as_ref()
-                .filter(|pool| pool.connected_count() > 0)
-                .ok_or(PublishError::NoConnectedRelay)?;
-            pool.publish_message_events(
-                &wraps,
-                Box::new(move |result| {
-                    let _ = tx.send(result);
-                }),
-            )
-            .map_err(|err| match err {
-                NostrError::NoConnectedRelay => PublishError::NoConnectedRelay,
-                other => PublishError::Failed {
-                    message: other.to_string(),
-                },
-            })?;
-        }
+        self.queue_nostr(Box::new(move |result| {
+            let _ = tx.send(result);
+        }))
+        .await;
         tokio::time::timeout(Duration::from_secs(35), rx)
             .await
             .map_err(|_| PublishError::Unconfirmed {
                 message: "中继确认超时，消息可能已送达".to_owned(),
                 details: Vec::new(),
             })?
-            .map_err(|_| PublishError::Failed {
+            .map_err(|_| PublishError::Unconfirmed {
                 message: "Nostr 发布任务中断".to_owned(),
+                details: vec![],
             })?
     }
 
@@ -897,7 +924,7 @@ impl Delivery {
     }
 
     fn wraps(&self, content: &str, include_self: bool) -> Result<Vec<NostrEvent>, String> {
-        build_nip17_gift_wraps_ext(
+        crate::nostr::build_nip17_gift_wraps_at(
             &self.keys,
             &self.nostr_recipients,
             content,
@@ -905,6 +932,7 @@ impl Delivery {
             self.group_title(),
             Some(&self.message_id),
             include_self,
+            self.now,
         )
         .map(|(_, wraps)| wraps)
         .map_err(|err| err.to_string())
@@ -919,7 +947,7 @@ impl Delivery {
         )
     }
 
-    fn message_wraps(&self) -> Result<Vec<NostrEvent>, String> {
+    async fn message_wraps(&self) -> Result<Vec<NostrEvent>, String> {
         let Some((descriptor, bytes, _)) = &self.attachment else {
             return self.wraps(&self.body, true);
         };
@@ -957,6 +985,7 @@ impl Delivery {
         let mut all_wraps = Vec::new();
         for payload in payloads {
             all_wraps.extend(self.wraps(&payload, true)?);
+            tokio::task::yield_now().await;
         }
         Ok(all_wraps)
     }
@@ -971,6 +1000,7 @@ impl Delivery {
             let status = match (&result, transport) {
                 (Ok(()), TransportKind::Nostr) => MessageStatus::RelayAccepted,
                 (Ok(()), _) => MessageStatus::Sent,
+                (Err(error), _) if error.is_unconfirmed() => MessageStatus::Unconfirmed,
                 (Err(_), _) => MessageStatus::Failed,
             };
             let store = storage.guard();
@@ -981,7 +1011,7 @@ impl Delivery {
                 &message_id,
                 status,
                 transport,
-                result.err().as_deref(),
+                result.err().map(|e| e.to_string()).as_deref(),
                 reason.as_deref(),
             );
             if let Ok(Some(message)) = updated {
@@ -990,35 +1020,16 @@ impl Delivery {
         })
     }
 
-    fn queue_nostr(&self, completion: Completion) {
-        let completion = Arc::new(Mutex::new(Some(completion)));
-        let pending = completion.clone();
-        let result = self.message_wraps().and_then(|wraps| {
-            self.nostr_pool
-                .guard()
-                .as_ref()
-                .ok_or_else(|| "Nostr 未就绪".to_owned())?
-                .publish_message_events(
-                    &wraps,
-                    Box::new(move |result| {
-                        let callback = pending.guard().take();
-                        if let Some(callback) = callback {
-                            callback(result.map_err(|err| err.to_string()));
-                        }
-                    }),
-                )
-                .map_err(|error| error.to_string())
-        });
-        if let Err(error) = result {
-            let callback = completion.guard().take();
-            if let Some(callback) = callback {
-                callback(Err(error));
-            }
+    async fn queue_nostr(&self, completion: Completion) {
+        let wraps = self.message_wraps().await;
+        if self.storage.guard().media_dir() != self.account_media.as_path() {
+            return;
         }
+        publish_tracked(&self.nostr_pool, wraps, completion);
     }
 
     fn finish(&self, transport: TransportKind, result: Result<(), String>, reason: Option<&str>) {
-        self.completion(transport, reason)(result);
+        self.completion(transport, reason)(result.map_err(failed));
     }
 
     fn track_channel(&self, email: bool, done: Completion) -> Completion {
@@ -1029,11 +1040,11 @@ impl Delivery {
             let result = result.and_then(|_| {
                 let store = storage.guard();
                 if store.media_dir() != media.as_path() {
-                    return Err("账号已切换".into());
+                    return Err(failed("账号已切换".into()));
                 }
                 store
                     .accept_recipient_channel(&id, email)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| failed(e.to_string()))
             });
             done(result);
         })
@@ -1059,12 +1070,12 @@ impl Delivery {
                 return;
             }
             if result.is_err() && self.plan.fallback == Some(TransportKind::Nostr) {
-                self.queue_nostr(peers);
+                self.queue_nostr(peers).await;
             } else {
-                peers(result.map_err(|err| err.to_string()));
+                peers(result.map_err(|err| failed(err.to_string())));
             }
         } else {
-            self.queue_nostr(peers);
+            self.queue_nostr(peers).await;
         }
         self.send_email_fallback(reason, false, Some(mail)).await;
     }
@@ -1094,8 +1105,14 @@ impl Delivery {
                         created_at: self.now,
                         descriptor: descriptor.clone(),
                     };
-                    // 动态建连超时：已建连即传；首次建连小图/贴纸仅等 2s 快速降级，大文件留 8s 建连预算
-                    let p2p_timeout = if had_session {
+                    // 仅限制握手和 FileAccept，已开始的数据传输仍按有效进度判断。
+                    let p2p_timeout = if had_session && self.plan.fallback.is_some() {
+                        Duration::from_millis(if self.plan.inline_nostr_media {
+                            1500
+                        } else {
+                            3000
+                        })
+                    } else if had_session {
                         Duration::from_secs(10)
                     } else if self.plan.inline_nostr_media {
                         Duration::from_secs(2)
@@ -1125,7 +1142,7 @@ impl Delivery {
                             }
                         }
                     }
-                    Err(err) if !matches!(err, P2pError::Cancelled) && !had_session => {
+                    Err(P2pError::Timeout(_) | P2pError::NotConnected | P2pError::Io(_)) => {
                         connections::record_p2p_failure(&self.p2p_fail_cooldown, &peer);
                     }
                     Err(_) => {}
@@ -1184,30 +1201,14 @@ impl Delivery {
             format!("P2P 会话断开（{error}），文字已自动降级")
         };
         match self.plan.fallback {
-            Some(TransportKind::Nostr) if !has_file || self.plan.inline_nostr_media => {
-                {
-                    let store = self.storage.guard();
-                    if store.media_dir() != self.account_media.as_path() {
-                        return;
-                    }
-                    let Ok(Some(message)) = store.update_message_status(
-                        &self.message_id,
-                        MessageStatus::Sending,
-                        TransportKind::Nostr,
-                        None,
-                        Some(&reason),
-                    ) else {
-                        return;
-                    };
-                    EchoEngine::push_event(&self.events, CoreEvent::MessageUpdated { message });
-                }
-                if email_enabled
-                    && self.conversation.kind == ConversationKind::Direct
-                    && !self.email_recipients.is_empty()
-                {
-                    self.send_nostr_with_email_fallback(Some(reason)).await;
-                } else {
-                    self.queue_nostr(self.completion(TransportKind::Nostr, Some(&reason)));
+            Some(TransportKind::Nostr) | None if !has_file || self.plan.inline_nostr_media => {
+                if self.update_status(
+                    MessageStatus::Sending,
+                    TransportKind::Nostr,
+                    None,
+                    Some(&reason),
+                ) {
+                    self.send_nostr(Some(reason), email_enabled).await;
                 }
             }
             Some(TransportKind::Email) if !self.email_recipients.is_empty() => {
@@ -1336,7 +1337,7 @@ impl Delivery {
             Err(err) => Err(err.to_string()),
         };
         if let Some(completion) = completion {
-            completion(result);
+            completion(result.map_err(failed));
         } else {
             self.finish(TransportKind::Email, result, reason.as_deref());
         }
@@ -1548,8 +1549,9 @@ pub(super) async fn fulfill_media_fetch(
         _ => payloads,
     };
     let recipients = [requester_pk];
+    let mut repairs = Vec::new();
     for payload in selected {
-        if let Ok((_, wraps)) = build_nip17_gift_wraps_ext(
+        if let Ok((_, wraps)) = crate::nostr::build_nip17_gift_wraps_at(
             &keys,
             &recipients,
             &payload,
@@ -1557,9 +1559,14 @@ pub(super) async fn fulfill_media_fetch(
             group_title.as_deref(),
             Some(&message_id),
             false,
+            created_at,
         ) {
-            let _ = enqueue(&nostr_pool, &wraps, "Nostr 未就绪");
+            repairs.extend(wraps);
         }
+        tokio::task::yield_now().await;
+    }
+    if !repairs.is_empty() && storage.guard().media_dir() == expected_media.as_path() {
+        let _ = enqueue(&nostr_pool, &repairs, "Nostr 未就绪");
     }
 }
 
@@ -1682,6 +1689,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_second_messages_keep_order_and_receipt_format() {
+        let now = now_unix_secs();
+        let ids: Vec<_> = (0..128).map(|_| next_message_id(now)).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ids.iter().all(|id| id
+            .strip_prefix("msg:")
+            .is_some_and(|s| { s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()) })));
+    }
+
+    #[test]
+    fn tracked_publish_reports_preflight_failures_once() {
+        let pool = Mutex::new(None);
+        for (wraps, expected) in [
+            (Err("encode".to_owned()), failed("encode".to_owned())),
+            (Ok(Vec::new()), PublishError::NoConnectedRelay),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            publish_tracked(&pool, wraps, Box::new(move |r| tx.send(r).unwrap()));
+            assert_eq!(rx.try_recv().unwrap(), Err(expected));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn retry_excludes_new_members_removed_members_and_missing_snapshots() {
         let mut peers = vec!["old".into(), "new".into()];
         let mut emails = vec!["old@example.org".into(), "new@example.org".into()];
@@ -1700,8 +1731,12 @@ mod tests {
         let (nostr, email) = split_completion(Box::new(move |result| output.guard().push(result)));
         email(Ok(()));
         assert!(results.guard().is_empty());
-        nostr(Err("中继未确认".to_owned()));
-        assert_eq!(*results.guard(), vec![Err("中继未确认".to_owned())]);
+        let error = PublishError::Unconfirmed {
+            message: "中继未确认".to_owned(),
+            details: vec![],
+        };
+        nostr(Err(error.clone()));
+        assert_eq!(*results.guard(), vec![Err(error)]);
 
         let output = results.clone();
         let (nostr, email) = split_completion(Box::new(move |result| output.guard().push(result)));

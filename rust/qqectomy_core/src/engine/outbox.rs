@@ -50,7 +50,11 @@ impl EchoEngine {
                         continue;
                     };
                     if msg.status != MessageStatus::Failed
-                        || msg.attachment_name.is_some()
+                        || (msg.attachment_name.is_some()
+                            && (msg.transport != crate::models::TransportKind::Nostr
+                                || msg.attachment_path.is_none()
+                                || !(1..=crate::p2p::SMALL_MEDIA_NOSTR_LIMIT_BYTES as i64)
+                                    .contains(&msg.attachment_size)))
                         || msg.conversation_id.starts_with("self:")
                         || msg.conversation_id.starts_with("mail:")
                     {
@@ -86,8 +90,8 @@ impl EchoEngine {
                     let retry = sender.send_with_id(
                         msg.conversation_id.clone(),
                         msg.body.clone(),
-                        None,
-                        None,
+                        msg.attachment_path.clone(),
+                        msg.attachment_name.clone(),
                         Some(RoutePreference::ForceNostr),
                         Some(msg.id.clone()),
                         Some(&expected_media),

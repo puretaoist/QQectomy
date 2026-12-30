@@ -40,6 +40,12 @@ pub struct PreparedMedia {
     pub mime: &'static str,
 }
 
+impl PreparedMedia {
+    fn new(bytes: Vec<u8>, ext: &'static str, mime: &'static str) -> Self {
+        Self { bytes, ext, mime }
+    }
+}
+
 /// 检测是否为 GIF87a / GIF89a。
 pub fn is_gif(bytes: &[u8]) -> bool {
     bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a")
@@ -268,60 +274,29 @@ pub fn prepare_sticker_media(raw: &[u8]) -> Result<PreparedMedia, String> {
     // 0. Lottie 动态表情（`.tgs` Gzip 直通；原始 `.json` 自动 Gzip 压为 `.tgs` 存储）
     if is_gzip(raw) {
         let _ = decode_and_validate_tgs(raw)?;
-        return Ok(PreparedMedia {
-            bytes: raw.to_vec(),
-            ext: "tgs",
-            mime: LOTTIE_STICKER_MIME,
-        });
+        return Ok(PreparedMedia::new(raw.to_vec(), "tgs", LOTTIE_STICKER_MIME));
     }
-    if raw
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .copied()
-        == Some(b'{')
-    {
+    if raw.iter().find(|b| !b.is_ascii_whitespace()).copied() == Some(b'{') {
         let gz = compress_lottie_json_to_tgs(raw)?;
-        return Ok(PreparedMedia {
-            bytes: gz,
-            ext: "tgs",
-            mime: LOTTIE_STICKER_MIME,
-        });
+        return Ok(PreparedMedia::new(gz, "tgs", LOTTIE_STICKER_MIME));
     }
-    // 1. 动图 GIF 直通
-    if is_gif(raw) {
-        if raw.len() <= STICKER_MAX_BYTES {
-            let (ext, mime, _, _) = validate_sticker_media(raw)?;
-            return Ok(PreparedMedia {
-                bytes: raw.to_vec(),
-                ext,
-                mime,
-            });
-        }
-        return Err("动态 GIF 贴纸超过 512 KiB 上限，请先裁剪后再导入".to_owned());
-    }
-    // 2. WebP（动图直通；无 EXIF 且已达标的静态 WebP 直通）
+    // 1. 动图校验后直通，保留所有帧。
     let (is_webp, is_anim_webp, webp_has_exif) = inspect_webp(raw);
-    if is_webp {
-        if is_anim_webp {
-            if raw.len() <= STICKER_MAX_BYTES {
-                let (ext, mime, _, _) = validate_sticker_media(raw)?;
-                return Ok(PreparedMedia {
-                    bytes: raw.to_vec(),
-                    ext,
-                    mime,
-                });
-            }
-            return Err("动态 WebP 贴纸超过 512 KiB 上限，请先裁剪后再导入".to_owned());
+    if is_gif(raw) || is_anim_webp {
+        if raw.len() > STICKER_MAX_BYTES {
+            let kind = if is_anim_webp { "WebP" } else { "GIF" };
+            return Err(format!(
+                "动态 {kind} 贴纸超过 512 KiB 上限，请先裁剪后再导入"
+            ));
         }
-        if !webp_has_exif && raw.len() <= STICKER_TARGET_BYTES {
-            if let Ok((ext, mime, w, h)) = validate_sticker_media(raw) {
-                if w <= STICKER_MAX_EDGE && h <= STICKER_MAX_EDGE {
-                    return Ok(PreparedMedia {
-                        bytes: raw.to_vec(),
-                        ext,
-                        mime,
-                    });
-                }
+        let (ext, mime, _, _) = validate_sticker_media(raw)?;
+        return Ok(PreparedMedia::new(raw.to_vec(), ext, mime));
+    }
+    // 2. 无 EXIF 且已达标的静态 WebP 直通。
+    if is_webp && !webp_has_exif && raw.len() <= STICKER_TARGET_BYTES {
+        if let Ok((ext, mime, w, h)) = validate_sticker_media(raw) {
+            if w.max(h) <= STICKER_MAX_EDGE {
+                return Ok(PreparedMedia::new(raw.to_vec(), ext, mime));
             }
         }
     }
@@ -338,63 +313,43 @@ pub fn prepare_sticker_media(raw: &[u8]) -> Result<PreparedMedia, String> {
         }
         let candidate = resize_if_needed(&oriented, edge);
         // 透明图或纯色/文字简图：先试 PNG（无损保锐利文字）
-        let png = encode_png(&candidate, has_alpha)?;
-        if png.len() <= STICKER_TARGET_BYTES {
-            return Ok(PreparedMedia {
-                bytes: png,
-                ext: "png",
-                mime: "image/png",
-            });
+        let png = PreparedMedia::new(encode_png(&candidate, has_alpha)?, "png", "image/png");
+        if png.bytes.len() <= STICKER_TARGET_BYTES {
+            return Ok(png);
         }
-        if png.len() <= STICKER_MAX_BYTES && best_under_limit.is_none() {
-            best_under_limit = Some(PreparedMedia {
-                bytes: png,
-                ext: "png",
-                mime: "image/png",
-            });
+        if png.bytes.len() <= STICKER_MAX_BYTES && best_under_limit.is_none() {
+            best_under_limit = Some(png);
         }
 
         // 不透明图片（如真人照片配文字）：使用 JPEG Q90→Q85 兼顾体积与中文文字锐度
         if !has_alpha {
             for &q in STICKER_JPEG_QUALITIES {
-                let jpg = encode_jpeg(&candidate, q)?;
-                if jpg.len() <= STICKER_TARGET_BYTES {
-                    return Ok(PreparedMedia {
-                        bytes: jpg,
-                        ext: "jpg",
-                        mime: "image/jpeg",
-                    });
+                let jpg = PreparedMedia::new(encode_jpeg(&candidate, q)?, "jpg", "image/jpeg");
+                let size = jpg.bytes.len();
+                if size <= STICKER_TARGET_BYTES {
+                    return Ok(jpg);
                 }
-                if jpg.len() <= STICKER_MAX_BYTES {
-                    let replace = best_under_limit
+                if size <= STICKER_MAX_BYTES
+                    && best_under_limit
                         .as_ref()
-                        .is_none_or(|prev| jpg.len() < prev.bytes.len());
-                    if replace {
-                        best_under_limit = Some(PreparedMedia {
-                            bytes: jpg,
-                            ext: "jpg",
-                            mime: "image/jpeg",
-                        });
-                    }
+                        .is_none_or(|prev| size < prev.bytes.len())
+                {
+                    best_under_limit = Some(jpg);
                 }
             }
         }
     }
 
     // 兜底：若原图本身就是合规静态 WebP（<= 512 KiB 且 <= 768px）且比所有重编码候选更小，优先保留
-    if orig_format == ImageFormat::WebP && !webp_has_exif && raw.len() <= STICKER_MAX_BYTES {
-        if ow <= STICKER_MAX_EDGE && oh <= STICKER_MAX_EDGE {
-            let better = best_under_limit
-                .as_ref()
-                .is_none_or(|prev| raw.len() < prev.bytes.len());
-            if better {
-                return Ok(PreparedMedia {
-                    bytes: raw.to_vec(),
-                    ext: "webp",
-                    mime: "image/webp",
-                });
-            }
-        }
+    if orig_format == ImageFormat::WebP
+        && !webp_has_exif
+        && raw.len() <= STICKER_MAX_BYTES
+        && ow.max(oh) <= STICKER_MAX_EDGE
+        && best_under_limit
+            .as_ref()
+            .is_none_or(|prev| raw.len() < prev.bytes.len())
+    {
+        return Ok(PreparedMedia::new(raw.to_vec(), "webp", "image/webp"));
     }
 
     best_under_limit.ok_or_else(|| "贴纸压缩后仍超过 512 KiB，请选择更简洁的图片".to_owned())
@@ -535,6 +490,13 @@ mod tests {
         fake.extend_from_slice(&[0u8; 6]);
         let (is_w, is_anim, has_exif) = inspect_webp(&fake);
         assert!(is_w && is_anim && !has_exif);
+        for (mut raw, kind) in [(fake, "WebP"), (b"GIF89a".to_vec(), "GIF")] {
+            raw.resize(STICKER_MAX_BYTES + 1, 0);
+            assert_eq!(
+                prepare_sticker_media(&raw).unwrap_err(),
+                format!("动态 {kind} 贴纸超过 512 KiB 上限，请先裁剪后再导入")
+            );
+        }
     }
 
     #[test]
@@ -544,6 +506,8 @@ mod tests {
         assert_eq!(prepared.ext, "tgs");
         assert_eq!(prepared.mime, LOTTIE_STICKER_MIME);
         assert!(is_gzip(&prepared.bytes));
+        let passthrough = prepare_sticker_media(&prepared.bytes).unwrap();
+        assert_eq!(passthrough.bytes, prepared.bytes);
         let (ext, mime, w, h) = validate_sticker_media(&prepared.bytes).unwrap();
         assert_eq!(ext, "tgs");
         assert_eq!(mime, LOTTIE_STICKER_MIME);

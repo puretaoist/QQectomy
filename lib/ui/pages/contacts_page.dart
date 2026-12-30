@@ -269,19 +269,7 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
                 title: const Text('同时删除本地聊天记录'),
                 onChanged: (v) => setState(() => deleteMsgs = v ?? false),
               ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.pop(dlgCtx, false),
-                  child: const Text('取消'),
-                ),
-                FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: TelegramColors.danger,
-                  ),
-                  onPressed: () => Navigator.pop(dlgCtx, true),
-                  child: const Text('确认删除'),
-                ),
-              ],
+              actions: tgDialogActions(dlgCtx, '确认删除', danger: true),
             ),
           ),
         );

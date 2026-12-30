@@ -2,7 +2,7 @@ use super::{avatar, connections, delivery, social_inbox, EchoEngine, EngineLock}
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
     ContentDescriptor, Conversation, ConversationKind, CoreEvent, Message, MessageStatus,
-    RoutePreference, TransportKind,
+    TransportKind,
 };
 use crate::nostr::{now_unix_secs, unwrap_nip17_gift_wrap, NostrEvent, NostrPool};
 use crate::p2p::{
@@ -41,7 +41,17 @@ pub(super) fn acknowledge_received(
     let receipt = SocialControl::DeliveryReceipt {
         message_id: message.id.clone(),
     };
-    let Ok(json) = serde_json::to_string(&receipt) else {
+    send_control(node, pool, keys, peer, receipt);
+}
+
+fn send_control(
+    node: Option<Arc<P2pNode>>,
+    pool: &Arc<Mutex<Option<NostrPool>>>,
+    keys: &EchoKeyPair,
+    peer: &str,
+    control: SocialControl,
+) {
+    let Ok(json) = serde_json::to_string(&control) else {
         return;
     };
     let content = format!("{SOCIAL_CTRL_PREFIX}{json}");
@@ -49,9 +59,69 @@ pub(super) fn acknowledge_received(
         node,
         pool.clone(),
         keys.clone(),
-        peer.clone(),
+        peer.to_owned(),
         content,
     ));
+}
+
+fn accepts_incoming(existing: Option<&Conversation>, kind: ConversationKind, sender: &str) -> bool {
+    match kind {
+        ConversationKind::Direct => existing.is_none_or(|c| c.request_state != "rejected"),
+        ConversationKind::Group => existing.is_some_and(|c| {
+            c.request_state == "accepted"
+                && !c.left_or_removed
+                && c.members.iter().any(|member| member == sender)
+        }),
+    }
+}
+
+struct ReceivedMessage {
+    message: Message,
+    conversation: Option<Conversation>,
+    updated: bool,
+}
+
+impl ReceivedMessage {
+    // Nostr 清单可能先于文件到达。补齐占位只更新原消息，不再增加未读。
+    fn persist(st: &Storage, msg: Message, is_manifest: bool) -> Option<Self> {
+        let relay = msg.transport == TransportKind::Nostr;
+        let missing = relay
+            && st
+                .message_by_id(&msg.id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.attachment_name.is_some() && m.attachment_path.is_none());
+        let inserted = st.insert_message(&msg).ok()?;
+        let completed = if relay || !inserted {
+            st.complete_from_manifest(&msg.id).ok().flatten()
+        } else {
+            None
+        };
+        let message = match (inserted, completed) {
+            (true, completed) => completed.unwrap_or(msg),
+            (false, Some(updated)) if !relay || is_manifest || missing => updated,
+            _ => return None,
+        };
+        super::stickers::auto_save_from_message(st, &message);
+        Some(Self {
+            conversation: st.get_conversation(&message.conversation_id).ok().flatten(),
+            message,
+            updated: !inserted,
+        })
+    }
+
+    fn notify(self, events: &Arc<Mutex<VecDeque<CoreEvent>>>) {
+        let message = self.message;
+        let event = if self.updated {
+            CoreEvent::MessageUpdated { message }
+        } else {
+            CoreEvent::NewMessage { message }
+        };
+        EchoEngine::push_event(events, event);
+        if let Some(conversation) = self.conversation {
+            EchoEngine::push_event(events, CoreEvent::ConversationUpdated { conversation });
+        }
+    }
 }
 
 impl EchoEngine {
@@ -75,9 +145,50 @@ impl EchoEngine {
             let mut seen_order: VecDeque<(String, String)> = VecDeque::with_capacity(512);
             let mut seen_chunk_wraps: HashMap<(String, String), Instant> =
                 HashMap::with_capacity(128);
-            // 缺片/缺失媒体补拉限流（同一消息 15s 最多请求一次）
-            let mut fetch_cooldown: HashMap<(String, String), Instant> = HashMap::new();
-            while let Some(wrap) = rx.recv().await {
+            let mut repair = tokio::time::interval(Duration::from_secs(2));
+            repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut fetch_cooldown: HashMap<(String, String, String), (Instant, u32)> = HashMap::new();
+            loop {
+                let wrap = tokio::select! {
+                    next = rx.recv() => match next { Some(wrap) => wrap, None => break },
+                    _ = repair.tick() => {
+                        let kp = keys.guard().clone();
+                        let account = kp.pubkey_hex();
+                        let dir = crate::accounts::account_dir(&root_dir, &account).join("media");
+                        let node = p2p_node.guard().clone();
+                        let online = pool.guard().as_ref().is_some_and(|p| p.connected_count() > 0);
+                        let now = now_unix_secs();
+                        let tick = Instant::now();
+                        fetch_cooldown.retain(|_, (until, _)| tick.saturating_duration_since(*until) < Duration::from_secs(300));
+                        let st = storage.guard();
+                        if st.media_dir() != dir.as_path() {
+                            continue;
+                        }
+                        let mut count = 0;
+                        for (peer, id, sha, partial) in st.pending_media_fetches(&account, now).unwrap_or_default() {
+                            let key = (account.clone(), peer.clone(), id.clone());
+                            if fetch_cooldown.get(&key).is_some_and(|(until, _)| *until > tick)
+                                || (!online && !node.as_ref().is_some_and(|p| p.has_active_session(&peer)))
+                                || st.is_blocked_sender(Some(&peer), None).unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            let missing_chunks = if partial {
+                                let Ok(Some((_, _, missing))) = st.missing_nostr_media_chunks(&peer, &id) else { continue };
+                                Some(missing)
+                            } else { None };
+                            let attempt = fetch_cooldown.get(&key).map_or(0, |(_, n)| *n);
+                            let delay = [15, 45, 180, 900, 3600][attempt.min(4) as usize];
+                            fetch_cooldown.insert(key, (tick + Duration::from_secs(delay), attempt + 1));
+                            send_control(node.clone(), &pool, &kp, &peer, SocialControl::MediaFetch {
+                                message_id: id, sha256: sha, missing_chunks, ts: now,
+                            });
+                            count += 1;
+                            if count == 4 { break; }
+                        }
+                        continue;
+                    }
+                };
                 let kp = keys.guard().clone();
                 let my_pk = kp.pubkey_hex();
                 let wrap_key = (my_pk.clone(), wrap.id.clone());
@@ -237,9 +348,7 @@ impl EchoEngine {
                     let Ok(raw_bytes) = B64.decode(&chunk.data_b64) else {
                         continue;
                     };
-                    let is_last_chunk = chunk.idx.saturating_add(1) == chunk.total;
-                    let chunk_mid = chunk.message_id.clone();
-                    let (assembled, missing_opt) = {
+                    let assembled = {
                         let st = storage.guard();
                         if st.media_dir() != expected_media.as_path() {
                             continue;
@@ -251,7 +360,11 @@ impl EchoEngine {
                         {
                             continue;
                         }
-                        let done = st
+                        if st.message_by_id(&chunk.message_id).ok().flatten()
+                            .is_some_and(|m| m.attachment_path.is_some()) {
+                            continue;
+                        }
+                        st
                             .store_nostr_media_chunk(
                                 &dec.sender_pubkey,
                                 &chunk,
@@ -259,46 +372,8 @@ impl EchoEngine {
                                 now_unix_secs(),
                             )
                             .ok()
-                            .flatten();
-                        let missing = if done.is_none() && !outgoing && is_last_chunk {
-                            st.missing_nostr_media_chunks(&dec.sender_pubkey, &chunk_mid)
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        (done, missing)
+                            .flatten()
                     };
-                    if let Some((sha, _total, missing)) = missing_opt {
-                        let fkey = (dec.sender_pubkey.clone(), chunk_mid.clone());
-                        let due = fetch_cooldown
-                            .get(&fkey)
-                            .is_none_or(|t| now_inst.duration_since(*t) >= Duration::from_secs(15));
-                        if due {
-                            if fetch_cooldown.len() > 256 {
-                                fetch_cooldown
-                                    .retain(|_, t| now_inst.duration_since(*t) < Duration::from_secs(60));
-                            }
-                            fetch_cooldown.insert(fkey, now_inst);
-                            let req = SocialControl::MediaFetch {
-                                message_id: chunk_mid,
-                                sha256: sha,
-                                missing_chunks: Some(missing),
-                                ts: now_unix_secs(),
-                            };
-                            if let Ok(js) = serde_json::to_string(&req) {
-                                let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                                let node_opt = p2p_node.guard().clone();
-                                tokio::spawn(delivery::send_control_to_peer(
-                                    node_opt,
-                                    pool.clone(),
-                                    kp.clone(),
-                                    dec.sender_pubkey.clone(),
-                                    content,
-                                ));
-                            }
-                        }
-                    }
                     let Some((mid, body, desc, bytes)) = assembled else {
                         continue;
                     };
@@ -418,22 +493,11 @@ impl EchoEngine {
                         continue;
                     }
 
-                    // 群消息严格成员鉴权：不得凭任意 echo-group 标签自动加入未知群，非有效成员消息直接丢弃
-                    if conv_kind == ConversationKind::Group && !outgoing {
-                        match st.get_conversation(&conv_id).ok().flatten() {
-                            Some(ref g)
-                                if g.request_state == "accepted"
-                                    && !g.left_or_removed
-                                    && g.members.iter().any(|m| m == &dec.sender_pubkey) => {}
-                            _ => continue,
-                        }
-                    }
-                    if conv_kind == ConversationKind::Direct && !outgoing {
-                        if let Some(ref ex) = st.get_conversation(&conv_id).ok().flatten() {
-                            if ex.request_state == "rejected" {
-                                continue;
-                            }
-                        }
+                    let existing = st.get_conversation(&conv_id).ok().flatten();
+                    if !outgoing
+                        && !accepts_incoming(existing.as_ref(), conv_kind, &dec.sender_pubkey)
+                    {
+                        continue;
                     }
 
                     let sender_name = if outgoing {
@@ -451,7 +515,7 @@ impl EchoEngine {
                             })
                     };
 
-                    if st.get_conversation(&conv_id).ok().flatten().is_none() {
+                    if existing.is_none() {
                         let known = peer_pk
                             .as_deref()
                             .and_then(|ppk| st.find_contact_by_pubkey(ppk).ok().flatten());
@@ -464,23 +528,14 @@ impl EchoEngine {
                             "pending_in".to_string()
                         };
                         let _ = st.upsert_conversation(&Conversation {
-                            id: conv_id.clone(),
-                            kind: conv_kind,
-                            title: resolved_title,
                             peer_pubkey: peer_pk,
-                            peer_email: None,
                             members,
-                            last_message: String::new(),
-                            last_time: 0,
-                            unread_count: 0,
-                            preferred_route: RoutePreference::Auto,
-                            request_state: req_state,
-                            group_owner: None,
-                            group_version: 1,
-                            left_or_removed: false,
-                            muted: false,
-                            avatar_sha256: None,
-                            avatar_path: None,
+                            ..Conversation::empty(
+                                conv_id.clone(),
+                                conv_kind,
+                                resolved_title,
+                                req_state,
+                            )
                         });
                     }
 
@@ -558,66 +613,38 @@ impl EchoEngine {
                             .filter(|mf| mf.delivered_via != "nostr_ref")
                             .map(|mf| format!("大文件清单（正文经 {} 投递）", mf.delivered_via)),
                     };
-                    let inserted_id = msg.id.clone();
-                    let is_manifest = manifest_only.is_some();
-                    let had_missing_file = st
-                        .message_by_id(&inserted_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| {
-                            m.attachment_name.is_some() && m.attachment_path.is_none()
-                        });
-                    let newly_inserted = match st.insert_message(&msg) {
-                        Ok(inserted) => inserted,
-                        Err(_) => continue,
-                    };
-                    let completed_now = st.complete_from_manifest(&inserted_id).ok().flatten();
-                    match (newly_inserted, completed_now) {
-                        (true, Some(updated)) => {
-                            super::stickers::auto_save_from_message(&st, &updated);
-                            Some((false, updated, st.get_conversation(&conv_id).ok().flatten()))
-                        }
-                        (true, None) => {
-                            super::stickers::auto_save_from_message(&st, &msg);
-                            Some((false, msg, st.get_conversation(&conv_id).ok().flatten()))
-                        }
-                        (false, Some(updated)) if is_manifest || had_missing_file => {
-                            super::stickers::auto_save_from_message(&st, &updated);
-                            Some((true, updated, st.get_conversation(&conv_id).ok().flatten()))
-                        }
-                        (false, _) => continue,
-                    }
+                    ReceivedMessage::persist(&st, msg, manifest_only.is_some())
                 };
 
-                if let Some((was_completed, msg, conv_opt)) = inserted {
+                if let Some(received) = inserted {
+                    let msg = &received.message;
                     if let Some((fetch_mid, fetch_sha, missing)) = pending_media_fetch {
                         if msg.attachment_path.is_none() {
+                            {
+                                let st = storage.guard();
+                                if st.media_dir() != expected_media.as_path() { continue; }
+                                let _ = st.schedule_media_ref(&fetch_mid, now_unix_secs());
+                            }
+                            fetch_cooldown.insert((my_pk.clone(), msg.sender_id.clone(), fetch_mid.clone()),
+                                (Instant::now() + Duration::from_secs(15), 1));
                             let req = SocialControl::MediaFetch {
                                 message_id: fetch_mid,
                                 sha256: fetch_sha,
                                 missing_chunks: missing,
                                 ts: now_unix_secs(),
                             };
-                            if let Ok(js) = serde_json::to_string(&req) {
-                                let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                                let node_opt = p2p_node.guard().clone();
-                                tokio::spawn(delivery::send_control_to_peer(
-                                    node_opt,
-                                    pool.clone(),
-                                    kp.clone(),
-                                    msg.sender_id.clone(),
-                                    content,
-                                ));
-                            }
+                            let node = p2p_node.guard().clone();
+                            send_control(node, &pool, &kp, &msg.sender_id, req);
                         }
                     }
                     if complete_payload {
-                        acknowledge_received(&storage, &kp, &pool, None, &msg);
+                        acknowledge_received(&storage, &kp, &pool, None, msg);
                     }
                     // 收到已接受私聊好友的新消息后，静默在后台预热 P2P 隧道，供后续图片/文字秒传
                     if !outgoing
                         && conv_kind == ConversationKind::Direct
-                        && conv_opt
+                        && received
+                            .conversation
                             .as_ref()
                             .is_some_and(|c| c.request_state == "accepted")
                     {
@@ -628,17 +655,7 @@ impl EchoEngine {
                             &msg.sender_id,
                         );
                     }
-                    if was_completed {
-                        Self::push_event(&events, CoreEvent::MessageUpdated { message: msg });
-                    } else {
-                        Self::push_event(&events, CoreEvent::NewMessage { message: msg });
-                    }
-                    if let Some(conv) = conv_opt {
-                        Self::push_event(
-                            &events,
-                            CoreEvent::ConversationUpdated { conversation: conv },
-                        );
-                    }
+                    received.notify(&events);
                 }
             }
         });
@@ -818,18 +835,7 @@ impl EchoEngine {
                         )
                     };
                     let existing_conv = st.get_conversation(&conv_id).ok().flatten();
-                    if conv_kind == ConversationKind::Group {
-                        match existing_conv {
-                            Some(ref g)
-                                if g.request_state == "accepted"
-                                    && !g.left_or_removed
-                                    && g.members.iter().any(|m| m == &peer_pubkey) => {}
-                            _ => continue,
-                        }
-                    } else if existing_conv
-                        .as_ref()
-                        .is_some_and(|ex| ex.request_state == "rejected")
-                    {
+                    if !accepts_incoming(existing_conv.as_ref(), conv_kind, &peer_pubkey) {
                         continue;
                     }
 
@@ -858,28 +864,19 @@ impl EchoEngine {
 
                     if existing_conv.is_none() {
                         let _ = st.upsert_conversation(&Conversation {
-                            id: conv_id.clone(),
-                            kind: conv_kind,
-                            title: title.clone(),
                             peer_pubkey: (conv_kind == ConversationKind::Direct)
                                 .then(|| peer_pubkey.clone()),
-                            peer_email: None,
-                            members: vec![],
-                            last_message: String::new(),
-                            last_time: 0,
-                            unread_count: 0,
-                            preferred_route: RoutePreference::Auto,
-                            request_state: if contact_name.is_some() {
-                                "accepted".to_string()
-                            } else {
-                                "pending_in".to_string()
-                            },
-                            group_owner: None,
-                            group_version: 1,
-                            left_or_removed: false,
-                            muted: false,
-                            avatar_sha256: None,
-                            avatar_path: None,
+                            ..Conversation::empty(
+                                conv_id.clone(),
+                                conv_kind,
+                                title.clone(),
+                                if contact_name.is_some() {
+                                    "accepted"
+                                } else {
+                                    "pending_in"
+                                }
+                                .to_string(),
+                            )
                         });
                     }
                     let m = Message {
@@ -899,43 +896,13 @@ impl EchoEngine {
                         error: None,
                         fallback_reason: None,
                     };
-                    let inserted_id = m.id.clone();
-                    match st.insert_message(&m) {
-                        Ok(true) => {
-                            if m.attachment_path.is_some() {
-                                super::stickers::auto_save_from_message(&st, &m);
-                            }
-                            Some((false, m, st.get_conversation(&conv_id).ok().flatten()))
-                        }
-                        Ok(false) => {
-                            // 若该消息此前由 NostrMediaRef/Manifest 占位入库，P2P 补传完成后立即回填路径并通知前端刷新
-                            if let Some(updated) = st.complete_from_manifest(&inserted_id).ok().flatten() {
-                                if updated.attachment_path.is_some() {
-                                    super::stickers::auto_save_from_message(&st, &updated);
-                                }
-                                Some((true, updated, st.get_conversation(&conv_id).ok().flatten()))
-                            } else {
-                                None
-                            }
-                        }
-                        Err(_) => None,
-                    }
+                    ReceivedMessage::persist(&st, m, false)
                 };
-                if let Some((was_completed, msg, conv_opt)) = inserted {
+                if let Some(received) = inserted {
                     let keypair = keys.guard().clone();
                     let node = p2p_node.guard().clone();
-                    acknowledge_received(&storage, &keypair, &pool, node, &msg);
-                    if was_completed {
-                        Self::push_event(&events, CoreEvent::MessageUpdated { message: msg });
-                    } else {
-                        Self::push_event(&events, CoreEvent::NewMessage { message: msg });
-                    }
-                    if let Some(conv) = conv_opt {
-                        Self::push_event(
-                            &events,
-                            CoreEvent::ConversationUpdated { conversation: conv },
-                        );
-                    }
+                    acknowledge_received(&storage, &keypair, &pool, node, &received.message);
+                    received.notify(&events);
                 }
             }
         });
@@ -954,6 +921,77 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("qqectomy_chunk_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn direct_and_group_membership_gates_are_distinct() {
+        use ConversationKind::{Direct, Group};
+        assert!(accepts_incoming(None, Direct, "bob"));
+        assert!(!accepts_incoming(None, Group, "bob"));
+        let mut conv = Conversation::empty("grp:1".into(), Group, "test".into(), "accepted".into());
+        assert!(!accepts_incoming(Some(&conv), Group, "bob"));
+        conv.members.push("bob".into());
+        assert!(accepts_incoming(Some(&conv), Group, "bob"));
+        conv.left_or_removed = true;
+        assert!(!accepts_incoming(Some(&conv), Group, "bob"));
+        conv.kind = Direct;
+        conv.request_state = "rejected".into();
+        assert!(!accepts_incoming(Some(&conv), Direct, "bob"));
+    }
+
+    #[test]
+    fn p2p_completes_relay_placeholder_without_a_second_unread() {
+        let dir = tmp_chunk_dir("p2p_completion");
+        let st = Storage::open(&dir).unwrap();
+        let sender = "ab".repeat(32);
+        let cid = format!("dm:{sender}");
+        let mut conv = Conversation::empty(
+            cid.clone(),
+            ConversationKind::Direct,
+            "Bob".into(),
+            "accepted".into(),
+        );
+        conv.peer_pubkey = Some(sender.clone());
+        st.upsert_conversation(&conv).unwrap();
+
+        let bytes = b"confirmed payload";
+        let size = bytes.len() as u64;
+        let id = "msg:partial";
+        st.record_attachment_manifest(id, &cid, &sender, &sha256_hex(bytes), size)
+            .unwrap();
+        let mut msg = Message {
+            id: id.into(),
+            conversation_id: cid.clone(),
+            sender_id: sender,
+            sender_name: "Bob".into(),
+            body: String::new(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 10,
+            attachment_name: Some("a.bin".into()),
+            attachment_path: None,
+            attachment_size: size as i64,
+            error: None,
+            fallback_reason: None,
+        };
+        let pending = ReceivedMessage::persist(&st, msg.clone(), true).unwrap();
+        assert!(!pending.updated);
+        assert!(pending.message.attachment_path.is_none());
+        st.schedule_media_ref(id, 10).unwrap();
+        assert_eq!(st.pending_media_fetches("me", 11).unwrap().len(), 1);
+        let path = st.store_media_blob("a.bin", bytes, 11).unwrap();
+        msg.transport = TransportKind::P2p;
+        msg.attachment_path = Some(path.to_string_lossy().into_owned());
+        let completed = ReceivedMessage::persist(&st, msg.clone(), false).unwrap();
+        assert!(completed.updated);
+        assert!(st.pending_media_fetches("me", 12).unwrap().is_empty());
+        assert_eq!(completed.message.attachment_path, msg.attachment_path);
+        assert!(ReceivedMessage::persist(&st, msg, false).is_none());
+        assert_eq!(st.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1178,7 +1216,8 @@ mod tests {
             delivery::encode_small_media_payloads("msg:big-128k", "", &desc, &raw).unwrap();
         assert!(payloads.len() >= 42 && payloads.len() <= 48);
 
-        // 模拟第 2、5 片丢失，写入其余全部分片后检查缺片位图准确返回 [2, 5]
+        // 模拟丢失中间片和末片，重启后必须能主动发现缺口。
+        let last = payloads.len() - 1;
         let mut skipped = Vec::new();
         for (idx, payload) in payloads.iter().enumerate() {
             let chunk: NostrInlineMediaChunk = serde_json::from_str(
@@ -1188,7 +1227,7 @@ mod tests {
             )
             .unwrap();
             let bytes = B64.decode(&chunk.data_b64).unwrap();
-            if idx == 2 || idx == 5 {
+            if idx == 2 || idx == last {
                 skipped.push((chunk, bytes));
                 continue;
             }
@@ -1197,15 +1236,29 @@ mod tests {
                 .unwrap()
                 .is_none());
         }
+        assert!(st.pending_media_fetches("me", 2_001).unwrap().is_empty());
+        drop(st);
+        let st = Storage::open(&dir).unwrap();
+        let due = st.pending_media_fetches("me", 2_004).unwrap();
+        assert_eq!(
+            due,
+            vec![(
+                "alice".to_string(),
+                "msg:big-128k".to_string(),
+                sha.clone(),
+                true
+            )]
+        );
+        assert!(st.pending_media_fetches("alice", 2_004).unwrap().is_empty());
         let (miss_sha, miss_total, missing) = st
             .missing_nostr_media_chunks("alice", "msg:big-128k")
             .unwrap()
             .expect("should report missing chunks");
         assert_eq!(miss_sha, sha);
         assert_eq!(usize::from(miss_total), payloads.len());
-        assert_eq!(missing, vec![2, 5]);
+        assert_eq!(missing, vec![2, last as u16]);
 
-        // 选择性补发缺失的第 2、5 片后精准重组
+        // 选择性补发两片后精准重组
         assert!(st
             .store_nostr_media_chunk("alice", &skipped[0].0, &skipped[0].1, 2_005)
             .unwrap()
@@ -1216,6 +1269,7 @@ mod tests {
             .expect("selective repair should complete reassembly");
         assert_eq!(mid, "msg:big-128k");
         assert_eq!(assembled, raw);
+        assert!(st.pending_media_fetches("me", 2_010).unwrap().is_empty());
 
         // 验证统一媒体 SHA-256 已知持有记录
         assert!(!st.peer_has_media("alice", &sha));

@@ -386,27 +386,18 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         name.endsWith('.webp');
   }
 
-  Future<void> _sendStickerItem(EchoStickerItem item) async {
-    if (_sending) return;
-    final messenger = ScaffoldMessenger.of(context);
-    setState(() {
-      _sending = true;
-      _showStickers = false;
-    });
-    try {
-      await ref.read(echoControllerProvider).sendSticker(
-            conversationId: widget.conversationId,
-            sticker: item,
-          );
-      _jumpToLatest();
-    } on Object catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('$e')));
-    } finally {
-      if (mounted) setState(() => _sending = false);
-    }
-  }
+  Future<void> _sendStickerItem(EchoStickerItem item) => _sendSticker(
+        (ctrl, cid) => ctrl.sendSticker(conversationId: cid, sticker: item),
+      );
 
-  Future<void> _sendBuiltinLottie(BuiltinLottieEmoji emoji) async {
+  Future<void> _sendBuiltinLottie(BuiltinLottieEmoji emoji) => _sendSticker(
+        (ctrl, cid) =>
+            ctrl.sendBuiltinLottie(conversationId: cid, emoji: emoji),
+      );
+
+  Future<void> _sendSticker(
+    Future<EchoMessage> Function(EchoController, String) send,
+  ) async {
     if (_sending) return;
     final messenger = ScaffoldMessenger.of(context);
     setState(() {
@@ -414,10 +405,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _showStickers = false;
     });
     try {
-      await ref.read(echoControllerProvider).sendBuiltinLottie(
-            conversationId: widget.conversationId,
-            emoji: emoji,
-          );
+      await send(ref.read(echoControllerProvider), widget.conversationId);
       _jumpToLatest();
     } on Object catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('$e')));

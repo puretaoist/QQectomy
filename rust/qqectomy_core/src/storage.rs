@@ -89,16 +89,28 @@ impl Storage {
         Ok(store)
     }
 
+    fn query_all<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, StorageError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params, map)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn attachment_paths(&self) -> Result<Vec<(String, String)>, StorageError> {
+        self.query_all(
+            "SELECT id, attachment_path FROM messages WHERE attachment_path IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     /// 将 `messages.attachment_path` 中指向旧目录的文件路径重写为当前账号 `media_dir`。
     pub fn rewrite_attachment_paths_to_media_dir(&self) -> Result<(), StorageError> {
-        let rows: Vec<(String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, attachment_path FROM messages WHERE attachment_path IS NOT NULL",
-            )?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.collect::<Result<_, _>>()?
-        };
-        for (id, old_path) in rows {
+        for (id, old_path) in self.attachment_paths()? {
             if let Some(fname) = old_path.rsplit(['/', '\\']).find(|s| !s.is_empty()) {
                 let candidate = self.media_dir.join(fname);
                 if candidate.exists() {
@@ -255,6 +267,12 @@ impl Storage {
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
         self.ensure_column("messages", "fallback_reason", "TEXT")?;
+        self.ensure_column(
+            "attachment_manifests",
+            "fetch_until",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_manifest_fetch ON attachment_manifests(fetch_until) WHERE fetch_until > 0", [])?;
         self.ensure_column("contacts", "local_alias", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("contacts", "public_name", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("contacts", "email_verified", "INTEGER NOT NULL DEFAULT 0")?;
@@ -674,6 +692,13 @@ mod tests {
         s.mark_rendered_messages_read(&cid, &[late.id, "m120".into()])
             .unwrap();
         assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 0);
+        let mut earlier = s.message_by_id("m120").unwrap().unwrap();
+        earlier.id = "m119-late".to_owned();
+        earlier.body = "earlier".to_owned();
+        assert!(s.insert_message(&earlier).unwrap());
+        let chat = s.get_conversation(&cid).unwrap().unwrap();
+        assert_eq!(chat.last_message, "body 120");
+        assert_eq!(chat.unread_count, 1);
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -739,8 +764,28 @@ mod tests {
         assert!(s.get_conversation(&cid).unwrap().unwrap().unread_count == 1);
         assert!(s.complete_from_manifest("msg:one").unwrap().is_none());
 
+        let name = saved.file_name().unwrap().to_string_lossy();
+        for old in [format!("old/{name}"), format!(r"old\{name}")] {
+            s.conn
+                .execute(
+                    "UPDATE messages SET attachment_path = ?1 WHERE id = 'msg:one'",
+                    params![old],
+                )
+                .unwrap();
+            s.rewrite_attachment_paths_to_media_dir().unwrap();
+            s.clear_missing_attachment_paths().unwrap();
+            let msg = s.message_by_id("msg:one").unwrap().unwrap();
+            assert_eq!(msg.attachment_path.as_deref(), saved.to_str());
+        }
+
         fs::write(&saved, b"corrupted").unwrap();
         assert!(s.find_media_by_sha256(&sha).unwrap().is_none());
+        assert!(s
+            .message_by_id("msg:one")
+            .unwrap()
+            .unwrap()
+            .attachment_path
+            .is_none());
         let repaired = s.store_media_blob("a.bin", &bytes, 12).unwrap();
         assert_eq!(fs::read(&repaired).unwrap(), bytes);
         drop(s);
@@ -932,6 +977,28 @@ mod tests {
         assert_eq!(again.len(), 1);
         s.finish_outbox_task(&msg.id, None, None).unwrap();
         assert!(s.claim_due_outbox(999, 4).unwrap().is_empty());
+        for (size, should_retry) in [(131_073, false), (131_072, true)] {
+            s.conn
+                .execute(
+                    "UPDATE messages SET attachment_name='a.webp', attachment_path='a.webp',
+                 attachment_size=?2 WHERE id=?1",
+                    params![msg.id, size],
+                )
+                .unwrap();
+            s.update_message_status(
+                &msg.id,
+                MessageStatus::Failed,
+                TransportKind::Nostr,
+                Some("offline"),
+                None,
+            )
+            .unwrap();
+            let due = s
+                .claim_due_outbox(crate::nostr::now_unix_secs() + 100, 4)
+                .unwrap();
+            assert_eq!(!due.is_empty(), should_retry);
+        }
+        s.finish_outbox_task(&msg.id, None, None).unwrap();
         let group = Message {
             id: "msg:group".into(),
             conversation_id: "grp:mixed".into(),

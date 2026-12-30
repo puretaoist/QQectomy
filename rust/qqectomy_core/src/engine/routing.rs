@@ -32,25 +32,24 @@ pub fn plan_route(
     nostr_online: bool,
     email_enabled: bool,
 ) -> Result<RoutePlan, String> {
-    let email_ready = has_peer_email && email_enabled;
-    match pref {
+    use ContentKind::{LargeFile, SmallMedia, Text};
+    use TransportKind::{Email, Nostr, P2p};
+
+    let mail = (has_peer_email && email_enabled).then_some(Email);
+    let relay = has_peer_pubkey && nostr_online;
+    let direct = has_peer_pubkey && p2p_available;
+    let (primary, fallback, fallback_reason_hint) = match pref {
         RoutePreference::ForceNostr => {
             if !has_peer_pubkey {
                 return Err("该会话未绑定对方 Nostr 公钥（npub）".to_string());
             }
-            if content_kind == ContentKind::LargeFile {
+            if content_kind == LargeFile {
                 return Err(
                     "大附件不允许经 Nostr 传输，请切换自动（P2P -> 邮箱）或强制邮箱通道"
                         .to_string(),
                 );
             }
-            Ok(RoutePlan {
-                primary: TransportKind::Nostr,
-                fallback: None,
-                fallback_reason_hint: None,
-                inline_nostr_media: content_kind == ContentKind::SmallMedia,
-                send_nostr_manifest_on_email: false,
-            })
+            (Nostr, None, None)
         }
         RoutePreference::ForceEmail => {
             if !email_enabled {
@@ -59,144 +58,87 @@ pub fn plan_route(
             if !has_peer_email {
                 return Err("该会话未绑定对方邮箱地址".to_string());
             }
-            Ok(RoutePlan {
-                primary: TransportKind::Email,
-                fallback: None,
-                fallback_reason_hint: Some("用户手动强制邮箱通道"),
-                inline_nostr_media: false,
-                send_nostr_manifest_on_email: false,
-            })
+            (Email, None, Some("用户手动强制邮箱通道"))
         }
         RoutePreference::Auto => match content_kind {
-            ContentKind::Text => {
-                // 普通文字：已有可复用 P2P 直连时走 P2P；否则立即走 Nostr，绝不等待 P2P 握手超时
-                if has_peer_pubkey && p2p_active_session {
-                    let fb = if nostr_online {
-                        Some(TransportKind::Nostr)
-                    } else if email_ready {
-                        Some(TransportKind::Email)
-                    } else {
-                        Some(TransportKind::Nostr)
-                    };
-                    return Ok(RoutePlan {
-                        primary: TransportKind::P2p,
-                        fallback: fb,
-                        fallback_reason_hint: None,
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                if has_peer_pubkey && nostr_online {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Nostr,
-                        fallback: if email_ready {
-                            Some(TransportKind::Email)
-                        } else {
-                            None
-                        },
-                        fallback_reason_hint: None,
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                if email_ready {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Email,
-                        fallback: None,
-                        fallback_reason_hint: Some(if has_peer_pubkey {
-                            "Nostr 中继离线，已自动降级邮箱"
-                        } else {
-                            "纯邮箱联系人，直走邮箱通道"
-                        }),
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                if has_peer_pubkey {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Nostr,
-                        fallback: None,
-                        fallback_reason_hint: None,
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                Err("未找到可用发送通道：请绑定对方 npub 或配置邮箱兜底".to_string())
+            // 文字只复用已有直连。无邮箱时保留离线 Nostr 投递路径。
+            Text if has_peer_pubkey && p2p_active_session => {
+                let next = if relay { Nostr } else { mail.unwrap_or(Nostr) };
+                (P2p, Some(next), None)
             }
-            ContentKind::SmallMedia => {
-                // 小内容（<= 28KB）：P2P -> Nostr 加密内嵌 -> Email
-                if has_peer_pubkey && p2p_available {
-                    let fb = if nostr_online {
-                        Some(TransportKind::Nostr)
-                    } else if email_ready {
-                        Some(TransportKind::Email)
-                    } else {
-                        None
-                    };
-                    return Ok(RoutePlan {
-                        primary: TransportKind::P2p,
-                        fallback: fb,
-                        fallback_reason_hint: None,
-                        inline_nostr_media: true,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                if has_peer_pubkey && nostr_online {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Nostr,
-                        fallback: if email_ready {
-                            Some(TransportKind::Email)
-                        } else {
-                            None
-                        },
-                        fallback_reason_hint: Some(
-                            "P2P 未启用或不可用，小内容已降级 Nostr 加密内嵌",
-                        ),
-                        inline_nostr_media: true,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                if email_ready {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Email,
-                        fallback: None,
-                        fallback_reason_hint: Some("P2P 与 Nostr 均不可用，小内容已降级邮箱"),
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: false,
-                    });
-                }
-                Err("发送小附件需要启用 P2P、连上 Nostr 中继或配置邮箱兜底".to_string())
+            Text if relay || (has_peer_pubkey && mail.is_none()) => (Nostr, mail, None),
+            Text if mail.is_some() => {
+                let reason = if has_peer_pubkey {
+                    "Nostr 中继离线，已自动降级邮箱"
+                } else {
+                    "纯邮箱联系人，直走邮箱通道"
+                };
+                (Email, None, Some(reason))
             }
-            ContentKind::LargeFile => {
-                // 大附件（> 28KB）：P2P -> Email，绝不经 Nostr 传文件本体
-                if has_peer_pubkey && p2p_available {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::P2p,
-                        fallback: if email_ready {
-                            Some(TransportKind::Email)
-                        } else {
-                            None
-                        },
-                        fallback_reason_hint: None,
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: nostr_online,
-                    });
-                }
-                if email_ready {
-                    return Ok(RoutePlan {
-                        primary: TransportKind::Email,
-                        fallback: None,
-                        fallback_reason_hint: Some("P2P 未启用或被代理策略禁止，大附件走邮箱兜底"),
-                        inline_nostr_media: false,
-                        send_nostr_manifest_on_email: has_peer_pubkey && nostr_online,
-                    });
-                }
-                Err(
+            Text => return Err("未找到可用发送通道：请绑定对方 npub 或配置邮箱兜底".to_string()),
+            SmallMedia if direct => (P2p, relay.then_some(Nostr).or(mail), None),
+            SmallMedia if relay => (
+                Nostr,
+                mail,
+                Some("P2P 未启用或不可用，小内容已降级 Nostr 加密内嵌"),
+            ),
+            SmallMedia if mail.is_some() => {
+                (Email, None, Some("P2P 与 Nostr 均不可用，小内容已降级邮箱"))
+            }
+            SmallMedia => {
+                return Err("发送小附件需要启用 P2P、连上 Nostr 中继或配置邮箱兜底".to_string())
+            }
+            LargeFile if direct => (P2p, mail, None),
+            LargeFile if mail.is_some() => (
+                Email,
+                None,
+                Some("P2P 未启用或被代理策略禁止，大附件走邮箱兜底"),
+            ),
+            LargeFile => {
+                return Err(
                     "发送大附件需开启 P2P 直连（与在线 Nostr 联系人）或配置邮箱兜底通道"
                         .to_string(),
                 )
             }
         },
+    };
+    Ok(RoutePlan {
+        primary,
+        fallback,
+        fallback_reason_hint,
+        inline_nostr_media: content_kind == SmallMedia && primary != Email,
+        send_nostr_manifest_on_email: pref == RoutePreference::Auto
+            && content_kind == LargeFile
+            && relay,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_text_and_media_keep_distinct_fallbacks() {
+        use ContentKind::{LargeFile, SmallMedia, Text};
+        use RoutePreference::{Auto, ForceEmail};
+        use TransportKind::{Email, Nostr, P2p};
+
+        let offline = |kind, active, mail| {
+            plan_route(Auto, kind, true, true, active, true, false, mail).unwrap()
+        };
+        assert_eq!(offline(Text, false, false).primary, Nostr);
+        assert_eq!(offline(Text, true, false).fallback, Some(Nostr));
+        assert_eq!(offline(Text, true, true).fallback, Some(Email));
+        let small = offline(SmallMedia, false, false);
+        assert_eq!((small.primary, small.fallback), (P2p, None));
+        assert!(small.inline_nostr_media);
+        assert_eq!(offline(SmallMedia, false, true).fallback, Some(Email));
+
+        let mail =
+            |pref, kind| plan_route(pref, kind, true, true, false, false, true, true).unwrap();
+        assert!(mail(Auto, LargeFile).send_nostr_manifest_on_email);
+        assert!(!mail(ForceEmail, LargeFile).send_nostr_manifest_on_email);
+        assert!(!mail(ForceEmail, SmallMedia).inline_nostr_media);
     }
 }
 

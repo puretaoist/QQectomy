@@ -7,13 +7,11 @@ const MSG_COLS: &str = "id, conversation_id, sender_id, sender_name, body, \
 
 impl Storage {
     pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MSG_COLS} FROM messages ORDER BY created_at ASC, id ASC"
-        ))?;
-        let out = stmt
-            .query_map([], row_to_message)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(out)
+        self.query_all(
+            &format!("SELECT {MSG_COLS} FROM messages ORDER BY created_at ASC, id ASC"),
+            [],
+            row_to_message,
+        )
     }
 
     /// 写入消息（按 `id` 幂等去重）；若为新消息返回 `Ok(true)` 并同步更新会话摘要和 FTS 索引。
@@ -67,7 +65,9 @@ impl Storage {
         let unread_inc = if msg.outgoing { 0 } else { 1 };
         self.conn.execute(
             "UPDATE conversations
-             SET last_message = CASE WHEN ?2 >= last_time THEN ?3 ELSE last_message END,
+             SET last_message = CASE WHEN ?2 > last_time OR (?2 = last_time AND NOT EXISTS (
+                     SELECT 1 FROM messages WHERE conversation_id = ?1 AND created_at = ?2 AND id > ?5
+                 )) THEN ?3 ELSE last_message END,
                  last_time = CASE WHEN ?2 >= last_time THEN ?2 ELSE last_time END,
                  unread_count = unread_count + CASE
                      WHEN ?4 = 0 THEN 0
@@ -160,6 +160,10 @@ impl Storage {
         if changed == 0 {
             return Ok(None);
         }
+        self.conn.execute(
+            "UPDATE attachment_manifests SET fetch_until = 0 WHERE message_id = ?1",
+            params![message_id],
+        )?;
         self.message_by_id(message_id)
     }
 
@@ -286,8 +290,10 @@ impl Storage {
              )
              SELECT id, conversation_id, 0, ?2, 'retry', ?3, ?1
              FROM messages
-             WHERE id = ?4 AND outgoing = 1 AND status = 'failed' AND attachment_name IS NULL
+             WHERE id = ?4 AND outgoing = 1 AND status = 'failed'
                AND transport <> 'email'
+               AND (attachment_name IS NULL OR (transport = 'nostr'
+                   AND attachment_path IS NOT NULL AND attachment_size BETWEEN 1 AND ?5))
                AND NOT EXISTS (SELECT 1 FROM message_recipients
                     WHERE message_id = ?4 AND accepted = 0 AND instr(pubkey, '@') > 0)
              ON CONFLICT(message_id) DO UPDATE SET
@@ -295,7 +301,7 @@ impl Storage {
                 next_attempt_at = excluded.next_attempt_at,
                 last_error = excluded.last_error, updated_at = excluded.updated_at
              WHERE outbox_tasks.attempts < 3",
-            params![now, now + delay, error, id],
+            params![now, now + delay, error, id, crate::p2p::SMALL_MEDIA_NOSTR_LIMIT_BYTES as i64],
         );
     }
 
@@ -394,11 +400,11 @@ impl Storage {
     }
 
     pub fn pending_recipients(&self, message_id: &str) -> Result<Vec<String>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        self.query_all(
             "SELECT pubkey FROM message_recipients WHERE message_id = ?1 AND accepted = 0",
-        )?;
-        let rows = stmt.query_map(params![message_id], |row| row.get(0))?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            params![message_id],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) fn message_by_id(&self, id: &str) -> Result<Option<Message>, StorageError> {
@@ -431,20 +437,18 @@ impl Storage {
     ) -> Result<Vec<Message>, StorageError> {
         let lim = limit.clamp(1, 200) as i64;
         let before_id = before_id.filter(|id| !id.is_empty());
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MSG_COLS}
-             FROM messages
-             WHERE conversation_id = ?1
-               AND (?2 IS NULL OR created_at < ?2 OR (?3 IS NOT NULL AND created_at = ?2 AND id < ?3))
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?4"
-        ))?;
-        let mut out = stmt
-            .query_map(
-                params![conversation_id, before_ts, before_id, lim],
-                row_to_message,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = self.query_all(
+            &format!(
+                "SELECT {MSG_COLS}
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (?2 IS NULL OR created_at < ?2 OR (?3 IS NOT NULL AND created_at = ?2 AND id < ?3))
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?4"
+            ),
+            params![conversation_id, before_ts, before_id, lim],
+            row_to_message,
+        )?;
         out.reverse();
         Ok(out)
     }
@@ -461,17 +465,17 @@ impl Storage {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let like = format!("%{escaped}%");
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MSG_COLS}
-             FROM messages
-             WHERE body LIKE ?1 ESCAPE '\\'
-             ORDER BY created_at DESC, id DESC
-             LIMIT ?2"
-        ))?;
-        let out = stmt
-            .query_map(params![like, lim], row_to_message)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(out)
+        self.query_all(
+            &format!(
+                "SELECT {MSG_COLS}
+                 FROM messages
+                 WHERE body LIKE ?1 ESCAPE '\\'
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2"
+            ),
+            params![like, lim],
+            row_to_message,
+        )
     }
 }
 

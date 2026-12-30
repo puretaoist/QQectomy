@@ -80,23 +80,15 @@ impl EchoEngine {
             return Ok(serde_json::to_value(ex).unwrap());
         }
         let conv = Conversation {
-            id: conv_id,
-            kind: ConversationKind::Direct,
-            title: "我的设备 / 文件传输助手".to_string(),
-            peer_pubkey: None,
-            peer_email: None,
             members: vec![my_pk],
             last_message: "本地私密备忘与文件传输助手".to_string(),
             last_time: now,
-            unread_count: 0,
-            preferred_route: RoutePreference::Auto,
-            request_state: "accepted".to_string(),
-            group_owner: None,
-            group_version: 1,
-            left_or_removed: false,
-            muted: false,
-            avatar_sha256: None,
-            avatar_path: None,
+            ..Conversation::empty(
+                conv_id,
+                ConversationKind::Direct,
+                "我的设备 / 文件传输助手".to_string(),
+                "accepted".to_string(),
+            )
         };
         st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(conv).unwrap())

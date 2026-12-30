@@ -34,7 +34,22 @@ class _StickerPanelState extends State<StickerPanel> {
   @override
   void initState() {
     super.initState();
-    widget.controller.refreshStickers();
+    widget.controller.attachStickerPanel();
+  }
+
+  @override
+  void didUpdateWidget(covariant StickerPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.detachStickerPanel();
+      widget.controller.attachStickerPanel();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.detachStickerPanel();
+    super.dispose();
   }
 
   Future<void> _import() async {

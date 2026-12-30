@@ -6,8 +6,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+
+import 'cmd.dart';
 
 typedef _InitNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>);
 typedef _InitDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>);
@@ -48,6 +51,8 @@ class NativeEchoCoreClient implements EchoCoreClient {
   _PollDart? _poll;
   _FreeDart? _free;
   _ShutdownDart? _shutdown;
+  Future<void>? _mediaWork;
+  bool _closed = false;
 
   void _ensureLoaded() {
     if (_lib != null) return;
@@ -92,6 +97,31 @@ class NativeEchoCoreClient implements EchoCoreClient {
 
   @override
   Future<dynamic> command(String cmd, [Map<String, dynamic>? args]) async {
+    // 同一个原生引擎有全局锁。媒体命令在后台执行，其余命令异步排队。
+    while (_mediaWork != null) {
+      await _mediaWork;
+    }
+    if (_closed) throw const EchoCoreException('内核已关闭');
+    if (cmd == Cmd.saveSticker ||
+        cmd == Cmd.listStickers ||
+        cmd == Cmd.retryMessage ||
+        (cmd == Cmd.sendMessage && args?['attachment_path'] != null)) {
+      final done = Completer<void>();
+      _mediaWork = done.future;
+      try {
+        return await _backgroundCommand(cmd, args);
+      } finally {
+        _mediaWork = null;
+        done.complete();
+      }
+    }
+    return _commandSync(cmd, args);
+  }
+
+  static Future<dynamic> _backgroundCommand(String cmd, CoreArgs? args) =>
+      Isolate.run(() => NativeEchoCoreClient()._commandSync(cmd, args));
+
+  dynamic _commandSync(String cmd, CoreArgs? args) {
     _ensureLoaded();
     final payload = <String, dynamic>{'cmd': cmd, ...?args};
     final pCmd = jsonEncode(payload).toNativeUtf8();
@@ -109,7 +139,9 @@ class NativeEchoCoreClient implements EchoCoreClient {
 
   @override
   Future<List<Map<String, dynamic>>> pollEvents() async {
-    if (_poll == null) return const <Map<String, dynamic>>[];
+    if (_closed || _poll == null || _mediaWork != null) {
+      return const <Map<String, dynamic>>[];
+    }
     final raw = _takeString(_poll!());
     if (raw == '[]' || raw.isEmpty) return const <Map<String, dynamic>>[];
     final decoded = jsonDecode(raw) as List<dynamic>;
@@ -120,6 +152,7 @@ class NativeEchoCoreClient implements EchoCoreClient {
 
   @override
   void shutdown() {
+    _closed = true;
     _shutdown?.call();
   }
 }

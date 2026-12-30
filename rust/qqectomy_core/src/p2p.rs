@@ -45,6 +45,16 @@ use session::*;
 use stun::*;
 use transfer::*;
 
+const TEXT_ACK_MS: u64 = 1200;
+const TEXT_RETRY_MS: [u64; 2] = [240, 600];
+
+struct PendingText {
+    reply: oneshot::Sender<Result<(), P2pError>>,
+    msg: P2pChatText,
+    started: Instant,
+    retries: usize,
+}
+
 enum ActorCmd {
     HandleSignal {
         from_pubkey: String,
@@ -188,6 +198,7 @@ impl P2pNode {
                 in_flight_hashes: HashSet::new(),
                 verified_transfers: VecDeque::new(),
                 pending_text_acks: HashMap::new(),
+                recent_offers: VecDeque::new(),
                 outbound_signal_tx,
                 incoming_tx,
                 status_snapshot: snap_clone,
@@ -274,9 +285,10 @@ impl P2pNode {
             reply: reply_tx,
         })
         .map_err(|_| P2pError::Disabled)?;
-        match tokio::time::timeout(Duration::from_millis(2500), reply_rx).await {
+        let deadline = TEXT_ACK_MS + 400;
+        match tokio::time::timeout(Duration::from_millis(deadline), reply_rx).await {
             Ok(Ok(res)) => res,
-            _ => Err(P2pError::Timeout(2500)),
+            _ => Err(P2pError::Timeout(deadline)),
         }
     }
 
@@ -340,7 +352,8 @@ struct P2pActor {
     incoming_transfers: HashMap<String, IncomingTransfer>,
     in_flight_hashes: HashSet<String>,
     verified_transfers: VecDeque<VerifiedTransfer>,
-    pending_text_acks: HashMap<(String, String), oneshot::Sender<Result<(), P2pError>>>,
+    pending_text_acks: HashMap<(String, String), PendingText>,
+    recent_offers: VecDeque<(String, [u8; 16], i64)>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     incoming_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     status_snapshot: Arc<Mutex<P2pStatus>>,
@@ -501,7 +514,51 @@ impl P2pActor {
         }
     }
 
+    fn expire_silent_peer(&mut self, peer: &str, since: Instant) {
+        if self
+            .sessions_by_peer
+            .get(peer)
+            .is_some_and(|s| s.connected && s.last_activity <= since)
+        {
+            if let Some(old) = self.sessions_by_peer.remove(peer) {
+                self.peer_by_session.remove(&old.session_id);
+                self.publish_status();
+            }
+        }
+    }
+
+    async fn retry_texts(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        let mut expired = Vec::new();
+        self.pending_text_acks.retain(|key, pending| {
+            if pending.reply.is_closed() {
+                return false;
+            }
+            let elapsed = now.saturating_duration_since(pending.started);
+            if elapsed >= Duration::from_millis(TEXT_ACK_MS) {
+                expired.push(key.clone());
+            } else if TEXT_RETRY_MS
+                .get(pending.retries)
+                .is_some_and(|ms| elapsed >= Duration::from_millis(*ms))
+            {
+                pending.retries += 1;
+                due.push((key.0.clone(), ControlFrame::ChatText(pending.msg.clone())));
+            }
+            true
+        });
+        for key in expired {
+            if let Some(pending) = self.pending_text_acks.remove(&key) {
+                self.expire_silent_peer(&key.0, pending.started);
+                let _ = pending.reply.send(Err(P2pError::Timeout(TEXT_ACK_MS)));
+            }
+        }
+        for (peer, frame) in due {
+            let _ = self.send_control_frame(&peer, &frame).await;
+        }
+    }
+
     async fn on_tick(&mut self) {
+        self.retry_texts(Instant::now()).await;
         let now = Instant::now();
         let timeout_ms = self.config.timeout_ms.clamp(3000, 10_000);
 
@@ -578,8 +635,7 @@ impl P2pActor {
             .map(|(tid, _)| tid.clone())
             .collect();
         for tid in stale_incoming {
-            if let Some(inc) = self.incoming_transfers.remove(&tid) {
-                self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
+            if let Some(inc) = self.take_incoming(&tid) {
                 self.emit_progress(
                     &inc.offer,
                     &inc.peer_pubkey,

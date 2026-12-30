@@ -160,6 +160,30 @@ pub fn build_nip17_gift_wraps_ext(
     message_id: Option<&str>,
     include_self: bool,
 ) -> Result<(String, Vec<NostrEvent>), NostrError> {
+    build_nip17_gift_wraps_at(
+        sender,
+        recipients_hex,
+        content,
+        group_id,
+        group_title,
+        message_id,
+        include_self,
+        now_unix_secs(),
+    )
+}
+
+// 分片、降级与重试沿用原消息时间，外层事件仍使用本次投递时间。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_nip17_gift_wraps_at(
+    sender: &EchoKeyPair,
+    recipients_hex: &[String],
+    content: &str,
+    group_id: Option<&str>,
+    group_title: Option<&str>,
+    message_id: Option<&str>,
+    include_self: bool,
+    created_at: i64,
+) -> Result<(String, Vec<NostrEvent>), NostrError> {
     let now = now_unix_secs();
     let mut tags: Vec<Vec<String>> = recipients_hex
         .iter()
@@ -175,12 +199,12 @@ pub fn build_nip17_gift_wraps_ext(
         tags.push(vec!["echo-mid".to_string(), mid.to_string()]);
     }
     let sender_pk = sender.pubkey_hex();
-    let rumor_id_bytes = compute_event_id(&sender_pk, now, 14, &tags, content)?;
+    let rumor_id_bytes = compute_event_id(&sender_pk, created_at, 14, &tags, content)?;
     let rumor_id = hex::encode(rumor_id_bytes);
     let rumor = NostrRumor {
         id: rumor_id.clone(),
         pubkey: sender_pk.clone(),
-        created_at: now,
+        created_at,
         kind: 14,
         tags,
         content: content.to_string(),
@@ -295,9 +319,25 @@ pub fn unwrap_nip17_gift_wrap(
     })
 }
 
+// 同一接收者有多个外层事件时是分片批次，单条群消息仍可走快速队列。
+fn is_bulk(events: &[NostrEvent]) -> bool {
+    let mut recipients = std::collections::HashSet::new();
+    for event in events {
+        for tag in &event.tags {
+            if let [key, peer, ..] = tag.as_slice() {
+                if key == "p" && !recipients.insert(peer) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 多 Relay 异步连接池句柄。
 pub struct NostrPool {
     publish_tx: broadcast::Sender<Publication>,
+    bulk_tx: broadcast::Sender<Publication>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     stop_tx: broadcast::Sender<()>,
     runtime: tokio::runtime::Handle,
@@ -316,6 +356,7 @@ impl NostrPool {
         on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
     ) -> Self {
         let (publish_tx, _) = broadcast::channel::<Publication>(1024);
+        let (bulk_tx, _) = broadcast::channel::<Publication>(1024);
         let (stop_tx, _) = broadcast::channel::<()>(8);
         let statuses = Arc::new(Mutex::new(HashMap::new()));
 
@@ -329,6 +370,7 @@ impl NostrPool {
                     proxy_url.clone(),
                     initial_sync_cursor,
                     publish_tx.subscribe(),
+                    bulk_tx.subscribe(),
                     stop_tx.subscribe(),
                     incoming_tx.clone(),
                     statuses.clone(),
@@ -340,6 +382,7 @@ impl NostrPool {
 
         Self {
             publish_tx,
+            bulk_tx,
             statuses,
             stop_tx,
             runtime: rt.clone(),
@@ -366,9 +409,14 @@ impl NostrPool {
         if self.connected_count() == 0 {
             return Err(NostrError::NoConnectedRelay);
         }
+        let queue = if is_bulk(events) {
+            &self.bulk_tx
+        } else {
+            &self.publish_tx
+        };
         for ev in events {
             let wire = serde_json::to_string(&json!(["EVENT", ev]))?;
-            self.publish_tx
+            queue
                 .send(Publication {
                     id: ev.id.clone(),
                     wire: wire.into(),
@@ -425,10 +473,14 @@ impl NostrPool {
                 _ = tokio::time::sleep(Duration::from_secs(30)) => pending.cancel("中继确认超时，消息可能已送达"),
             }
         });
+        let queue = if is_bulk(events) {
+            &self.bulk_tx
+        } else {
+            &self.publish_tx
+        };
         for (id, wire) in publications {
             let tracked = ids.contains(&id);
-            if self
-                .publish_tx
+            if queue
                 .send(Publication {
                     id,
                     wire: wire.into(),
@@ -488,7 +540,12 @@ impl SyncPaginator {
         let hist_until = live_since.saturating_add(3600).min(now);
         let hist_active = need_initial_hist && hist_since < live_since;
         Self {
-            live_since,
+            // 短断线重连也要覆盖游标之前 48 小时，避免遗漏时间戳被随机回拨的消息。
+            live_since: if need_initial_hist {
+                live_since
+            } else {
+                hist_since
+            },
             live_eose_seen: false,
             live_init_events: 0,
             live_oldest_ts: None,
@@ -627,6 +684,7 @@ fn spawn_relay_worker(
     proxy_url: Option<String>,
     initial_sync_cursor: Option<i64>,
     mut publish_rx: broadcast::Receiver<Publication>,
+    mut bulk_rx: broadcast::Receiver<Publication>,
     mut stop_rx: broadcast::Receiver<()>,
     incoming_tx: mpsc::UnboundedSender<NostrEvent>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
@@ -692,8 +750,8 @@ fn spawn_relay_worker(
                         let mut auth_req_pending = false;
                         // 单中继独立节流状态：小批量即时直发，大分片（如 128 KiB / 43 片）按每批 8 条平滑限速，
                         // 收到 rate-limited 时自适应加长间隔，收到正常 OK 时逐步恢复。
-                        let mut pace_window_start = tokio::time::Instant::now();
-                        let mut pace_burst_sent: usize = 0;
+                        let mut send_after = tokio::time::Instant::now();
+                        let mut burst = 0usize;
                         let mut pace_extra_ms: u64 = 0;
                         let mut retry_iv = tokio::time::interval(Duration::from_secs(1));
                         retry_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -754,13 +812,31 @@ fn spawn_relay_worker(
                                         }
                                     }
                                 }
-                                pub_res = publish_rx.recv() => {
+                                pub_res = async {
+                                    // 限速只暂停下一批写入，仍可及时处理回执、收包、心跳和退出。
+                                    if send_after > tokio::time::Instant::now() {
+                                        tokio::time::sleep_until(send_after).await;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        event = publish_rx.recv() => event,
+                                        event = bulk_rx.recv() => event,
+                                    }
+                                } => {
                                     match pub_res {
                                         Ok(first) => {
                                             // 批量排空就绪事件（单批 ≤ 8 条），大流量分片时按中继独立节流防 rate-limited
                                             let mut batch = vec![first];
                                             while batch.len() < 8 {
-                                                match publish_rx.try_recv() {
+                                                let next = if batch.len() == 7 && !bulk_rx.is_empty() {
+                                                    bulk_rx.try_recv()
+                                                } else {
+                                                    match publish_rx.try_recv() {
+                                                        Err(broadcast::error::TryRecvError::Empty) => bulk_rx.try_recv(),
+                                                        other => other,
+                                                    }
+                                                };
+                                                match next {
                                                     Ok(next) => batch.push(next),
                                                     Err(broadcast::error::TryRecvError::Lagged(count)) => {
                                                         update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), None, &on_status);
@@ -768,17 +844,16 @@ fn spawn_relay_worker(
                                                     Err(_) => break,
                                                 }
                                             }
-                                            if pace_window_start.elapsed() >= Duration::from_millis(250) {
-                                                pace_window_start = tokio::time::Instant::now();
-                                                pace_burst_sent = 0;
-                                            } else if pace_burst_sent >= 8 {
-                                                let delay_ms = 120u64.saturating_add(pace_extra_ms);
-                                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                                pace_window_start = tokio::time::Instant::now();
-                                                pace_burst_sent = 0;
-                                            }
-                                            pace_burst_sent = pace_burst_sent.saturating_add(batch.len());
                                             let now = tokio::time::Instant::now();
+                                            if now.saturating_duration_since(send_after) >= Duration::from_millis(250) {
+                                                burst = 0;
+                                            }
+                                            burst += batch.len();
+                                            send_after = now;
+                                            if burst >= 8 {
+                                                send_after += Duration::from_millis(120 + pace_extra_ms);
+                                                burst = 0;
+                                            }
                                             let mut wires = Vec::with_capacity(batch.len());
                                             for event in batch {
                                                 let wire = event.wire.to_string();
@@ -1358,6 +1433,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wraps.len(), 2); // 给 Bob 一份 + 给 Alice 自己多端同步一份
+        assert!(!is_bulk(&wraps));
+        assert!(is_bulk(&[wraps[0].clone(), wraps[0].clone()]));
+        let sent = now_unix_secs() - 120;
+        let (_, retried) = build_nip17_gift_wraps_at(
+            &alice,
+            &[bob.pubkey_hex()],
+            "retry",
+            None,
+            None,
+            Some("msg:retry"),
+            false,
+            sent,
+        )
+        .unwrap();
+        assert_eq!(
+            unwrap_nip17_gift_wrap(&bob, &retried[0])
+                .unwrap()
+                .created_at,
+            sent
+        );
 
         let bob_wrap = wraps
             .iter()
@@ -1481,6 +1576,7 @@ mod tests {
         // echo_live 突发收到 >= 100 条事件时，live EOSE 应自动触发 echo_hist 补拉缺口
         let mut pag2 = SyncPaginator::new(now, Some(now - 60), false);
         assert!(!pag2.hist_active);
+        assert_eq!(pag2.live_since, now - 60 - NOSTR_LIVE_OVERLAP_SECS);
         for i in 0..NOSTR_HIST_PAGINATE_MIN_EVENTS {
             pag2.on_event("echo_live", now - (i as i64) * 5);
         }

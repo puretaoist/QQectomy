@@ -115,17 +115,13 @@ impl Storage {
             return Ok(None);
         }
 
-        let rows: Vec<(i64, String, Vec<u8>)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT chunk_idx, body, data FROM nostr_media_chunks
-                 WHERE sender_pubkey = ?1 AND message_id = ?2
-                 ORDER BY chunk_idx ASC",
-            )?;
-            let mapped = stmt.query_map(params![sender_pubkey, &chunk.message_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-            mapped.collect::<Result<_, _>>()?
-        };
+        let rows: Vec<(i64, String, Vec<u8>)> = self.query_all(
+            "SELECT chunk_idx, body, data FROM nostr_media_chunks
+             WHERE sender_pubkey = ?1 AND message_id = ?2
+             ORDER BY chunk_idx ASC",
+            params![sender_pubkey, &chunk.message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         self.conn.execute(
             "DELETE FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
             params![sender_pubkey, &chunk.message_id],
@@ -158,6 +154,42 @@ impl Storage {
         )))
     }
 
+    pub(crate) fn schedule_media_ref(&self, id: &str, now: i64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE attachment_manifests SET fetch_until = ?2 WHERE message_id = ?1
+             AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND outgoing = 0 AND attachment_path IS NULL)",
+            params![id, now + NOSTR_MEDIA_CHUNK_TTL_SECS],
+        )?;
+        Ok(())
+    }
+
+    // 残片以最后活动时间为准，末片本身丢失也能恢复。已收到部分本体时只补缺片。
+    pub(crate) fn pending_media_fetches(
+        &self,
+        account: &str,
+        now: i64,
+    ) -> Result<Vec<(String, String, String, bool)>, StorageError> {
+        self.query_all(
+            "SELECT c.sender_pubkey, c.message_id, c.sha256, 1
+             FROM nostr_media_chunks c
+             WHERE c.sender_pubkey <> ?1 AND c.updated_at >= ?2
+               AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = c.message_id
+                   AND (m.outgoing = 1 OR m.attachment_path IS NOT NULL))
+             GROUP BY c.sender_pubkey, c.message_id HAVING MAX(c.updated_at) <= ?3
+             UNION ALL
+             SELECT a.sender_pubkey, a.message_id, a.sha256, 0
+             FROM attachment_manifests a JOIN messages m ON a.message_id = m.id
+             JOIN conversations v ON v.id = m.conversation_id
+             WHERE a.fetch_until > 0 AND a.fetch_until >= ?4 AND a.sender_pubkey <> ?1
+               AND m.outgoing = 0 AND m.attachment_path IS NULL AND v.request_state = 'accepted'
+               AND v.left_or_removed = 0 AND NOT EXISTS (SELECT 1 FROM nostr_media_chunks c
+                   WHERE c.sender_pubkey = a.sender_pubkey AND c.message_id = a.message_id AND c.updated_at >= ?2)
+             LIMIT 128",
+            params![account, now - NOSTR_MEDIA_CHUNK_TTL_SECS, now - 3, now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    }
+
     /// 查询某条未收齐分片消息的缺失分片索引列表（用于缺片位图与选择性补发）。
     pub fn missing_nostr_media_chunks(
         &self,
@@ -185,7 +217,8 @@ impl Storage {
                 "SELECT chunk_idx FROM nostr_media_chunks
                  WHERE sender_pubkey = ?1 AND message_id = ?2",
             )?;
-            let rows = stmt.query_map(params![sender_pubkey, message_id], |r| r.get::<_, i64>(0))?;
+            let rows =
+                stmt.query_map(params![sender_pubkey, message_id], |r| r.get::<_, i64>(0))?;
             for row in rows {
                 if let Ok(idx) = u16::try_from(row?) {
                     present.insert(idx);
@@ -293,29 +326,20 @@ impl Storage {
         if let Some((name, expected_size)) = row {
             let p = self.media_dir.join(&name);
             match fs::metadata(&p) {
-                Ok(meta) => {
+                Ok(meta)
                     if meta.len() == expected_size.max(0) as u64
-                        && crate::crypto::compute_file_sha256(&p)? == sha256
-                    {
-                        return Ok(Some(p));
-                    }
-                    let quarantine = self.unique_quarantine_path(&name);
-                    if let Err(rename_err) = fs::rename(&p, &quarantine) {
-                        return Err(rename_err.into());
-                    }
-                    let _ = self.conn.execute(
-                        "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
-                        params![p.to_string_lossy()],
-                    );
+                        && crate::crypto::compute_file_sha256(&p)? == sha256 =>
+                {
+                    return Ok(Some(p));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let _ = self.conn.execute(
-                        "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
-                        params![p.to_string_lossy()],
-                    );
-                }
+                Ok(_) => fs::rename(&p, self.unique_quarantine_path(&name))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+            let _ = self.conn.execute(
+                "UPDATE messages SET attachment_path = NULL WHERE attachment_path = ?1",
+                params![p.to_string_lossy()],
+            );
             self.conn
                 .execute("DELETE FROM media_blobs WHERE sha256 = ?1", params![sha256])?;
         }
@@ -377,15 +401,11 @@ impl Storage {
     }
 
     pub fn list_media_blobs(&self) -> Result<Vec<(String, String)>, StorageError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT sha256, file_name FROM media_blobs ORDER BY last_used_at DESC")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.query_all(
+            "SELECT sha256, file_name FROM media_blobs ORDER BY last_used_at DESC",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// 将媒体/附件按 SHA-256 存入内容寻址目录并自动执行 LRU 配额裁剪。
@@ -400,17 +420,11 @@ impl Storage {
             self.touch_media_blob(&hash, now_secs)?;
             return Ok(path);
         }
-        let safe_ext = Path::new(file_name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("bin");
-        let stored_name = format!("{hash}.{safe_ext}");
+        let stored_name = crate::p2p::safe_media_filename(&hash, file_name);
         let path = self.media_dir.join(&stored_name);
-        let valid_existing = fs::read(&path)
-            .ok()
-            .is_some_and(|existing| sha256_hex(&existing) == hash);
-        if !valid_existing {
+        let valid_existing =
+            || crate::crypto::compute_file_sha256(&path).is_ok_and(|actual| actual == hash);
+        if !valid_existing() {
             let mut rnd = [0u8; 6];
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
             let tmp = self.media_dir.join(format!(
@@ -419,12 +433,9 @@ impl Storage {
                 hex::encode(rnd)
             ));
             fs::write(&tmp, bytes)?;
-            if let Err(err) = fs::rename(&tmp, &path) {
+            if fs::rename(&tmp, &path).is_err() {
                 // 并发写入或 Windows 已存在有效文件时复用现有目标，绝不先删活文件
-                let already_valid = fs::read(&path)
-                    .ok()
-                    .is_some_and(|existing| sha256_hex(&existing) == hash);
-                if already_valid {
+                if valid_existing() {
                     let _ = fs::remove_file(&tmp);
                 } else {
                     let _ = fs::remove_file(&path);
@@ -432,7 +443,6 @@ impl Storage {
                         let _ = fs::remove_file(&tmp);
                         return Err(retry_err.into());
                     }
-                    let _ = err;
                 }
             }
         }
@@ -474,7 +484,7 @@ impl Storage {
                 })
                 .collect()
         };
-        let mut stmt = self.conn.prepare(
+        let rows: Vec<(String, String, u64)> = self.query_all(
             "SELECT sha256, file_name, size_bytes FROM media_blobs
              WHERE pinned = 0 AND sha256 IS NOT ?1
                AND sha256 NOT IN (
@@ -490,20 +500,19 @@ impl Storage {
                    SELECT sha256 FROM sticker_items
                )
              ORDER BY last_used_at ASC",
-        )?;
-        let rows: Vec<(String, String, u64)> = stmt
-            .query_map(params![pending], |row| {
+            params![pending],
+            |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
                     row.get::<_, i64>(2)?.max(0) as u64,
                 ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(_, filename, _)| !outgoing_files.contains(filename))
-            .collect();
+            },
+        )?;
         for (hash, filename, size) in rows {
+            if outgoing_files.contains(&filename) {
+                continue;
+            }
             if quota.is_some_and(|limit| total <= limit) {
                 break;
             }
@@ -524,14 +533,7 @@ impl Storage {
     }
 
     pub fn clear_missing_attachment_paths(&self) -> Result<(), StorageError> {
-        let rows: Vec<(String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, attachment_path FROM messages WHERE attachment_path IS NOT NULL",
-            )?;
-            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.collect::<Result<_, _>>()?
-        };
-        for (id, path) in rows {
+        for (id, path) in self.attachment_paths()? {
             if !Path::new(&path).exists() {
                 self.conn.execute(
                     "UPDATE messages SET attachment_path = NULL WHERE id = ?1",

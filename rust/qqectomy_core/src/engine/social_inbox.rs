@@ -142,23 +142,17 @@ pub(super) fn handle_social_control(
                         display_name.trim().to_string()
                     };
                     let conv = Conversation {
-                        id: conv_id.clone(),
-                        kind: ConversationKind::Direct,
-                        title,
                         peer_pubkey: Some(sender_pk.to_string()),
                         peer_email: email_claim,
-                        members: vec![],
                         last_message: "请求添加你为好友".to_string(),
                         last_time: ts.max(now),
                         unread_count: 1,
-                        preferred_route: RoutePreference::Auto,
-                        request_state: "pending_in".to_string(),
-                        group_owner: None,
-                        group_version: 1,
-                        left_or_removed: false,
-                        muted: false,
-                        avatar_sha256: None,
-                        avatar_path: None,
+                        ..Conversation::empty(
+                            conv_id.clone(),
+                            ConversationKind::Direct,
+                            title,
+                            "pending_in".to_string(),
+                        )
                     };
                     let _ = st.upsert_conversation(&conv);
                     EchoEngine::push_event(
@@ -480,23 +474,18 @@ pub(super) fn handle_social_control(
                     return;
                 }
                 let mut invited = Conversation {
-                    id: conv_id,
-                    kind: ConversationKind::Group,
-                    title,
-                    peer_pubkey: None,
-                    peer_email: None,
                     members,
                     last_message: "邀请你加入加密小群".to_string(),
                     last_time: ts.max(now),
                     unread_count: 1,
-                    preferred_route: RoutePreference::Auto,
-                    request_state: "pending_in".to_string(),
                     group_owner: Some(owner_pubkey),
                     group_version: version,
-                    left_or_removed: false,
-                    muted: false,
-                    avatar_sha256: None,
-                    avatar_path: None,
+                    ..Conversation::empty(
+                        conv_id,
+                        ConversationKind::Group,
+                        title,
+                        "pending_in".to_string(),
+                    )
                 };
                 let _ = EchoEngine::apply_group_avatar(
                     &st,

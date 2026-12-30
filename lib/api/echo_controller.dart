@@ -25,6 +25,9 @@ part 'controller_media.dart';
 /// 内存中每个会话最多保留的消息条数，严格防止长时间聊天内存膨胀。
 const int kMaxInMemoryMessagesPerChat = 200;
 
+List<T> _decodeRows<T>(List<dynamic> rows, T Function(CoreArgs) decode) =>
+    rows.map((row) => decode(row as CoreArgs)).toList(growable: false);
+
 int compareMessages(EchoMessage a, EchoMessage b) {
   final ts = a.createdAt.compareTo(b.createdAt);
   return ts != 0 ? ts : a.id.compareTo(b.id);
@@ -242,9 +245,7 @@ class EchoController extends _EchoState
         generation != _openGeneration) {
       return false;
     }
-    final loaded = raw
-        .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    final loaded = _decodeRows(raw, EchoMessage.fromJson);
     // 仅合并查询期间的新消息和状态变化，避免把前一页历史带回最新窗口。
     final current = messagesOf(conversationId);
     final changes = <EchoMessage>[];
@@ -372,9 +373,7 @@ class EchoController extends _EchoState
   Future<bool> loadOlderMessages(String conversationId) async {
     final account = _accountGeneration;
     final generation = _openGeneration;
-    final cur = List<EchoMessage>.from(
-      _messages[conversationId] ?? const <EchoMessage>[],
-    );
+    final cur = messagesOf(conversationId);
     if (cur.isEmpty) return false;
     final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
       'conversation_id': conversationId,
@@ -384,12 +383,9 @@ class EchoController extends _EchoState
     })) as List<dynamic>;
     if (_disposed || _accountGeneration != account) return false;
     if (generation != _openGeneration) return true;
-    final older = raw
-        .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    final older = _decodeRows(raw, EchoMessage.fromJson);
     if (older.isEmpty) return false;
-    final latest = _messages[conversationId] ?? const <EchoMessage>[];
-    final merged = mergeMessages(older, latest);
+    final merged = mergeMessages(older, messagesOf(conversationId));
     final capped = merged.length > kMaxInMemoryMessagesPerChat
         ? merged.sublist(0, kMaxInMemoryMessagesPerChat)
         : merged;
@@ -629,9 +625,7 @@ class EchoController extends _EchoState
       'query': query,
       'limit': 40,
     })) as List<dynamic>;
-    return raw
-        .map((e) => EchoMessage.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    return _decodeRows(raw, EchoMessage.fromJson);
   }
 
   Future<void> setDisplayName(String name) =>
@@ -704,6 +698,7 @@ class EchoController extends _EchoState
   @override
   void dispose() {
     _disposed = true;
+    _stickerRefresh?.cancel();
     _avatarRetry?.cancel();
     _pollTimer?.cancel();
     _recorder?.dispose();

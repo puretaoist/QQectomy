@@ -1,7 +1,12 @@
 part of 'echo_controller.dart';
 
 mixin _EchoAccounts on _EchoMedia {
-  Future<void> _reloadAccount() async {
+  Future<void> _reloadAccount({bool resetSession = true}) async {
+    if (!resetSession) {
+      await _reloadCoreState();
+      if (!_disposed) notifyListeners();
+      return;
+    }
     final generation = ++_accountGeneration;
     _resumeTask = null;
     _conversationSyncPending = false;
@@ -13,6 +18,8 @@ mixin _EchoAccounts on _EchoMedia {
     _profileRefresh.clear();
     _avatarRetry?.cancel();
     _avatarAttempts.clear();
+    _stickerRefresh?.cancel();
+    stickers = const <EchoStickerItem>[];
     _messages.clear();
     _transfers.clear();
     if (isRecordingVoice) {
@@ -58,12 +65,7 @@ mixin _EchoAccounts on _EchoMedia {
         'local_note': localNote.trim(),
       'switch_immediately': switchImmediately,
     });
-    if (switchImmediately) {
-      await _reloadAccount();
-    } else {
-      await _reloadCoreState();
-      if (!_disposed) notifyListeners();
-    }
+    await _reloadAccount(resetSession: switchImmediately);
   }
 
   Future<void> switchAccount(String pubkeyHex) async {
@@ -88,12 +90,7 @@ mixin _EchoAccounts on _EchoMedia {
       'pubkey_hex': pubkeyHex,
       'confirm_npub_prefix': confirmNpubPrefix,
     });
-    if (deletingActive) {
-      await _reloadAccount();
-    } else {
-      await _reloadCoreState();
-      if (!_disposed) notifyListeners();
-    }
+    await _reloadAccount(resetSession: deletingActive);
   }
 
   Future<void> setAppLockPin(String pin) async {
@@ -161,12 +158,7 @@ mixin _EchoAccounts on _EchoMedia {
       'overwrite_existing': overwriteExisting,
       'switch_immediately': switchImmediately,
     });
-    if (switchImmediately || overwriteExisting) {
-      await _reloadAccount();
-    } else {
-      await _reloadCoreState();
-      if (!_disposed) notifyListeners();
-    }
+    await _reloadAccount(resetSession: switchImmediately || overwriteExisting);
   }
 
   Future<String?> pickBackupFilePath() async {

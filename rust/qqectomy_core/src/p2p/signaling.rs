@@ -401,7 +401,13 @@ impl P2pActor {
         timeout: Duration,
         reply: oneshot::Sender<Result<(), P2pError>>,
     ) {
-        if let Some(sess) = self.sessions_by_peer.get(&peer_pubkey) {
+        if let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) {
+            if !sess.connected && sess.last_activity.elapsed() < sess.connect_timeout {
+                sess.connect_timeout = sess.connect_timeout.max(timeout);
+                sess.connect_waiters.retain(|w| !w.is_closed());
+                sess.connect_waiters.push(reply);
+                return;
+            }
             if sess.connected && sess.last_activity.elapsed() < Duration::from_secs(P2P_IDLE_SECS) {
                 let _ = reply.send(Ok(()));
                 return;
@@ -426,7 +432,8 @@ impl P2pActor {
     }
 
     pub(super) async fn on_signal(&mut self, from_pubkey: String, env: P2pSignalEnvelope) {
-        if env.v != P2P_PROTOCOL_VERSION {
+        let now = now_unix_secs();
+        if env.v != P2P_PROTOCOL_VERSION || env.ts.abs_diff(now) > 60 {
             return;
         }
         let Some(sid) = parse_session_id_hex(&env.session_id) else {
@@ -441,11 +448,27 @@ impl P2pActor {
 
         match env.kind {
             SignalKind::Offer => {
-                // 同一 session_id 重复 Offer 直接忽略；若对端发来新 session_id 的 Offer，
-                // 只有在双方同时握手中（!connected）才按公钥字典序破局；
+                // 同一轮握手不重复生成密钥，历史信令不能覆盖更新的会话。
+                self.recent_offers
+                    .retain(|(_, _, ts)| ts.abs_diff(now) <= 60);
+                if self
+                    .recent_offers
+                    .iter()
+                    .any(|(peer, seen, ts)| peer == &from_pubkey && (*seen == sid || *ts > env.ts))
+                {
+                    return;
+                }
+                if self.recent_offers.len() >= 512 {
+                    self.recent_offers.pop_front();
+                }
+                self.recent_offers
+                    .push_back((from_pubkey.clone(), sid, env.ts));
                 // 若本地仅残留旧已连会话（对端已断线重连或切网），必须接受新 Offer 替换旧会话。
                 if let Some(existing) = self.sessions_by_peer.get(&from_pubkey) {
-                    if existing.session_id == sid && existing.connected {
+                    if existing.session_id == sid
+                        || (existing.connected
+                            && env.ts < existing.last_seen_unix.saturating_sub(5))
+                    {
                         return;
                     }
                     if !existing.connected
@@ -476,6 +499,7 @@ impl P2pActor {
                 }
                 self.sessions_by_peer.insert(from_pubkey.clone(), sess);
                 self.peer_by_session.insert(sid, from_pubkey.clone());
+                self.publish_status();
                 let _ = self.outbound_signal_tx.send(OutboundSignal {
                     peer_pubkey: from_pubkey.clone(),
                     envelope: answer,
@@ -492,7 +516,9 @@ impl P2pActor {
                     if sess.session_id == sid {
                         matched = true;
                         // 收到 Answer / Trickle Candidates 后重置握手计时，避免 Nostr 传输延迟吃掉 UDP 打洞窗口
-                        sess.last_activity = Instant::now();
+                        if !sess.connected {
+                            sess.last_activity = Instant::now();
+                        }
                         if env.nat_type.is_some() {
                             sess.peer_nat_type = env.nat_type;
                         }
@@ -695,11 +721,32 @@ impl P2pActor {
         msg: P2pChatText,
         reply: oneshot::Sender<Result<(), P2pError>>,
     ) {
+        if reply.is_closed() {
+            return;
+        }
+        if self.pending_text_acks.len() >= 512 {
+            let _ = reply.send(Err(P2pError::Io("P2P 文字队列已满".to_owned())));
+            return;
+        }
+        // 社交控制包可能有副作用，仍由原控制通道负责降级。
+        let retries = if msg.body.starts_with(crate::social::SOCIAL_CTRL_PREFIX) {
+            TEXT_RETRY_MS.len()
+        } else {
+            0
+        };
         let mid = msg.message_id.clone();
-        let frame = ControlFrame::ChatText(msg);
+        let frame = ControlFrame::ChatText(msg.clone());
         match self.send_control_frame(&peer_pubkey, &frame).await {
             Ok(()) => {
-                self.pending_text_acks.insert((peer_pubkey, mid), reply);
+                self.pending_text_acks.insert(
+                    (peer_pubkey, mid),
+                    PendingText {
+                        msg,
+                        reply,
+                        started: Instant::now(),
+                        retries,
+                    },
+                );
             }
             Err(e) => {
                 let _ = reply.send(Err(e));

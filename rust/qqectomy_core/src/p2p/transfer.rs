@@ -60,7 +60,7 @@ pub(super) struct OutgoingTransfer {
     pub(super) last_rx: Instant,
     pub(super) done_retries: u8,
     pub(super) done_sent: bool,
-    pub(super) done_tx: Option<oneshot::Sender<Result<(), P2pError>>>,
+    done_tx: oneshot::Sender<Result<(), P2pError>>,
 }
 
 impl OutgoingTransfer {
@@ -236,6 +236,18 @@ impl IncomingTransfer {
     }
 }
 
+pub(super) fn verification_result(ok: bool, error: Option<&str>) -> Result<(), P2pError> {
+    if ok {
+        return Ok(());
+    }
+    let msg = error.unwrap_or("对端校验失败");
+    if msg.contains("写入") || msg.contains("落盘") {
+        Err(P2pError::Io(msg.to_owned()))
+    } else {
+        Err(P2pError::HashMismatch(msg.to_owned()))
+    }
+}
+
 impl P2pActor {
     pub(super) fn emit_progress(
         &self,
@@ -286,20 +298,35 @@ impl P2pActor {
             .await;
     }
 
-    pub(super) fn fail_outgoing_transfers(&mut self, failed: Vec<(String, String)>, timeout_ms: u64) {
+    fn finish_outgoing(
+        &self,
+        out: OutgoingTransfer,
+        result: Result<(), P2pError>,
+        error: Option<String>,
+    ) {
+        let (bytes, status) = match &result {
+            Ok(()) => (out.offer.descriptor.size, "completed"),
+            Err(P2pError::Cancelled) => (out.acked_offset, "cancelled"),
+            Err(_) => (out.acked_offset, "failed"),
+        };
+        self.emit_progress(&out.offer, &out.peer_pubkey, bytes, true, status, error);
+        let _ = out.done_tx.send(result);
+    }
+
+    pub(super) fn fail_outgoing_transfers(
+        &mut self,
+        failed: Vec<(String, String)>,
+        timeout_ms: u64,
+    ) {
         for (tid, reason) in failed {
-            if let Some(mut out) = self.outgoing_transfers.remove(&tid) {
-                self.emit_progress(
-                    &out.offer,
-                    &out.peer_pubkey,
-                    out.acked_offset,
-                    true,
-                    "failed",
-                    Some(reason),
-                );
-                if let Some(tx) = out.done_tx.take() {
-                    let _ = tx.send(Err(P2pError::Timeout(timeout_ms)));
-                }
+            if let Some(out) = self.outgoing_transfers.remove(&tid) {
+                let timeout_ms = if out.accepted {
+                    timeout_ms
+                } else {
+                    self.expire_silent_peer(&out.peer_pubkey, out.started_at);
+                    out.connect_timeout.as_millis() as u64
+                };
+                self.finish_outgoing(out, Err(P2pError::Timeout(timeout_ms)), Some(reason));
             }
         }
     }
@@ -360,7 +387,7 @@ impl P2pActor {
                 last_rx: now,
                 done_retries: 0,
                 done_sent: false,
-                done_tx: Some(reply),
+                done_tx: reply,
             },
         );
         self.emit_progress(&offer, &peer_pubkey, 0, true, "in_progress", None);
@@ -393,42 +420,31 @@ impl P2pActor {
         self.cancel_transfer_inner(transfer_id, true).await;
     }
 
+    pub(super) fn take_incoming(&mut self, id: &str) -> Option<IncomingTransfer> {
+        let inc = self.incoming_transfers.remove(id)?;
+        self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
+        Some(inc)
+    }
+
+    async fn send_cancel(&mut self, peer: &str, id: &str, reason: &str) {
+        let frame = ControlFrame::FileCancel {
+            transfer_id: id.to_owned(),
+            reason: reason.to_owned(),
+        };
+        let _ = self.send_control_frame(peer, &frame).await;
+    }
+
     pub(super) async fn cancel_transfer_inner(&mut self, transfer_id: &str, notify_peer: bool) {
-        if let Some(mut out) = self.outgoing_transfers.remove(transfer_id) {
+        if let Some(out) = self.outgoing_transfers.remove(transfer_id) {
             if notify_peer {
-                let _ = self
-                    .send_control_frame(
-                        &out.peer_pubkey,
-                        &ControlFrame::FileCancel {
-                            transfer_id: transfer_id.to_string(),
-                            reason: "发送方取消".to_string(),
-                        },
-                    )
+                self.send_cancel(&out.peer_pubkey, transfer_id, "发送方取消")
                     .await;
             }
-            self.emit_progress(
-                &out.offer,
-                &out.peer_pubkey,
-                out.acked_offset,
-                true,
-                "cancelled",
-                Some("已取消".to_string()),
-            );
-            if let Some(tx) = out.done_tx.take() {
-                let _ = tx.send(Err(P2pError::Cancelled));
-            }
+            self.finish_outgoing(out, Err(P2pError::Cancelled), Some("已取消".to_string()));
         }
-        if let Some(inc) = self.incoming_transfers.remove(transfer_id) {
-            self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
+        if let Some(inc) = self.take_incoming(transfer_id) {
             if notify_peer {
-                let _ = self
-                    .send_control_frame(
-                        &inc.peer_pubkey,
-                        &ControlFrame::FileCancel {
-                            transfer_id: transfer_id.to_string(),
-                            reason: "接收方取消".to_string(),
-                        },
-                    )
+                self.send_cancel(&inc.peer_pubkey, transfer_id, "接收方取消")
                     .await;
             }
             self.emit_progress(
@@ -486,7 +502,7 @@ impl P2pActor {
                     .pending_text_acks
                     .remove(&(peer_pubkey.to_string(), message_id))
                 {
-                    let _ = tx.send(Ok(()));
+                    let _ = tx.reply.send(Ok(()));
                 }
             }
             ControlFrame::FileOffer(offer) => {
@@ -537,34 +553,9 @@ impl P2pActor {
                 if !owns {
                     return;
                 }
-                if let Some(mut out) = self.outgoing_transfers.remove(&transfer_id) {
-                    let status = if ok { "completed" } else { "failed" };
-                    let transferred = if ok {
-                        out.offer.descriptor.size
-                    } else {
-                        out.acked_offset
-                    };
-                    self.emit_progress(
-                        &out.offer,
-                        &out.peer_pubkey,
-                        transferred,
-                        true,
-                        status,
-                        error.clone(),
-                    );
-                    if let Some(tx) = out.done_tx.take() {
-                        if ok {
-                            let _ = tx.send(Ok(()));
-                        } else {
-                            let msg = error.unwrap_or_else(|| "对端校验失败".to_string());
-                            let err = if msg.contains("写入") || msg.contains("落盘") {
-                                P2pError::Io(msg)
-                            } else {
-                                P2pError::HashMismatch(msg)
-                            };
-                            let _ = tx.send(Err(err));
-                        }
-                    }
+                if let Some(out) = self.outgoing_transfers.remove(&transfer_id) {
+                    let result = verification_result(ok, error.as_deref());
+                    self.finish_outgoing(out, result, error);
                 }
             }
             ControlFrame::FileCancel { transfer_id, .. } => {
@@ -595,6 +586,24 @@ impl P2pActor {
         }
     }
 
+    async fn send_file_accept(&mut self, peer: &str, transfer_id: String, resume_offset: u64) {
+        let frame = ControlFrame::FileAccept {
+            transfer_id,
+            resume_offset,
+        };
+        let _ = self.send_control_frame(peer, &frame).await;
+    }
+
+    fn emit_received(&self, peer: &str, offer: P2pFileOffer, stored_file_name: String) {
+        let _ = self.incoming_tx.send(P2pIncomingEvent::FileReceived {
+            account_pubkey: self.keys.pubkey_hex(),
+            peer_pubkey: peer.to_owned(),
+            offer,
+            final_path: self.media_dir.join(&stored_file_name),
+            stored_file_name,
+        });
+    }
+
     pub(super) async fn on_file_offer(&mut self, peer_pubkey: &str, offer: P2pFileOffer) {
         let sha = offer.descriptor.sha256.clone();
         // 严格校验 sha256 为 64 位小写 hex 及文件体积上限，防止 `../` 路径穿越与磁盘耗尽
@@ -609,20 +618,11 @@ impl P2pActor {
         let final_path = self.media_dir.join(&stored_name);
 
         // 1. 本地已存在完全一致的校验文件 → 秒传跳过，不重复传输也不重复写盘
-        if final_path.exists() {
-            if let Ok(actual) = compute_file_sha256(&final_path) {
-                if actual == sha {
-                    let _ = self.incoming_tx.send(P2pIncomingEvent::FileReceived {
-                        account_pubkey: self.keys.pubkey_hex(),
-                        peer_pubkey: peer_pubkey.to_string(),
-                        offer: offer.clone(),
-                        final_path,
-                        stored_file_name: stored_name,
-                    });
-                    self.send_file_verified(peer_pubkey, &tid, true, None).await;
-                    return;
-                }
-            }
+        if final_path.exists() && compute_file_sha256(&final_path).is_ok_and(|actual| actual == sha)
+        {
+            self.emit_received(peer_pubkey, offer, stored_name);
+            self.send_file_verified(peer_pubkey, &tid, true, None).await;
+            return;
         }
 
         // 2. 并发同哈希请求去重（同一 transfer_id 重发 Offer 允许重回 Accept）
@@ -632,15 +632,7 @@ impl P2pActor {
             }
             existing.last_activity = Instant::now();
             let off = existing.received_offset;
-            let _ = self
-                .send_control_frame(
-                    peer_pubkey,
-                    &ControlFrame::FileAccept {
-                        transfer_id: tid,
-                        resume_offset: off,
-                    },
-                )
-                .await;
+            self.send_file_accept(peer_pubkey, tid, off).await;
             return;
         }
         if self.in_flight_hashes.contains(&sha) || self.incoming_transfers.len() >= 8 {
@@ -666,13 +658,13 @@ impl P2pActor {
             return;
         }
 
-        self.in_flight_hashes.insert(sha.clone());
+        self.in_flight_hashes.insert(sha);
         let now = Instant::now();
         self.incoming_transfers.insert(
             tid.clone(),
             IncomingTransfer {
                 peer_pubkey: peer_pubkey.to_string(),
-                offer: offer.clone(),
+                offer,
                 part_path,
                 writer: BufWriter::with_capacity(P2P_WRITE_BUF_BYTES, file),
                 hasher: (resume_offset == 0).then(Sha256::new),
@@ -687,15 +679,7 @@ impl P2pActor {
                 last_activity: now,
             },
         );
-        let _ = self
-            .send_control_frame(
-                peer_pubkey,
-                &ControlFrame::FileAccept {
-                    transfer_id: tid,
-                    resume_offset,
-                },
-            )
-            .await;
+        self.send_file_accept(peer_pubkey, tid, resume_offset).await;
     }
 
     pub(super) async fn on_file_chunk(
@@ -755,17 +739,13 @@ impl P2pActor {
             }
         }
         if let Some(err_msg) = write_error {
-            if let Some(inc) = self.incoming_transfers.remove(transfer_id) {
-                self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
-                let part_path = inc.part_path.clone();
-                let offer = inc.offer.clone();
-                let received = inc.received_offset;
+            if let Some(inc) = self.take_incoming(transfer_id) {
                 drop(inc.writer);
-                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&inc.part_path);
                 self.emit_progress(
-                    &offer,
+                    &inc.offer,
                     peer_pubkey,
-                    received,
+                    inc.received_offset,
                     false,
                     "failed",
                     Some(format!("本地写入失败: {err_msg}")),
@@ -812,7 +792,7 @@ impl P2pActor {
         {
             return;
         }
-        let Some(mut inc) = self.incoming_transfers.remove(transfer_id) else {
+        let Some(mut inc) = self.take_incoming(transfer_id) else {
             return;
         };
         let flushed = inc.writer.flush();
@@ -822,13 +802,12 @@ impl P2pActor {
             None
         };
         drop(inc.writer);
-        self.in_flight_hashes.remove(&inc.offer.descriptor.sha256);
 
         let verify_res = flushed.and_then(|_| match streamed_hash {
             Some(h) => Ok(h),
             None => compute_file_sha256(&inc.part_path),
         });
-        match verify_res {
+        let (local_error, peer_error) = match verify_res {
             Ok(actual) if actual == expected_sha && actual == inc.offer.descriptor.sha256 => {
                 let stored_name = safe_media_filename(&actual, &inc.offer.descriptor.file_name);
                 let final_path = self.media_dir.join(&stored_name);
@@ -842,13 +821,7 @@ impl P2pActor {
                         sha: actual,
                         at: Instant::now(),
                     });
-                    let _ = self.incoming_tx.send(P2pIncomingEvent::FileReceived {
-                        account_pubkey: self.keys.pubkey_hex(),
-                        peer_pubkey: peer_pubkey.to_string(),
-                        offer: inc.offer.clone(),
-                        final_path,
-                        stored_file_name: stored_name,
-                    });
+                    self.emit_received(peer_pubkey, inc.offer.clone(), stored_name);
                     self.emit_progress(
                         &inc.offer,
                         peer_pubkey,
@@ -859,44 +832,23 @@ impl P2pActor {
                     );
                     self.send_file_verified(peer_pubkey, transfer_id, true, None)
                         .await;
-                } else {
-                    let _ = fs::remove_file(&inc.part_path);
-                    self.emit_progress(
-                        &inc.offer,
-                        peer_pubkey,
-                        inc.received_offset,
-                        false,
-                        "failed",
-                        Some("文件原子落盘失败".to_string()),
-                    );
-                    self.send_file_verified(
-                        peer_pubkey,
-                        transfer_id,
-                        false,
-                        Some("文件原子落盘失败".to_string()),
-                    )
-                    .await;
+                    return;
                 }
+                ("文件原子落盘失败", "文件原子落盘失败")
             }
-            _ => {
-                let _ = fs::remove_file(&inc.part_path);
-                self.emit_progress(
-                    &inc.offer,
-                    peer_pubkey,
-                    inc.received_offset,
-                    false,
-                    "failed",
-                    Some("SHA-256 校验失败，已清理损坏临时文件".to_string()),
-                );
-                self.send_file_verified(
-                    peer_pubkey,
-                    transfer_id,
-                    false,
-                    Some("SHA-256 校验失败".to_string()),
-                )
-                .await;
-            }
-        }
+            _ => ("SHA-256 校验失败，已清理损坏临时文件", "SHA-256 校验失败"),
+        };
+        let _ = fs::remove_file(&inc.part_path);
+        self.emit_progress(
+            &inc.offer,
+            peer_pubkey,
+            inc.received_offset,
+            false,
+            "failed",
+            Some(local_error.to_owned()),
+        );
+        self.send_file_verified(peer_pubkey, transfer_id, false, Some(peer_error.to_owned()))
+            .await;
     }
 
     pub(super) async fn on_file_ack(

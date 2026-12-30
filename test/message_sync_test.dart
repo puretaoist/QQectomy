@@ -27,6 +27,68 @@ Map<String, dynamic> _msg(
     };
 
 void main() {
+  testWidgets('收贴纸不阻塞消息显示，面板打开才合并刷新收藏', (tester) async {
+    final client = ChatFixture();
+    const cid = 'dm:alice';
+    client.conversations.add({'id': cid, 'title': 'Alice'});
+    var calls = 0;
+    client.handlers[Cmd.listStickers] = (_) {
+      calls++;
+      return <dynamic>[];
+    };
+    final controller = EchoController(client);
+    await controller.bootstrap('/tmp/sticker-events');
+    void incoming(String id) {
+      client.events.add({
+        'type': 'new_message',
+        'message': {
+          ..._msg(id, cid, 1, ''),
+          'attachment_name': 'sticker_${'a' * 64}.webp',
+          'attachment_path': 'fixture.webp',
+        },
+      });
+    }
+
+    incoming('a');
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(controller.messagesOf(cid).single.id, 'a');
+    expect(calls, 0);
+    controller.attachStickerPanel();
+    await tester.pump();
+    expect(calls, 1);
+    incoming('c');
+    incoming('b');
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(controller.messagesOf(cid).map((m) => m.id), ['a', 'b', 'c']);
+    expect(calls, 1);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(calls, 2);
+    controller.detachStickerPanel();
+    controller.dispose();
+  });
+
+  testWidgets('导入非活动账号保留消息窗口，覆盖备份时清空窗口', (tester) async {
+    const cid = 'dm:alice';
+    final client = ChatFixture();
+    client.conversations.add({'id': cid, 'title': 'Alice'});
+    client.messages.add(_msg('one', cid, 1, '你好'));
+    client.handlers[Cmd.importAccount] = (_) => {'ok': true};
+    client.handlers[Cmd.importAccountBackup] = (_) => {'ok': true};
+    final controller = EchoController(client);
+    await controller.bootstrap('/tmp/import');
+    await controller.openConversation(cid);
+    await controller.importAccount(nsec: 'fixture', switchImmediately: false);
+    expect(controller.messagesOf(cid).single.id, 'one');
+    await controller.importAccountBackup(
+      filePath: 'fixture',
+      passphrase: 'fixture',
+      switchImmediately: false,
+      overwriteExisting: true,
+    );
+    expect(controller.messagesOf(cid), isEmpty);
+    controller.dispose();
+  });
+
   testWidgets('切换账号后忽略上一账号的在途列表查询', (tester) async {
     final client = ChatFixture();
     final controller = EchoController(client);

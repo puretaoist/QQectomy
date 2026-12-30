@@ -15,6 +15,7 @@ import 'package:qqectomy/ui/widgets/conversation_row.dart';
 import 'package:qqectomy/ui/widgets/main_tab_bar.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
 import 'package:qqectomy/ui/widgets/message_requests_banner.dart';
+import 'package:qqectomy/ui/widgets/telegram_list_item.dart';
 import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
 
 import 'chat_fixture.dart';
@@ -40,6 +41,49 @@ Future<EchoController> _mountHome(
 }
 
 void main() {
+  testWidgets('通用弹窗保留取消、禁用与危险操作确认', (tester) async {
+    bool? result;
+    var enabled = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                result = await showDialog<bool>(
+                  context: context,
+                  builder: (dialog) => AlertDialog(
+                    actions: tgDialogActions(
+                      dialog,
+                      '确认删除',
+                      enabled: enabled,
+                      danger: true,
+                    ),
+                  ),
+                );
+              },
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      ),
+    );
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('打开');
+    final confirm = tester.widget<FilledButton>(find.byType(FilledButton));
+    expect(confirm.onPressed, isNull);
+    await tap('取消');
+    expect(result, isFalse);
+    enabled = true;
+    await tap('打开');
+    await tap('确认删除');
+    expect(result, isTrue);
+  });
+
   testWidgets('首页先展示问号、排序和角标，迟到的旧快照和重复消息不回滚', (tester) async {
     final client = ChatFixture();
     final alice = <String, dynamic>{

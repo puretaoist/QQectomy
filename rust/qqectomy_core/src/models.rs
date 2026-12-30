@@ -14,9 +14,9 @@ pub enum TransportKind {
 pub enum ContentKind {
     /// 纯文本 / 控制消息：有现成 P2P 直连走 P2P，否则直接走 Nostr，绝不等待打洞超时。
     Text,
-    /// 小头像 / 缩略图 / 小附件（<= 28KB）：P2P -> Nostr 加密内嵌 -> Email。
+    /// 小附件可经 Nostr 内嵌或分片，大小上限见 SMALL_MEDIA_NOSTR_LIMIT_BYTES。
     SmallMedia,
-    /// 大图片 / 视频 / 普通文件（> 28KB）：P2P -> Email（Nostr 只传加密 manifest，不传文件本体）。
+    /// 超出小媒体上限的附件走 P2P 或邮箱，Nostr 只传加密清单。
     LargeFile,
 }
 
@@ -171,6 +171,36 @@ pub struct Conversation {
     pub avatar_sha256: Option<String>,
     #[serde(default)]
     pub avatar_path: Option<String>,
+}
+
+impl Conversation {
+    /// 仅用于新会话。请求状态由调用方根据来源和身份明确指定。
+    pub(crate) fn empty(
+        id: String,
+        kind: ConversationKind,
+        title: String,
+        request_state: String,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            title,
+            request_state,
+            peer_pubkey: None,
+            peer_email: None,
+            members: Vec::new(),
+            last_message: String::new(),
+            last_time: 0,
+            unread_count: 0,
+            preferred_route: RoutePreference::Auto,
+            group_owner: None,
+            group_version: default_group_version(),
+            left_or_removed: false,
+            muted: false,
+            avatar_sha256: None,
+            avatar_path: None,
+        }
+    }
 }
 
 /// 消息发送状态。
