@@ -1757,7 +1757,7 @@ mod tests {
 
     #[test]
     fn calc_hist_since_respects_overlap_and_max_lookback() {
-        let now = 3_000_000i64;
+        let now = 1_750_000_000i64;
         assert_eq!(
             calc_hist_since(now, None),
             now - NOSTR_HIST_DEFAULT_LOOKBACK_SECS
