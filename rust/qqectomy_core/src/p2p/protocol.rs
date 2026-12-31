@@ -14,10 +14,10 @@ pub const P2P_CHUNK_SIZE: usize = 1200 - 30 - 16 - 10;
 
 /// 默认慢启动阈值 / 标称窗口块数（动态 cwnd 可扩至 1024 块）。
 pub const P2P_WINDOW_CHUNKS: usize = 512;
-pub(super) const P2P_INITIAL_CWND: usize = 32;
+pub(super) const P2P_INITIAL_CWND: usize = 48;
 pub(super) const P2P_MIN_CWND: usize = 16;
 pub(super) const P2P_MAX_CWND: usize = 1024;
-pub(super) const P2P_MAX_BURST_PER_PUMP: usize = 64;
+pub(super) const P2P_MAX_BURST_PER_PUMP: usize = 32;
 pub(super) const P2P_READ_CACHE_BYTES: usize = 256 * 1024;
 pub(super) const P2P_WRITE_BUF_BYTES: usize = 256 * 1024;
 pub(super) const P2P_MAX_OOO_BYTES: usize = 2 * 1024 * 1024;
@@ -26,13 +26,14 @@ pub(super) const P2P_ACK_COALESCE_MS: u64 = 12;
 pub(super) const P2P_MAX_SACK_RANGES: usize = 16;
 pub(super) const P2P_PROGRESS_STEP_BYTES: u64 = 128 * 1024;
 pub(super) const P2P_PROGRESS_INTERVAL_MS: u64 = 100;
-pub(super) const P2P_FAST_TICK_MS: u64 = 10;
+pub(super) const P2P_FAST_TICK_MS: u64 = 5;
 pub(super) const P2P_TRANSFER_STALL_SECS: u64 = 10;
 pub(super) const P2P_MAX_CHUNK_RETRANSMITS: u8 = 12;
 
-pub const P2P_KEEPALIVE_SECS: u64 = 20;
-pub const P2P_STUN_KEEPALIVE_SECS: u64 = 25;
-pub const P2P_IDLE_SECS: u64 = 60;
+/// 适配国内运营商 CGNAT 15~20s UDP 映射超时：每 10s 保活、24s 无响应快速收敛，告别 60s 假连接黑洞。
+pub const P2P_KEEPALIVE_SECS: u64 = 10;
+pub const P2P_STUN_KEEPALIVE_SECS: u64 = 12;
+pub const P2P_IDLE_SECS: u64 = 24;
 pub const P2P_SIGNAL_PREFIX: &str = "\x1eQQECTOMY_P2P_V1:";
 pub const NOSTR_SMALL_MEDIA_PREFIX: &str = "\x1eQQECTOMY_MEDIA_V1:";
 pub const NOSTR_SMALL_MEDIA_CHUNK_PREFIX: &str = "\x1eQQECTOMY_MEDIA_CHUNK_V1:";

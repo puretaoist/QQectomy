@@ -16,7 +16,7 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -27,13 +27,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::{client_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
 
-/// 经国内零代理直连实测可达且支持 NIP-17/NIP-59 的低延迟默认公共中继（按实测延迟排序）。
+/// 经国内零代理直连实测可达且支持 NIP-17/NIP-59 的低延迟默认公共中继（按实测可用性与延迟排序）。
 pub const DEFAULT_RELAYS: &[&str] = &[
-    "wss://yabu.me",
-    "wss://nostr.compile-error.net",
-    "wss://relay.noderunners.network",
-    "wss://relay.nostr.wirednet.jp",
     "wss://nostr.lopp.social",
+    "wss://relay.noderunners.network",
+    "wss://yabu.me",
+    "wss://relay.nostr.wirednet.jp",
 ];
 
 #[derive(Debug, Error)]
@@ -334,6 +333,58 @@ fn is_bulk(events: &[NostrEvent]) -> bool {
     false
 }
 
+/// 跨中继短期去重缓存：过滤多中继并发推送的同一外层 `wrap.id`，避免 4~5 倍冗余入队与解密。
+struct SeenEventCache {
+    entries: HashMap<String, tokio::time::Instant>,
+}
+
+impl SeenEventCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(512),
+        }
+    }
+
+    fn mark_if_new(&mut self, id: &str, now: tokio::time::Instant) -> bool {
+        const TTL: Duration = Duration::from_secs(45);
+        if self
+            .entries
+            .get(id)
+            .is_some_and(|t| now.saturating_duration_since(*t) < TTL)
+        {
+            return false;
+        }
+        if self.entries.len() >= 4096 {
+            self.entries
+                .retain(|_, t| now.saturating_duration_since(*t) < TTL);
+        }
+        self.entries.insert(id.to_owned(), now);
+        true
+    }
+}
+
+/// 为大流量分片（bulk）按健康度与实测 RTT 选择最快的 2~3 个中继，减少上行放大与限流。
+fn select_bulk_relays(connected: &[RelayStatus]) -> Vec<String> {
+    let mut ranked: Vec<&RelayStatus> = connected.iter().collect();
+    ranked.sort_by(|a, b| {
+        a.last_error
+            .is_some()
+            .cmp(&b.last_error.is_some())
+            .then_with(|| a.rtt_ms.unwrap_or(5_000).cmp(&b.rtt_ms.unwrap_or(5_000)))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+    let limit = if ranked.len() >= 4 {
+        3
+    } else {
+        ranked.len().min(2)
+    };
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|r| r.url.clone())
+        .collect()
+}
+
 /// 多 Relay 异步连接池句柄。
 pub struct NostrPool {
     publish_tx: broadcast::Sender<Publication>,
@@ -345,34 +396,44 @@ pub struct NostrPool {
 }
 
 impl NostrPool {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         rt: &tokio::runtime::Handle,
         my_keys: EchoKeyPair,
         relays: Vec<RelayStatus>,
         proxy_url: Option<String>,
-        initial_sync_cursor: Option<i64>,
-        incoming_tx: mpsc::UnboundedSender<NostrEvent>,
+        relay_cursors: HashMap<String, i64>,
+        fallback_sync_cursor: Option<i64>,
+        incoming_live_tx: mpsc::UnboundedSender<NostrEvent>,
+        incoming_hist_tx: mpsc::UnboundedSender<NostrEvent>,
         on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
-        on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
+        on_sync_cursor: Arc<dyn Fn(&str, i64) + Send + Sync>,
     ) -> Self {
         let (publish_tx, _) = broadcast::channel::<Publication>(1024);
-        let (bulk_tx, _) = broadcast::channel::<Publication>(1024);
+        let (bulk_tx, _) = broadcast::channel::<Publication>(2048);
         let (stop_tx, _) = broadcast::channel::<()>(8);
         let statuses = Arc::new(Mutex::new(HashMap::new()));
+        let seen_incoming = Arc::new(Mutex::new(SeenEventCache::new()));
 
         for r in relays {
             statuses.lock().unwrap().insert(r.url.clone(), r.clone());
             if r.enabled {
+                let initial_cursor = relay_cursors
+                    .get(&r.url)
+                    .copied()
+                    .or(fallback_sync_cursor);
                 spawn_relay_worker(
                     rt,
                     r.url,
                     my_keys.clone(),
                     proxy_url.clone(),
-                    initial_sync_cursor,
+                    initial_cursor,
                     publish_tx.subscribe(),
                     bulk_tx.subscribe(),
                     stop_tx.subscribe(),
-                    incoming_tx.clone(),
+                    incoming_live_tx.clone(),
+                    incoming_hist_tx.clone(),
+                    seen_incoming.clone(),
                     statuses.clone(),
                     on_status.clone(),
                     on_sync_cursor.clone(),
@@ -406,14 +467,23 @@ impl NostrPool {
     }
 
     pub fn publish_events(&self, events: &[NostrEvent]) -> Result<(), NostrError> {
-        if self.connected_count() == 0 {
+        let connected: Vec<RelayStatus> = self
+            .statuses()
+            .into_iter()
+            .filter(|relay| relay.enabled && relay.connected)
+            .collect();
+        if connected.is_empty() {
             return Err(NostrError::NoConnectedRelay);
         }
-        let queue = if is_bulk(events) {
-            &self.bulk_tx
+        let bulk = is_bulk(events);
+        let target_relays = if bulk {
+            Some(Arc::new(
+                select_bulk_relays(&connected).into_iter().collect::<HashSet<_>>(),
+            ))
         } else {
-            &self.publish_tx
+            None
         };
+        let queue = if bulk { &self.bulk_tx } else { &self.publish_tx };
         for ev in events {
             let wire = serde_json::to_string(&json!(["EVENT", ev]))?;
             queue
@@ -421,6 +491,7 @@ impl NostrPool {
                     id: ev.id.clone(),
                     wire: wire.into(),
                     batch: None,
+                    target_relays: target_relays.clone(),
                 })
                 .map_err(|_| NostrError::NoConnectedRelay)?;
         }
@@ -432,15 +503,22 @@ impl NostrPool {
         events: &[NostrEvent],
         completion: Completion,
     ) -> Result<(), NostrError> {
-        let relays: Vec<String> = self
+        let connected: Vec<RelayStatus> = self
             .statuses()
             .into_iter()
             .filter(|relay| relay.enabled && relay.connected)
-            .map(|relay| relay.url)
             .collect();
-        if relays.is_empty() {
+        if connected.is_empty() {
             return Err(NostrError::NoConnectedRelay);
         }
+        let bulk = is_bulk(events);
+        let (relays, target_relays): (Vec<String>, Option<Arc<HashSet<String>>>) = if bulk {
+            let chosen = select_bulk_relays(&connected);
+            let set = Arc::new(chosen.iter().cloned().collect::<HashSet<_>>());
+            (chosen, Some(set))
+        } else {
+            (connected.into_iter().map(|r| r.url).collect(), None)
+        };
         let mut ids: Vec<String> = events
             .iter()
             .filter(|event| {
@@ -457,34 +535,40 @@ impl NostrPool {
         if ids.is_empty() {
             return Err(NostrError::NoConnectedRelay);
         }
-        let publications = events
-            .iter()
-            .map(|event| {
-                serde_json::to_string(&json!(["EVENT", event])).map(|wire| (event.id.clone(), wire))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let tracked_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        // 先排接收方事件、再排 self 同步副本，确保接收方投递永不被自同步副本排队拖慢
+        let mut tracked_pubs = Vec::with_capacity(events.len());
+        let mut self_pubs = Vec::new();
+        for event in events {
+            let wire = serde_json::to_string(&json!(["EVENT", event]))?;
+            if tracked_set.contains(event.id.as_str()) {
+                tracked_pubs.push((event.id.clone(), wire, true));
+            } else {
+                self_pubs.push((event.id.clone(), wire, false));
+            }
+        }
+        tracked_pubs.extend(self_pubs);
+
         let mut stop = self.stop_tx.subscribe();
         let batch = Arc::new(Batch::new(ids.clone(), &relays, completion));
         let pending = batch.clone();
+        // 大分片媒体按事件数动态放宽确认超时（30s ~ 90s），避免仍在节流发送中就被误判未确认
+        let batch_timeout = Duration::from_secs(30 + ((ids.len() as u64) / 4).min(60));
         self.runtime.spawn(async move {
             tokio::select! {
                 _ = pending.finished() => {},
                 _ = stop.recv() => pending.cancel("连接池已停止，消息投递未确认"),
-                _ = tokio::time::sleep(Duration::from_secs(30)) => pending.cancel("中继确认超时，消息可能已送达"),
+                _ = tokio::time::sleep(batch_timeout) => pending.cancel("中继确认超时，消息可能已送达"),
             }
         });
-        let queue = if is_bulk(events) {
-            &self.bulk_tx
-        } else {
-            &self.publish_tx
-        };
-        for (id, wire) in publications {
-            let tracked = ids.contains(&id);
+        let queue = if bulk { &self.bulk_tx } else { &self.publish_tx };
+        for (id, wire, tracked) in tracked_pubs {
             if queue
                 .send(Publication {
                     id,
                     wire: wire.into(),
                     batch: tracked.then(|| batch.clone()),
+                    target_relays: target_relays.clone(),
                 })
                 .is_err()
             {
@@ -500,25 +584,28 @@ impl NostrPool {
     }
 }
 
-const NOSTR_LIVE_OVERLAP_SECS: i64 = 172_800;
+/// NIP-59 外层随机回拨最多 48h，额外加 1h 容忍跨设备时钟偏差，防止慢时钟发送的消息被 `since` 漏滤。
+const NOSTR_LIVE_OVERLAP_SECS: i64 = 176_400;
 const NOSTR_LIVE_LIMIT: usize = 500;
 const NOSTR_HIST_DEFAULT_LOOKBACK_SECS: i64 = 7 * 86_400;
 const NOSTR_HIST_MAX_LOOKBACK_SECS: i64 = 30 * 86_400;
 const NOSTR_HIST_PAGE_LIMIT: usize = 500;
-const NOSTR_HIST_PAGINATE_MIN_EVENTS: usize = 100;
-const NOSTR_HIST_MAX_PAGES: usize = 5;
+const NOSTR_HIST_PAGINATE_MIN_EVENTS: usize = 40;
+const NOSTR_HIST_MAX_PAGES: usize = 12;
 
 /// 离线同步窗口与 EOSE 分页器：
-/// - 实时订阅 `echo_live` 覆盖最近 48h（兼容 NIP-59 随机时间戳偏移），上限 500 条；
-/// - 历史补拉 `echo_hist` 基于持久化游标向前回溯（含 48h 重叠窗口，最多回溯 30 天），
-///   当单页接近上限时按最老事件时间戳向前自动翻页（最多 5 页），避免连续多张分片表情包漏收。
+/// - 实时订阅 `echo_live` 覆盖最近 49h（兼容 NIP-59 随机时间戳偏移与时钟偏差），上限 500 条；
+/// - 历史补拉 `echo_hist` 延后到 `echo_live` EOSE 后启动，避免连接初期历史洪峰淹没实时消息与 OK 回执；
+/// - 单页达到翻页阈值时按最老事件时间戳向前自动翻页（最多 12 页），失败或截断时绝不虚假推进游标。
 #[derive(Debug, Clone)]
 struct SyncPaginator {
     live_since: i64,
     live_eose_seen: bool,
     live_init_events: usize,
     live_oldest_ts: Option<i64>,
+    hist_pending: bool,
     hist_active: bool,
+    hist_failed: bool,
     hist_since: i64,
     hist_until: i64,
     hist_pages_fetched: usize,
@@ -538,9 +625,9 @@ impl SyncPaginator {
         };
         let hist_since = raw_hist_since.min(live_since);
         let hist_until = live_since.saturating_add(3600).min(now);
-        let hist_active = need_initial_hist && hist_since < live_since;
+        let hist_pending = need_initial_hist && hist_since < live_since;
         Self {
-            // 短断线重连也要覆盖游标之前 48 小时，避免遗漏时间戳被随机回拨的消息。
+            // 短断线重连也要覆盖游标之前 49 小时，避免遗漏时间戳被随机回拨的消息。
             live_since: if need_initial_hist {
                 live_since
             } else {
@@ -549,7 +636,9 @@ impl SyncPaginator {
             live_eose_seen: false,
             live_init_events: 0,
             live_oldest_ts: None,
-            hist_active,
+            hist_pending,
+            hist_active: false,
+            hist_failed: false,
             hist_since,
             hist_until,
             hist_pages_fetched: 0,
@@ -560,12 +649,18 @@ impl SyncPaginator {
     }
 
     fn is_fully_synced(&self) -> bool {
-        self.live_eose_seen && !self.hist_active && self.pending_live_gap_until.is_none()
+        self.live_eose_seen
+            && !self.hist_active
+            && !self.hist_pending
+            && self.pending_live_gap_until.is_none()
+            && !self.hist_failed
     }
 
     fn on_hist_closed(&mut self) {
+        self.hist_pending = false;
         self.hist_active = false;
         self.pending_live_gap_until = None;
+        self.hist_failed = true;
     }
 
     fn live_req(&self, my_pubkey: &str) -> String {
@@ -618,23 +713,31 @@ impl SyncPaginator {
             return None;
         }
         self.live_eose_seen = true;
-        if self.live_init_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS
+        let live_gap_oldest = if self.live_init_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS
             && self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES
         {
-            if let Some(oldest) = self.live_oldest_ts {
-                if oldest > self.live_since {
-                    if self.hist_active {
-                        // 历史补拉尚在进行中，记下 48h 内截断缺口待历史完成后顺延补拉
-                        self.pending_live_gap_until = Some(oldest);
-                    } else {
-                        self.hist_active = true;
-                        self.hist_since = self.hist_since.min(self.live_since);
-                        self.hist_until = oldest;
-                        self.hist_page_events = 0;
-                        self.hist_oldest_ts = None;
-                        return Some(self.hist_req(my_pubkey));
-                    }
-                }
+            self.live_oldest_ts.filter(|&oldest| oldest > self.live_since)
+        } else {
+            None
+        };
+        if self.hist_pending {
+            self.hist_pending = false;
+            self.hist_active = true;
+            if let Some(oldest) = live_gap_oldest {
+                self.pending_live_gap_until = Some(oldest);
+            }
+            return Some(self.hist_req(my_pubkey));
+        }
+        if let Some(oldest) = live_gap_oldest {
+            if self.hist_active {
+                self.pending_live_gap_until = Some(oldest);
+            } else {
+                self.hist_active = true;
+                self.hist_since = self.hist_since.min(self.live_since);
+                self.hist_until = oldest;
+                self.hist_page_events = 0;
+                self.hist_oldest_ts = None;
+                return Some(self.hist_req(my_pubkey));
             }
         }
         None
@@ -645,21 +748,24 @@ impl SyncPaginator {
             return (Some(json!(["CLOSE", "echo_hist"]).to_string()), true);
         }
         self.hist_pages_fetched = self.hist_pages_fetched.saturating_add(1);
-        if self.hist_page_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS
-            && self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES
-        {
-            if let Some(oldest) = self.hist_oldest_ts {
-                let next_until = if oldest >= self.hist_until {
-                    self.hist_until.saturating_sub(1)
-                } else {
-                    oldest
-                };
-                if next_until > self.hist_since {
-                    self.hist_until = next_until;
-                    self.hist_page_events = 0;
-                    self.hist_oldest_ts = None;
-                    return (Some(self.hist_req(my_pubkey)), false);
+        if self.hist_page_events >= NOSTR_HIST_PAGINATE_MIN_EVENTS {
+            if self.hist_pages_fetched < NOSTR_HIST_MAX_PAGES {
+                if let Some(oldest) = self.hist_oldest_ts {
+                    let next_until = if oldest >= self.hist_until {
+                        self.hist_until.saturating_sub(1)
+                    } else {
+                        oldest
+                    };
+                    if next_until > self.hist_since {
+                        self.hist_until = next_until;
+                        self.hist_page_events = 0;
+                        self.hist_oldest_ts = None;
+                        return (Some(self.hist_req(my_pubkey)), false);
+                    }
                 }
+            } else {
+                // 触发翻页上限仍满页：标记未完全同步，防止游标跳过更早历史
+                self.hist_failed = true;
             }
         }
         if let Some(gap_until) = self.pending_live_gap_until.take() {
@@ -669,6 +775,8 @@ impl SyncPaginator {
                 self.hist_page_events = 0;
                 self.hist_oldest_ts = None;
                 return (Some(self.hist_req(my_pubkey)), false);
+            } else if gap_until > self.live_since {
+                self.hist_failed = true;
             }
         }
         self.hist_active = false;
@@ -686,10 +794,12 @@ fn spawn_relay_worker(
     mut publish_rx: broadcast::Receiver<Publication>,
     mut bulk_rx: broadcast::Receiver<Publication>,
     mut stop_rx: broadcast::Receiver<()>,
-    incoming_tx: mpsc::UnboundedSender<NostrEvent>,
+    incoming_live_tx: mpsc::UnboundedSender<NostrEvent>,
+    incoming_hist_tx: mpsc::UnboundedSender<NostrEvent>,
+    seen_incoming: Arc<Mutex<SeenEventCache>>,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync>,
-    on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync>,
+    on_sync_cursor: Arc<dyn Fn(&str, i64) + Send + Sync>,
 ) {
     let my_pubkey = my_keys.pubkey_hex();
     rt.spawn(async move {
@@ -713,26 +823,88 @@ fn spawn_relay_worker(
             match conn {
                 Ok(Ok(ws_stream)) => {
                     let handshake_rtt = dial_started.elapsed().as_millis().max(1) as u64;
-                    update_relay_status(&statuses, &url, true, None, Some(Some(handshake_rtt)), &on_status);
                     let (mut write, mut read) = ws_stream.split();
                     let connected_at = tokio::time::Instant::now();
                     let mut last_rx = connected_at;
                     let mut ping_sent_at: Option<tokio::time::Instant> = None;
+
+                    // 丢弃断线期间在广播队列中积压的已过期/已完结旧消息，同时保留第一条仍在途的新事件不丢包
+                    let mut pending_prio: Option<Publication> = None;
+                    loop {
+                        match publish_rx.try_recv() {
+                            Ok(ev) if ev.batch.as_ref().is_some_and(|b| b.is_finished()) => continue,
+                            Ok(ev) => {
+                                pending_prio = Some(ev);
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    let mut pending_bulk: Option<Publication> = None;
+                    loop {
+                        match bulk_rx.try_recv() {
+                            Ok(ev) if ev.batch.as_ref().is_some_and(|b| b.is_finished()) => continue,
+                            Ok(ev) => {
+                                pending_bulk = Some(ev);
+                                break;
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+
+                    let mut pending_auth_id: Option<String> = None;
+                    let mut auth_challenge_seen = false;
+                    let mut auth_completed = false;
+                    let mut auth_req_pending = false;
+                    let mut auth_deadline: Option<tokio::time::Instant> = None;
+
+                    // 短暂等待 200ms 检测中继是否立即推送 NIP-42 AUTH challenge，避免未认证先发 REQ 收到空 EOSE
+                    let early_auth = tokio::select! {
+                        _ = stop_rx.recv() => {
+                            let _ = write.close().await;
+                            update_relay_status(&statuses, &url, false, None, Some(None), &on_status);
+                            return;
+                        }
+                        res = tokio::time::timeout(Duration::from_millis(200), read.next()) => res,
+                    };
+                    let mut sub_ok = true;
+                    if let Ok(Some(Ok(WsMsg::Text(early_text)))) = early_auth {
+                        last_rx = tokio::time::Instant::now();
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&early_text) {
+                            if arr.len() >= 2 && arr[0] == "AUTH" {
+                                if let Some(challenge) = arr[1].as_str() {
+                                    auth_challenge_seen = true;
+                                    let tags = vec![
+                                        vec!["relay".to_string(), url.clone()],
+                                        vec!["challenge".to_string(), challenge.to_string()],
+                                    ];
+                                    if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
+                                        let auth_id = auth_ev.id.clone();
+                                        let auth_wire = json!(["AUTH", auth_ev]).to_string();
+                                        if send_ws_msg(&mut write, WsMsg::Text(auth_wire.into())).await {
+                                            pending_auth_id = Some(auth_id);
+                                            auth_deadline = Some(tokio::time::Instant::now() + RELAY_AUTH_TIMEOUT);
+                                        } else {
+                                            sub_ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if matches!(early_auth, Ok(Some(Err(_))) | Ok(None)) {
+                        sub_ok = false;
+                    }
 
                     let now_ts = now_unix_secs();
                     let need_hist = !did_initial_sync
                         || sync_cursor
                             .is_none_or(|c| now_ts.saturating_sub(c) > NOSTR_LIVE_OVERLAP_SECS);
                     let mut paginator = SyncPaginator::new(now_ts, sync_cursor, need_hist);
-                    let mut sub_ok = write
-                        .send(WsMsg::Text(paginator.live_req(&my_pubkey).into()))
-                        .await
-                        .is_ok();
-                    if sub_ok && paginator.hist_active {
-                        sub_ok = write
-                            .send(WsMsg::Text(paginator.hist_req(&my_pubkey).into()))
-                            .await
-                            .is_ok();
+                    // 仅在尚未触发首包 AUTH 时立即发送 REQ echo_live；若正在认证，等 AUTH OK 后再发 REQ
+                    if sub_ok && pending_auth_id.is_none() {
+                        sub_ok = send_ws_msg(&mut write, WsMsg::Text(paginator.live_req(&my_pubkey).into())).await;
                     }
                     if !sub_ok {
                         update_relay_status(
@@ -744,29 +916,43 @@ fn spawn_relay_worker(
                             &on_status,
                         );
                     } else {
+                        update_relay_status(&statuses, &url, true, None, Some(Some(handshake_rtt)), &on_status);
                         let mut disconnect = "连接断开".to_owned();
                         let mut last_notice = None;
-                        let mut pending_auth_id: Option<String> = None;
-                        let mut auth_req_pending = false;
-                        // 单中继独立节流状态：小批量即时直发，大分片（如 128 KiB / 43 片）按每批 8 条平滑限速，
-                        // 收到 rate-limited 时自适应加长间隔，收到正常 OK 时逐步恢复。
-                        let mut send_after = tokio::time::Instant::now();
-                        let mut burst = 0usize;
+                        // 仅对大流量分片（bulk_rx）做平滑节流，高优文字/控制帧（publish_rx）永不被分片限速卡住
+                        let mut bulk_send_after = tokio::time::Instant::now();
+                        let mut bulk_burst = 0usize;
                         let mut pace_extra_ms: u64 = 0;
-                        let mut retry_iv = tokio::time::interval(Duration::from_secs(1));
+                        let mut retry_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + Duration::from_secs(1),
+                            Duration::from_secs(1),
+                        );
                         retry_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let mut ping_iv = tokio::time::interval(RELAY_PING_INTERVAL);
+                        let mut ping_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + RELAY_PING_INTERVAL,
+                            RELAY_PING_INTERVAL,
+                        );
                         ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let mut health_iv = tokio::time::interval(RELAY_HEALTH_INTERVAL);
+                        let mut health_iv = tokio::time::interval_at(
+                            tokio::time::Instant::now() + RELAY_HEALTH_INTERVAL,
+                            RELAY_HEALTH_INTERVAL,
+                        );
                         health_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
+                            let auth_ready = pending_auth_id.is_none();
                             tokio::select! {
                                 _ = stop_rx.recv() => {
-                                    let _ = write.close().await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), write.close()).await;
                                     update_relay_status(&statuses, &url, false, None, Some(None), &on_status);
                                     return;
                                 }
                                 _ = health_iv.tick() => {
+                                    let now = tokio::time::Instant::now();
+                                    // 防止 NIP-42 AUTH 无响应或 CLOSED(auth-required) 后停留在永久“假在线哑巴连接”
+                                    if auth_deadline.is_some_and(|dl| now >= dl) {
+                                        disconnect = "中继认证超时".to_owned();
+                                        break;
+                                    }
                                     // 半开僵尸连接检测：无任何帧超 35s，或主动 Ping 超过 12s 无 Pong 即立刻断开重连
                                     if ping_sent_at.is_some_and(|t| t.elapsed() > RELAY_PONG_TIMEOUT) {
                                         disconnect = "中继心跳无响应".to_owned();
@@ -778,7 +964,8 @@ fn spawn_relay_worker(
                                     }
                                 }
                                 _ = ping_iv.tick() => {
-                                    if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                    if !send_ws_msg(&mut write, WsMsg::Ping(Vec::new().into())).await {
+                                        disconnect = "心跳写入超时".to_owned();
                                         break;
                                     }
                                     if ping_sent_at.is_none() {
@@ -789,7 +976,7 @@ fn spawn_relay_worker(
                                     let now = tokio::time::Instant::now();
                                     // 若有事件发出超过 5s 仍无 OK，立刻发一次主动 Ping 检测是否已是僵尸连接
                                     if ping_sent_at.is_none() && receipts.has_overdue_unacked(now, Duration::from_secs(5)) {
-                                        if write.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                        if !send_ws_msg(&mut write, WsMsg::Ping(Vec::new().into())).await {
                                             disconnect = "探活写入失败".to_owned();
                                             break;
                                         }
@@ -799,7 +986,7 @@ fn spawn_relay_worker(
                                     if expired > 0 {
                                         update_relay_status(&statuses, &url, true, Some(format!("{expired} 条事件重试后仍未收到回执")), None, &on_status);
                                     }
-                                    if !retries.is_empty() {
+                                    if !retries.is_empty() && auth_ready {
                                         let retry_wires: Vec<String> =
                                             retries.iter().map(|e| e.wire.to_string()).collect();
                                         if !feed_flush_texts(&mut write, retry_wires).await {
@@ -812,31 +999,18 @@ fn spawn_relay_worker(
                                         }
                                     }
                                 }
-                                pub_res = async {
-                                    // 限速只暂停下一批写入，仍可及时处理回执、收包、心跳和退出。
-                                    if send_after > tokio::time::Instant::now() {
-                                        tokio::time::sleep_until(send_after).await;
+                                prio_res = async {
+                                    if let Some(ev) = pending_prio.take() {
+                                        Ok(ev)
+                                    } else {
+                                        publish_rx.recv().await
                                     }
-                                    tokio::select! {
-                                        biased;
-                                        event = publish_rx.recv() => event,
-                                        event = bulk_rx.recv() => event,
-                                    }
-                                } => {
-                                    match pub_res {
+                                }, if auth_ready => {
+                                    match prio_res {
                                         Ok(first) => {
-                                            // 批量排空就绪事件（单批 ≤ 8 条），大流量分片时按中继独立节流防 rate-limited
                                             let mut batch = vec![first];
                                             while batch.len() < 8 {
-                                                let next = if batch.len() == 7 && !bulk_rx.is_empty() {
-                                                    bulk_rx.try_recv()
-                                                } else {
-                                                    match publish_rx.try_recv() {
-                                                        Err(broadcast::error::TryRecvError::Empty) => bulk_rx.try_recv(),
-                                                        other => other,
-                                                    }
-                                                };
-                                                match next {
+                                                match publish_rx.try_recv() {
                                                     Ok(next) => batch.push(next),
                                                     Err(broadcast::error::TryRecvError::Lagged(count)) => {
                                                         update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), None, &on_status);
@@ -845,31 +1019,88 @@ fn spawn_relay_worker(
                                                 }
                                             }
                                             let now = tokio::time::Instant::now();
-                                            if now.saturating_duration_since(send_after) >= Duration::from_millis(250) {
-                                                burst = 0;
-                                            }
-                                            burst += batch.len();
-                                            send_after = now;
-                                            if burst >= 8 {
-                                                send_after += Duration::from_millis(120 + pace_extra_ms);
-                                                burst = 0;
-                                            }
                                             let mut wires = Vec::with_capacity(batch.len());
                                             for event in batch {
+                                                if event.batch.as_ref().is_some_and(|b| b.is_finished()) {
+                                                    continue;
+                                                }
+                                                if event.target_relays.as_ref().is_some_and(|set| !set.contains(&url)) {
+                                                    continue;
+                                                }
                                                 let wire = event.wire.to_string();
                                                 if !receipts.track(event, now, &url) {
                                                     update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), None, &on_status);
+                                                    continue;
                                                 }
                                                 wires.push(wire);
                                             }
-                                            if !feed_flush_texts(&mut write, wires).await {
+                                            if !wires.is_empty() && !feed_flush_texts(&mut write, wires).await {
                                                 disconnect = "发布写入失败".to_owned();
                                                 break;
                                             }
                                         }
                                         Err(broadcast::error::RecvError::Lagged(count)) => {
                                             update_relay_status(&statuses, &url, true, Some(format!("发布队列积压，跳过 {count} 条事件")), None, &on_status);
-                                            // 慢消费者丢弃过期事件，后续新事件仍继续投递
+                                        }
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    }
+                                }
+                                bulk_res = async {
+                                    if bulk_send_after > tokio::time::Instant::now() {
+                                        tokio::time::sleep_until(bulk_send_after).await;
+                                    }
+                                    if let Some(ev) = pending_bulk.take() {
+                                        Ok(ev)
+                                    } else {
+                                        bulk_rx.recv().await
+                                    }
+                                }, if auth_ready => {
+                                    match bulk_res {
+                                        Ok(first) => {
+                                            let mut batch = vec![first];
+                                            while batch.len() < 8 {
+                                                match bulk_rx.try_recv() {
+                                                    Ok(next) => batch.push(next),
+                                                    Err(broadcast::error::TryRecvError::Lagged(count)) => {
+                                                        update_relay_status(&statuses, &url, true, Some(format!("分片队列积压，跳过 {count} 条事件")), None, &on_status);
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            let now = tokio::time::Instant::now();
+                                            let mut wires = Vec::with_capacity(batch.len());
+                                            for event in batch {
+                                                if event.batch.as_ref().is_some_and(|b| b.is_finished()) {
+                                                    continue;
+                                                }
+                                                if event.target_relays.as_ref().is_some_and(|set| !set.contains(&url)) {
+                                                    continue;
+                                                }
+                                                let wire = event.wire.to_string();
+                                                if !receipts.track(event, now, &url) {
+                                                    update_relay_status(&statuses, &url, true, Some("回执队列已满，部分事件无法跟踪".to_owned()), None, &on_status);
+                                                    continue;
+                                                }
+                                                wires.push(wire);
+                                            }
+                                            if !wires.is_empty() {
+                                                if now.saturating_duration_since(bulk_send_after) >= Duration::from_millis(250) {
+                                                    bulk_burst = 0;
+                                                }
+                                                bulk_burst += wires.len();
+                                                bulk_send_after = now;
+                                                if bulk_burst >= 8 {
+                                                    bulk_send_after += Duration::from_millis(100 + pace_extra_ms);
+                                                    bulk_burst = 0;
+                                                }
+                                                if !feed_flush_texts(&mut write, wires).await {
+                                                    disconnect = "分片写入失败".to_owned();
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                                            update_relay_status(&statuses, &url, true, Some(format!("分片队列积压，跳过 {count} 条事件")), None, &on_status);
                                         }
                                         Err(broadcast::error::RecvError::Closed) => break,
                                     }
@@ -889,7 +1120,9 @@ fn spawn_relay_worker(
                                                                 .is_some_and(|aid| arr[1].as_str() == Some(aid))
                                                         {
                                                             pending_auth_id = None;
+                                                            auth_deadline = None;
                                                             if arr[2].as_bool() == Some(true) {
+                                                                auth_completed = true;
                                                                 auth_req_pending = false;
                                                                 let now_ts = now_unix_secs();
                                                                 let need_hist = !did_initial_sync
@@ -903,9 +1136,6 @@ fn spawn_relay_worker(
                                                                     need_hist,
                                                                 );
                                                                 let mut frames = vec![paginator.live_req(&my_pubkey)];
-                                                                if paginator.hist_active {
-                                                                    frames.push(paginator.hist_req(&my_pubkey));
-                                                                }
                                                                 frames.extend(receipts.take_auth_retries(last_rx).into_iter().map(|ev| ev.wire.to_string()));
                                                                 if !feed_flush_texts(&mut write, frames).await {
                                                                     disconnect = "认证后重发失败".to_owned();
@@ -917,30 +1147,38 @@ fn spawn_relay_worker(
                                                                 break;
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "EOSE" {
+                                                            // 若认证正在进行或已收到 challenge 但尚未通过，绝不用空 EOSE 推进游标
+                                                            let auth_settled = !auth_challenge_seen || auth_completed;
                                                             match arr[1].as_str() {
                                                                 Some("echo_live") => {
                                                                     if let Some(backfill_req) = paginator.on_live_eose(&my_pubkey) {
-                                                                        let _ = write.send(WsMsg::Text(backfill_req.into())).await;
+                                                                        if !send_ws_msg(&mut write, WsMsg::Text(backfill_req.into())).await {
+                                                                            disconnect = "历史订阅写入失败".to_owned();
+                                                                            break;
+                                                                        }
                                                                     }
-                                                                    // 仅当实时订阅与全部历史补拉均收尾后才推进持久化游标，防止中途断连永久跳过离线历史
-                                                                    if paginator.is_fully_synced() {
+                                                                    if auth_settled && paginator.is_fully_synced() {
+                                                                        did_initial_sync = true;
                                                                         let now_ts = now_unix_secs();
                                                                         sync_cursor = Some(now_ts);
-                                                                        on_sync_cursor(now_ts);
+                                                                        on_sync_cursor(&url, now_ts);
                                                                     }
                                                                 }
                                                                 Some("echo_hist") => {
                                                                     let (next_frame, finished) = paginator.on_hist_eose(&my_pubkey);
-                                                                    if finished {
+                                                                    if finished && auth_settled && !paginator.hist_failed {
                                                                         did_initial_sync = true;
                                                                     }
                                                                     if let Some(frame) = next_frame {
-                                                                        let _ = write.send(WsMsg::Text(frame.into())).await;
+                                                                        if !send_ws_msg(&mut write, WsMsg::Text(frame.into())).await {
+                                                                            disconnect = "历史翻页写入失败".to_owned();
+                                                                            break;
+                                                                        }
                                                                     }
-                                                                    if paginator.is_fully_synced() {
+                                                                    if auth_settled && paginator.is_fully_synced() {
                                                                         let now_ts = now_unix_secs();
                                                                         sync_cursor = Some(now_ts);
-                                                                        on_sync_cursor(now_ts);
+                                                                        on_sync_cursor(&url, now_ts);
                                                                     }
                                                                 }
                                                                 _ => {}
@@ -955,16 +1193,32 @@ fn spawn_relay_worker(
                                                             }
                                                         } else if arr.len() >= 3 && arr[0] == "OK" && arr[2].as_bool() == Some(true) {
                                                             pace_extra_ms = pace_extra_ms.saturating_sub(30);
+                                                            if last_notice.take().is_some() {
+                                                                update_relay_status(&statuses, &url, true, None, None, &on_status);
+                                                            }
                                                         } else if arr.len() >= 3 && arr[0] == "EVENT" {
                                                             if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[2].clone()) {
-                                                                if let Some(sub_id) = arr[1].as_str() {
-                                                                    paginator.on_event(sub_id, ev.created_at);
+                                                                let sub_id = arr[1].as_str();
+                                                                let is_live = sub_id == Some("echo_live") && paginator.live_eose_seen;
+                                                                if let Some(sid) = sub_id {
+                                                                    paginator.on_event(sid, ev.created_at);
                                                                 }
-                                                                let _ = incoming_tx.send(ev);
+                                                                let is_new = seen_incoming
+                                                                    .lock()
+                                                                    .unwrap()
+                                                                    .mark_if_new(&ev.id, last_rx);
+                                                                if is_new {
+                                                                    if is_live {
+                                                                        let _ = incoming_live_tx.send(ev);
+                                                                    } else {
+                                                                        let _ = incoming_hist_tx.send(ev);
+                                                                    }
+                                                                }
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "AUTH" {
                                                             // NIP-42 自动认证（等待 OK 确认后再重发 REQ）
                                                             if let Some(challenge) = arr[1].as_str() {
+                                                                auth_challenge_seen = true;
                                                                 let tags = vec![
                                                                     vec!["relay".to_string(), url.clone()],
                                                                     vec!["challenge".to_string(), challenge.to_string()],
@@ -972,22 +1226,28 @@ fn spawn_relay_worker(
                                                                 if let Ok(auth_ev) = sign_event(&my_keys, 22242, tags, String::new(), now_unix_secs()) {
                                                                     let auth_id = auth_ev.id.clone();
                                                                     let auth_wire = json!(["AUTH", auth_ev]).to_string();
-                                                                    if write.send(WsMsg::Text(auth_wire.into())).await.is_ok() {
+                                                                    if send_ws_msg(&mut write, WsMsg::Text(auth_wire.into())).await {
                                                                         pending_auth_id = Some(auth_id);
+                                                                        auth_deadline = Some(last_rx + RELAY_AUTH_TIMEOUT);
+                                                                    } else {
+                                                                        disconnect = "认证帧写入失败".to_owned();
+                                                                        break;
                                                                     }
                                                                 }
                                                             }
                                                         } else if arr.len() >= 2 && arr[0] == "CLOSED" {
                                                             let sub = arr[1].as_str().unwrap_or("");
                                                             let reason = arr.get(2).and_then(|v| v.as_str()).unwrap_or("");
+                                                            let reason_lower = reason.to_ascii_lowercase();
                                                             if sub == "echo_live" {
-                                                                if reason.to_ascii_lowercase().contains("auth") {
-                                                                    // 若此时无认证在途，说明认证流程未完成或失败，主动重连触发新 challenge
+                                                                if reason_lower.contains("auth") || reason_lower.contains("restricted") {
+                                                                    // 若此时无认证在途且已等待过一次，立刻重连触发新 challenge
                                                                     if pending_auth_id.is_none() && auth_req_pending {
                                                                         disconnect = relay_detail("订阅需要认证", reason);
                                                                         break;
                                                                     }
                                                                     auth_req_pending = true;
+                                                                    auth_deadline.get_or_insert(last_rx + RELAY_AUTH_TIMEOUT);
                                                                 } else {
                                                                     disconnect = relay_detail("订阅关闭", reason);
                                                                     break;
@@ -999,7 +1259,7 @@ fn spawn_relay_worker(
                                                     }
                                                 }
                                                 WsMsg::Ping(p) => {
-                                                    if write.send(WsMsg::Pong(p)).await.is_err() {
+                                                    if !send_ws_msg(&mut write, WsMsg::Pong(p)).await {
                                                         break;
                                                     }
                                                 }
@@ -1061,6 +1321,8 @@ fn spawn_relay_worker(
 }
 
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_AUTH_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_PONG_TIMEOUT: Duration = Duration::from_secs(12);
 const RELAY_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
@@ -1324,16 +1586,32 @@ async fn connect_ws_with_optional_proxy(
     Ok(ws_stream)
 }
 
+async fn send_ws_msg<S, E>(write: &mut S, msg: WsMsg) -> bool
+where
+    S: futures_util::Sink<WsMsg, Error = E> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(RELAY_WRITE_TIMEOUT, write.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn feed_flush_texts<S, E>(write: &mut S, texts: Vec<String>) -> bool
 where
     S: futures_util::Sink<WsMsg, Error = E> + Unpin,
 {
-    for text in texts {
-        if write.feed(WsMsg::Text(text.into())).await.is_err() {
-            return false;
+    let send_all = async {
+        for text in texts {
+            if write.feed(WsMsg::Text(text.into())).await.is_err() {
+                return false;
+            }
         }
-    }
-    write.flush().await.is_ok()
+        write.flush().await.is_ok()
+    };
+    matches!(
+        tokio::time::timeout(RELAY_WRITE_TIMEOUT, send_all).await,
+        Ok(true)
+    )
 }
 
 fn relay_detail(label: &str, reason: &str) -> String {
@@ -1541,19 +1819,24 @@ mod tests {
     #[test]
     fn sync_paginator_cursor_overlap_and_eose_pagination() {
         let now = 2_000_000i64;
-        // 离线 5 天：cursor 为 now - 5d，hist_since 应回退至 cursor - 48h（含 NIP-59 重叠窗口）
+        // 离线 5 天：cursor 为 now - 5d，hist_since 应回退至 cursor - 49h（含 NIP-59 重叠与时钟偏差窗口）
         let cursor = now - 5 * 86_400;
         let mut pag = SyncPaginator::new(now, Some(cursor), true);
-        assert!(pag.hist_active);
+        assert!(pag.hist_pending);
+        assert!(!pag.hist_active);
         assert!(!pag.is_fully_synced());
         assert_eq!(pag.live_since, now - NOSTR_LIVE_OVERLAP_SECS);
         assert_eq!(pag.hist_since, cursor - NOSTR_LIVE_OVERLAP_SECS);
 
-        // live 先 EOSE 但 hist 尚未结束时，绝不能提前判定 fully_synced 推进游标
-        assert!(pag.on_live_eose("pk").is_none());
+        // live 先 EOSE 后才激活历史补拉，避免连接初期历史洪峰淹没实时消息与 OK 回执
+        let hist_start = pag
+            .on_live_eose("pk")
+            .expect("live EOSE should activate deferred echo_hist");
+        assert!(hist_start.contains("\"echo_hist\""));
+        assert!(pag.hist_active);
         assert!(!pag.is_fully_synced());
 
-        // 第一页收到 100 条历史事件，最老时间为 cursor - 1000 → 触发翻页，且未结束初始同步
+        // 第一页达到翻页阈值，最老时间为 cursor - 1000 → 触发翻页，且未结束初始同步
         for i in 0..NOSTR_HIST_PAGINATE_MIN_EVENTS {
             pag.on_event("echo_hist", cursor - (i as i64) * 10);
         }
@@ -1563,9 +1846,9 @@ mod tests {
         let req_str = next_req.expect("should request next history page");
         assert!(req_str.contains("\"REQ\""));
         assert!(req_str.contains("\"echo_hist\""));
-        assert_eq!(pag.hist_until, cursor - 990);
+        assert_eq!(pag.hist_until, cursor - ((NOSTR_HIST_PAGINATE_MIN_EVENTS as i64 - 1) * 10));
 
-        // 第二页不足 100 条 → 关闭 echo_hist 并标记完成，此时才允许推进同步游标
+        // 第二页不足阈值 → 关闭 echo_hist 并标记完成，此时才允许推进同步游标
         pag.on_event("echo_hist", cursor - 2000);
         let (close_req, finished2) = pag.on_hist_eose("pk");
         assert!(finished2);
@@ -1573,7 +1856,13 @@ mod tests {
         assert!(!pag.hist_active);
         assert!(pag.is_fully_synced());
 
-        // echo_live 突发收到 >= 100 条事件时，live EOSE 应自动触发 echo_hist 补拉缺口
+        // echo_hist 被中继 CLOSED 时绝不能标记为 fully_synced 污染游标
+        let mut pag_closed = SyncPaginator::new(now, Some(cursor), true);
+        let _ = pag_closed.on_live_eose("pk");
+        pag_closed.on_hist_closed();
+        assert!(!pag_closed.is_fully_synced());
+
+        // echo_live 突发达到阈值时，live EOSE 应自动触发 echo_hist 补拉缺口
         let mut pag2 = SyncPaginator::new(now, Some(now - 60), false);
         assert!(!pag2.hist_active);
         assert_eq!(pag2.live_since, now - 60 - NOSTR_LIVE_OVERLAP_SECS);
@@ -1585,5 +1874,32 @@ mod tests {
             .expect("bursty echo_live should trigger backfill");
         assert!(backfill.contains("\"echo_hist\""));
         assert!(pag2.hist_active);
+    }
+
+    #[test]
+    fn select_bulk_relays_picks_fastest_healthy_relays() {
+        let mk = |url: &str, rtt: Option<u64>, err: Option<&str>| RelayStatus {
+            url: url.to_string(),
+            enabled: true,
+            connected: true,
+            last_error: err.map(str::to_string),
+            rtt_ms: rtt,
+        };
+        let list = vec![
+            mk("wss://slow.example", Some(900), None),
+            mk("wss://err.example", Some(80), Some("rate-limited")),
+            mk("wss://fast1.example", Some(120), None),
+            mk("wss://fast2.example", Some(220), None),
+            mk("wss://fast3.example", Some(320), None),
+        ];
+        let picked = select_bulk_relays(&list);
+        assert_eq!(
+            picked,
+            vec![
+                "wss://fast1.example".to_string(),
+                "wss://fast2.example".to_string(),
+                "wss://fast3.example".to_string(),
+            ]
+        );
     }
 }

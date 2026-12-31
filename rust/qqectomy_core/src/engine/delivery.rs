@@ -693,6 +693,7 @@ impl SendContext {
                     &self.runtime,
                     &self.p2p_node,
                     &self.p2p_prewarm_cooldown,
+                    &self.p2p_fail_cooldown,
                     peer_pk,
                 );
             }
@@ -879,7 +880,7 @@ impl Delivery {
             let _ = tx.send(result);
         }))
         .await;
-        tokio::time::timeout(Duration::from_secs(35), rx)
+        tokio::time::timeout(Duration::from_secs(95), rx)
             .await
             .map_err(|_| PublishError::Unconfirmed {
                 message: "中继确认超时，消息可能已送达".to_owned(),
@@ -982,12 +983,35 @@ impl Delivery {
             bytes,
             self.rumor_overhead_bytes(),
         )?;
-        let mut all_wraps = Vec::new();
-        for payload in payloads {
-            all_wraps.extend(self.wraps(&payload, true)?);
-            tokio::task::yield_now().await;
-        }
-        Ok(all_wraps)
+        // 多片小媒体不再给自己重复发 48 份本体副本（事件数、加密耗时与中继流量直接减半），
+        // 且把密集 NIP-17 加密移入 spawn_blocking，避免阻塞 2 线程 Tokio 异步网络调度。
+        let include_self = payloads.len() == 1;
+        let keys = self.keys.clone();
+        let recipients = self.nostr_recipients.clone();
+        let group_id = self.group_id().map(str::to_owned);
+        let group_title = self.group_title().map(str::to_owned);
+        let message_id = self.message_id.clone();
+        let created_at = self.now;
+        tokio::task::spawn_blocking(move || {
+            let mut all_wraps = Vec::with_capacity(payloads.len() * (recipients.len() + usize::from(include_self)));
+            for payload in payloads {
+                let (_, wraps) = crate::nostr::build_nip17_gift_wraps_at(
+                    &keys,
+                    &recipients,
+                    &payload,
+                    group_id.as_deref(),
+                    group_title.as_deref(),
+                    Some(&message_id),
+                    include_self,
+                    created_at,
+                )
+                .map_err(|err| err.to_string())?;
+                all_wraps.extend(wraps);
+            }
+            Ok(all_wraps)
+        })
+        .await
+        .map_err(|err| format!("加密任务中断: {err}"))?
     }
 
     fn completion(&self, transport: TransportKind, reason: Option<&str>) -> Completion {
@@ -1050,7 +1074,7 @@ impl Delivery {
         })
     }
 
-    async fn send_mixed(self, node: Option<Arc<P2pNode>>, reason: Option<String>) {
+    async fn send_mixed(mut self, node: Option<Arc<P2pNode>>, reason: Option<String>) {
         let (peers, mail) = split_completion(self.completion(self.plan.primary, reason.as_deref()));
         let peers = self.track_channel(false, peers);
         let mail = self.track_channel(true, mail);
@@ -1080,41 +1104,44 @@ impl Delivery {
         self.send_email_fallback(reason, false, Some(mail)).await;
     }
 
-    async fn send_to_peers(&self, node: &P2pNode) -> Result<(), P2pError> {
+    async fn send_to_peers(&mut self, node: &P2pNode) -> Result<(), P2pError> {
         // 群成员较多时使用最多 3 路有界并发，避免单个离线成员串行拖慢整个群发送
         let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut futs = Vec::with_capacity(self.nostr_recipients.len());
-        for peer in &self.nostr_recipients {
+        let this = &*self;
+        let mut futs = Vec::with_capacity(this.nostr_recipients.len());
+        for peer in &this.nostr_recipients {
             let sem = sem.clone();
             let peer = peer.clone();
             let had_session = node.has_active_session(&peer);
             futs.push(async move {
-                let _permit = sem.acquire_owned().await.map_err(|_| P2pError::Cancelled)?;
-                let res = if let Some((descriptor, _, path)) = &self.attachment {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (peer, Err(P2pError::Cancelled));
+                };
+                let res = if let Some((descriptor, _, path)) = &this.attachment {
                     let offer = P2pFileOffer {
                         transfer_id: format!(
                             "{}:{}",
-                            self.message_id,
+                            this.message_id,
                             &peer[..8.min(peer.len())]
                         ),
-                        message_id: self.message_id.clone(),
-                        conversation_id: self.conversation.id.clone(),
-                        group_id: self.group_id().map(str::to_owned),
-                        group_title: self.group_title().map(str::to_owned),
-                        body: self.body.clone(),
-                        created_at: self.now,
+                        message_id: this.message_id.clone(),
+                        conversation_id: this.conversation.id.clone(),
+                        group_id: this.group_id().map(str::to_owned),
+                        group_title: this.group_title().map(str::to_owned),
+                        body: this.body.clone(),
+                        created_at: this.now,
                         descriptor: descriptor.clone(),
                     };
                     // 仅限制握手和 FileAccept，已开始的数据传输仍按有效进度判断。
-                    let p2p_timeout = if had_session && self.plan.fallback.is_some() {
-                        Duration::from_millis(if self.plan.inline_nostr_media {
+                    let p2p_timeout = if had_session && this.plan.fallback.is_some() {
+                        Duration::from_millis(if this.plan.inline_nostr_media {
                             1500
                         } else {
                             3000
                         })
                     } else if had_session {
                         Duration::from_secs(10)
-                    } else if self.plan.inline_nostr_media {
+                    } else if this.plan.inline_nostr_media {
                         Duration::from_secs(2)
                     } else {
                         Duration::from_secs(8)
@@ -1123,36 +1150,37 @@ impl Delivery {
                         .await
                 } else {
                     let chat = P2pChatText {
-                        message_id: self.message_id.clone(),
-                        conversation_id: self.conversation.id.clone(),
-                        group_id: self.group_id().map(str::to_owned),
-                        group_title: self.group_title().map(str::to_owned),
-                        body: self.body.clone(),
-                        created_at: self.now,
+                        message_id: this.message_id.clone(),
+                        conversation_id: this.conversation.id.clone(),
+                        group_id: this.group_id().map(str::to_owned),
+                        group_title: this.group_title().map(str::to_owned),
+                        body: this.body.clone(),
+                        created_at: this.now,
                     };
                     node.send_text(peer.clone(), chat).await
                 };
                 match &res {
                     Ok(()) => {
-                        connections::clear_p2p_failure(&self.p2p_fail_cooldown, &peer);
-                        if let Some((desc, _, _)) = &self.attachment {
-                            let st = self.storage.guard();
-                            if st.media_dir() == self.account_media.as_path() {
+                        connections::clear_p2p_failure(&this.p2p_fail_cooldown, &peer);
+                        if let Some((desc, _, _)) = &this.attachment {
+                            let st = this.storage.guard();
+                            if st.media_dir() == this.account_media.as_path() {
                                 let _ = st.mark_peer_has_media(&peer, &desc.sha256, now_unix_secs());
                             }
                         }
                     }
                     Err(P2pError::Timeout(_) | P2pError::NotConnected | P2pError::Io(_)) => {
-                        connections::record_p2p_failure(&self.p2p_fail_cooldown, &peer);
+                        connections::record_p2p_failure(&this.p2p_fail_cooldown, &peer);
                     }
                     Err(_) => {}
                 }
-                res
+                (peer, res)
             });
         }
         let results = futures_util::future::join_all(futs).await;
         let mut first_err: Option<P2pError> = None;
-        for res in results {
+        let mut failed_peers = Vec::new();
+        for (peer, res) in results {
             if let Err(err) = res {
                 // 任意一路收到用户主动取消时优先保留 Cancelled，绝不触发自动降级
                 if matches!(err, P2pError::Cancelled) {
@@ -1161,12 +1189,20 @@ impl Delivery {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
+                failed_peers.push(peer);
             }
         }
-        first_err.map_or(Ok(()), Err)
+        if let Some(err) = first_err {
+            // 群聊仅对 P2P 失败的成员降级 Nostr，不再对已直连送达的成员重复发中继
+            if self.conversation.kind == ConversationKind::Group && !failed_peers.is_empty() {
+                self.nostr_recipients = failed_peers;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
-    async fn send_direct(self, node: Arc<P2pNode>, email_enabled: bool) {
+    async fn send_direct(mut self, node: Arc<P2pNode>, email_enabled: bool) {
         let Err(p2p_err) = self.send_to_peers(&node).await else {
             self.finish(TransportKind::P2p, Ok(()), None);
             return;
@@ -1179,13 +1215,15 @@ impl Delivery {
             );
             return;
         }
-        // 小图快速降级后后台继续尝试建连，为下一张图片预热直连隧道
+        // 仅当对端不在失败冷却期时才后台继续尝试建连，避免小图刚超时又发一轮重复 Offer 轰炸中继
         if self.attachment.is_some()
             && self.plan.inline_nostr_media
             && self.conversation.kind == ConversationKind::Direct
         {
             if let Some(peer) = self.nostr_recipients.first().cloned() {
-                if !node.has_active_session(&peer) {
+                if !node.has_active_session(&peer)
+                    && !connections::is_p2p_in_cooldown(&self.p2p_fail_cooldown, &peer)
+                {
                     let bg_node = node.clone();
                     tokio::spawn(async move {
                         let _ = bg_node.connect_peer(peer, Duration::from_secs(8)).await;

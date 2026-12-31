@@ -1039,3 +1039,26 @@ async fn receiver_dm_progress_uses_sender_conversation_id_and_cancel_returns_can
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn peer_public_ipv4_excludes_cgnat_and_tun_and_picks_real_public() {
+    let cands: Vec<SocketAddr> = vec![
+        "192.168.31.10:5000".parse().unwrap(),
+        "198.18.0.1:5000".parse().unwrap(),
+        "100.64.12.34:5000".parse().unwrap(),
+        "100.127.255.1:5000".parse().unwrap(),
+        "114.114.114.114:43210".parse().unwrap(),
+    ];
+    assert_eq!(
+        peer_public_ipv4(&cands),
+        Some("114.114.114.114:43210".parse().unwrap())
+    );
+    assert_eq!(
+        classify_path_kind(Some("100.64.12.34:5000".parse().unwrap()), false),
+        "lan"
+    );
+    assert_eq!(
+        classify_path_kind(Some("114.114.114.114:43210".parse().unwrap()), false),
+        "stun"
+    );
+}

@@ -117,8 +117,10 @@ impl EchoEngine {
     pub(super) fn cmd_reconnect_relays(&self) -> Result<Value, String> {
         super::connections::clear_all_p2p_failures(&self.p2p_fail_cooldown);
         self.restart_nostr_pool();
+        if let Some(node) = self.p2p_node_handle() {
+            node.refresh_stun();
+        }
         let _ = self.storage.guard().expedite_outbox(now_unix_secs());
-        self.outbox_wakeup.notify_one();
         Ok(json!({ "restarted": true }))
     }
 

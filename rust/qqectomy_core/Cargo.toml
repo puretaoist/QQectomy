@@ -31,6 +31,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 # 异步网络与纯 Rust TLS（零 OpenSSL，Android NDK 友好）
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+socket2 = "0.6"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"

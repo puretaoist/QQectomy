@@ -236,7 +236,7 @@ impl Storage {
                 SELECT 1 FROM conversations AS chat
                 JOIN contacts AS contact ON contact.pubkey_hex = chat.peer_pubkey
                 WHERE chat.id = ?1 AND chat.kind = 'direct' AND chat.peer_pubkey = ?2
-                    AND chat.request_state = 'accepted' AND contact.trust_state = 'mutual'
+                    AND chat.request_state = 'accepted' AND contact.trust_state <> 'blocked'
             )",
             params![format!("dm:{peer}"), peer],
             |row| row.get(0),
@@ -263,7 +263,7 @@ impl Storage {
         let changed = self.conn.execute(
             "UPDATE messages SET status = 'delivered', error = NULL
              WHERE id = ?1 AND conversation_id = ?2 AND sender_id = ?3
-               AND outgoing = 1 AND encrypted = 1 AND transport IN ('nostr', 'p2p')
+               AND outgoing = 1 AND encrypted = 1 AND transport IN ('nostr', 'p2p', 'email')
                AND status <> 'delivered'",
             params![id, format!("dm:{peer}"), account],
         )?;
@@ -320,6 +320,7 @@ impl Storage {
                  error = ?4,
                  fallback_reason = COALESCE(?5, fallback_reason)
              WHERE id = ?1 AND status <> 'delivered'
+               AND (status <> 'sent' OR ?2 = 'delivered')
                AND (status <> 'unconfirmed' OR ?2 <> 'sending')
                AND (status <> 'relay_accepted' OR ?2 IN ('relay_accepted', 'delivered'))",
             params![

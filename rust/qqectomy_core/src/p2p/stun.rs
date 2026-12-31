@@ -88,12 +88,22 @@ pub(super) fn is_virtual_tun_ipv4(ip: Ipv4Addr) -> bool {
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
 }
 
+/// 过滤 RFC 6598 运营商级 NAT / Tailscale 内网共享地址段（100.64.0.0/10），防止非对称打洞错打不可达地址。
+pub(super) fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0xC0) == 64
+}
+
 /// 探测本机多网卡真实局域网/公网出网 IPv4（UDP connect 仅查询路由表，不发送任何数据包）。
 pub(super) fn detect_local_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     for target in [
         "192.168.0.1:80",
         "192.168.1.1:80",
+        "192.168.2.1:80",
+        "192.168.3.1:80",
+        "192.168.31.1:80",
+        "192.168.50.1:80",
         "10.0.0.1:80",
         "172.16.0.1:80",
         "223.5.5.5:53",
@@ -194,7 +204,7 @@ pub(super) fn classify_path_kind(
         Some(SocketAddr::V6(_)) => "ipv6",
         Some(SocketAddr::V4(v4)) => {
             let ip = v4.ip();
-            if ip.is_private() || ip.is_loopback() {
+            if ip.is_private() || ip.is_loopback() || is_cgnat_ipv4(*ip) {
                 "lan"
             } else if has_aux_socket {
                 "punch"
@@ -221,6 +231,7 @@ pub(super) fn peer_public_ipv4(candidates: &[SocketAddr]) -> Option<SocketAddr> 
                 && !ip.is_link_local()
                 && !ip.is_unspecified()
                 && !is_virtual_tun_ipv4(ip)
+                && !is_cgnat_ipv4(ip)
         }
         SocketAddr::V6(_) => false,
     })
@@ -410,17 +421,17 @@ impl P2pActor {
                     )
                     .await
                     {
-                        let mut v4_picked = false;
+                        let mut v4_picked = 0usize;
                         let mut v6_picked = false;
                         for addr in addrs {
-                            if addr.is_ipv4() && !v4_picked {
+                            if addr.is_ipv4() && v4_picked < 2 {
                                 found.push(addr);
-                                v4_picked = true;
+                                v4_picked += 1;
                             } else if has_v6 && addr.is_ipv6() && !v6_picked {
                                 found.push(addr);
                                 v6_picked = true;
                             }
-                            if v4_picked && (!has_v6 || v6_picked) {
+                            if v4_picked >= 2 && (!has_v6 || v6_picked) {
                                 break;
                             }
                         }
@@ -442,7 +453,11 @@ impl P2pActor {
     }
 
     pub(super) async fn send_stun_requests_to_cached(&mut self) {
-        self.last_stun_keepalive = Instant::now();
+        let now = Instant::now();
+        self.last_stun_keepalive = now;
+        // 清理超过 6s 的旧轮次 STUN 观测，防止 NAT 端口自然轮换后混入旧端口把 Cone 误判为 HardSymmetric
+        self.stun_observations_v4
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(6));
         let targets = self.resolved_stun_addrs.clone();
         for srv_addr in targets {
             let mut tx_id = [0u8; 12];
@@ -458,7 +473,7 @@ impl P2pActor {
                 self.socket.send_to(&pkt, srv_addr).await.is_ok()
             };
             if sent {
-                self.pending_stun.insert(tx_id, (srv_addr, Instant::now()));
+                self.pending_stun.insert(tx_id, (srv_addr, now));
             }
         }
     }

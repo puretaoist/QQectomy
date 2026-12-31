@@ -45,8 +45,23 @@ use session::*;
 use stun::*;
 use transfer::*;
 
-const TEXT_ACK_MS: u64 = 1200;
-const TEXT_RETRY_MS: [u64; 2] = [240, 600];
+const TEXT_ACK_MS: u64 = 600;
+const TEXT_RETRY_MS: [u64; 2] = [160, 360];
+
+/// 调大 UDP 内核收发缓冲（优先 4 MiB / 2 MiB，自动回退），避免 Windows 默认 64 KiB 缓冲被突发文件包瞬间打爆丢包。
+pub(super) fn configure_udp_socket(sock: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    for sz in [4 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_recv_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+    for sz in [2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_send_buffer_size(sz).is_ok() {
+            break;
+        }
+    }
+}
 
 struct PendingText {
     reply: oneshot::Sender<Result<(), P2pError>>,
@@ -89,11 +104,14 @@ enum ActorCmd {
         remote_addr: SocketAddr,
         peer_eph_hex: String,
     },
-    AuxPacket {
+    AuxBatch {
         peer_pubkey: String,
         session_id: [u8; 16],
-        data: Vec<u8>,
-        src: SocketAddr,
+        packets: Vec<(Vec<u8>, SocketAddr)>,
+    },
+    AuxClosed {
+        peer_pubkey: String,
+        session_id: [u8; 16],
     },
     Shutdown,
 }
@@ -154,7 +172,10 @@ impl P2pNode {
             let bind_target =
                 bind_addr.unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
             let socket = match UdpSocket::bind(bind_target).await {
-                Ok(s) => Arc::new(s),
+                Ok(s) => {
+                    configure_udp_socket(&s);
+                    Arc::new(s)
+                }
                 Err(e) => {
                     let mut st = snap_clone.lock().unwrap();
                     st.block_reason = Some(format!("UDP 端口绑定失败: {e}"));
@@ -169,7 +190,10 @@ impl P2pNode {
                 UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
                     .await
                     .ok()
-                    .map(Arc::new)
+                    .map(|s| {
+                        configure_udp_socket(&s);
+                        Arc::new(s)
+                    })
             } else {
                 None
             };
@@ -191,6 +215,8 @@ impl P2pNode {
                 stun_observations_v4: HashMap::new(),
                 resolved_stun_addrs: Vec::new(),
                 last_stun_keepalive: Instant::now(),
+                stun_retry_attempts: 0,
+                last_trickle_at: None,
                 sessions_by_peer: HashMap::new(),
                 peer_by_session: HashMap::new(),
                 outgoing_transfers: HashMap::new(),
@@ -285,7 +311,7 @@ impl P2pNode {
             reply: reply_tx,
         })
         .map_err(|_| P2pError::Disabled)?;
-        let deadline = TEXT_ACK_MS + 400;
+        let deadline = TEXT_ACK_MS + 200;
         match tokio::time::timeout(Duration::from_millis(deadline), reply_rx).await {
             Ok(Ok(res)) => res,
             _ => Err(P2pError::Timeout(deadline)),
@@ -343,9 +369,11 @@ struct P2pActor {
     public_addr_v6: Option<SocketAddr>,
     nat_type_v4: NatType,
     pending_stun: HashMap<[u8; 12], (SocketAddr, Instant)>,
-    stun_observations_v4: HashMap<SocketAddr, SocketAddr>,
+    stun_observations_v4: HashMap<SocketAddr, (SocketAddr, Instant)>,
     resolved_stun_addrs: Vec<SocketAddr>,
     last_stun_keepalive: Instant,
+    stun_retry_attempts: u8,
+    last_trickle_at: Option<Instant>,
     sessions_by_peer: HashMap<String, PeerSession>,
     peer_by_session: HashMap<[u8; 16], String>,
     outgoing_transfers: HashMap<String, OutgoingTransfer>,
@@ -371,10 +399,11 @@ impl P2pActor {
         first_src: SocketAddr,
     ) {
         self.on_udp_packet(&buf[..first_n], first_src, false).await;
-        // 批量排空就绪 UDP 包，消除逐包 select! 调度开销
+        // 批量排空就绪 UDP 包，忽略 Windows WSAECONNRESET（ICMP 不可达），避免提前打断收包循环
         for _ in 0..63 {
             match sock.try_recv_from(buf) {
                 Ok((n, src)) => self.on_udp_packet(&buf[..n], src, false).await,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                 Err(_) => break,
             }
         }
@@ -434,6 +463,7 @@ impl P2pActor {
                         ActorCmd::RefreshStun => {
                             self.stun_observations_v4.clear();
                             self.resolved_stun_addrs.clear();
+                            self.stun_retry_attempts = 0;
                             if !self.has_explicit_bind {
                                 self.refresh_local_candidates();
                                 self.publish_status();
@@ -443,6 +473,7 @@ impl P2pActor {
                         ActorCmd::StunResolved(addrs) => {
                             if !addrs.is_empty() {
                                 self.resolved_stun_addrs = addrs;
+                                self.stun_retry_attempts = 0;
                                 self.send_stun_requests_to_cached().await;
                             }
                         }
@@ -462,17 +493,33 @@ impl P2pActor {
                             )
                             .await;
                         }
-                        ActorCmd::AuxPacket {
+                        ActorCmd::AuxBatch {
                             peer_pubkey,
                             session_id,
-                            data,
-                            src,
+                            packets,
                         } => {
                             let valid_aux = self.sessions_by_peer.get(&peer_pubkey).is_some_and(
                                 |s| s.session_id == session_id && s.aux_socket.is_some(),
                             );
                             if valid_aux {
-                                self.on_udp_packet(&data, src, true).await;
+                                for (data, src) in packets {
+                                    self.on_udp_packet(&data, src, true).await;
+                                }
+                            }
+                        }
+                        ActorCmd::AuxClosed {
+                            peer_pubkey,
+                            session_id,
+                        } => {
+                            let matches = self
+                                .sessions_by_peer
+                                .get(&peer_pubkey)
+                                .is_some_and(|s| s.session_id == session_id);
+                            if matches {
+                                if let Some(old) = self.sessions_by_peer.remove(&peer_pubkey) {
+                                    self.peer_by_session.remove(&old.session_id);
+                                }
+                                self.publish_status();
                             }
                         }
                         ActorCmd::HandleSignal { from_pubkey, env } => {
@@ -562,23 +609,36 @@ impl P2pActor {
         let now = Instant::now();
         let timeout_ms = self.config.timeout_ms.clamp(3000, 10_000);
 
-        // 1. 清理过期 STUN 请求并每 25s 刷新 STUN 保持 NAT UDP 映射活跃
+        // 1. 清理过期 STUN 请求；首轮未发现公网地址或 NAT 类型未知时快速补发（0.6s / 1.6s），稳态每 12s 保活映射
         self.pending_stun
             .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(4));
-        if now.duration_since(self.last_stun_keepalive)
-            >= Duration::from_secs(P2P_STUN_KEEPALIVE_SECS)
-        {
-            if !self.resolved_stun_addrs.is_empty() {
+        if !self.config.stun_servers.is_empty() {
+            let need_fast_stun = self.public_addr.is_none() || self.nat_type_v4 == NatType::Unknown;
+            let elapsed = now.duration_since(self.last_stun_keepalive);
+            if self.resolved_stun_addrs.is_empty() {
+                if elapsed >= Duration::from_secs(3) {
+                    self.trigger_stun_queries();
+                }
+            } else if need_fast_stun && self.stun_retry_attempts < 2 {
+                let fast_gap = if self.stun_retry_attempts == 0 {
+                    Duration::from_millis(600)
+                } else {
+                    Duration::from_millis(1600)
+                };
+                if elapsed >= fast_gap {
+                    self.stun_retry_attempts += 1;
+                    self.send_stun_requests_to_cached().await;
+                }
+            } else if elapsed >= Duration::from_secs(P2P_STUN_KEEPALIVE_SECS) {
                 self.send_stun_requests_to_cached().await;
-            } else if !self.config.stun_servers.is_empty() {
-                self.trigger_stun_queries();
-            } else {
-                self.last_stun_keepalive = now;
             }
+        } else {
+            self.last_stun_keepalive = now;
         }
 
-        // 2. 处理连接中重探 / 超时 / 活跃会话认证保活（节流发送）与过期回收
+        // 2. 处理连接中重探 / Nostr 信令补发 / 活跃会话高频保活（10s 起每 3s 探活、24s 收敛）与过期回收
         let mut to_probe: Vec<String> = Vec::new();
+        let mut to_resend_signal: Vec<(String, String, SignalKind, String)> = Vec::new();
         let mut to_keepalive: Vec<String> = Vec::new();
         let mut expired: Vec<String> = Vec::new();
         for (peer, sess) in self.sessions_by_peer.iter_mut() {
@@ -590,21 +650,58 @@ impl P2pActor {
                         let _ = w.send(Err(P2pError::Timeout(ms)));
                     }
                     expired.push(peer.clone());
-                } else if !sess.candidates.is_empty() {
-                    to_probe.push(peer.clone());
+                } else {
+                    if !sess.candidates.is_empty() {
+                        to_probe.push(peer.clone());
+                    }
+                    // Nostr 信令可能被中继限流或丢包：握手期间在 1.5s / 3.5s 补发一次 Offer/Answer
+                    if sess.signal_retries < 2 {
+                        let wait_ms = if sess.signal_retries == 0 { 1500 } else { 2000 };
+                        let need_resend = if sess.initiator {
+                            sess.peer_eph_hex.is_none()
+                        } else {
+                            true
+                        };
+                        if need_resend
+                            && now.duration_since(sess.last_signal_sent)
+                                >= Duration::from_millis(wait_ms)
+                        {
+                            sess.signal_retries += 1;
+                            sess.last_signal_sent = now;
+                            let kind = if sess.initiator {
+                                SignalKind::Offer
+                            } else {
+                                SignalKind::Answer
+                            };
+                            to_resend_signal.push((
+                                peer.clone(),
+                                sess.session_id_hex(),
+                                kind,
+                                sess.my_eph.pubkey_hex(),
+                            ));
+                        }
+                    }
                 }
             } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_IDLE_SECS) {
                 expired.push(peer.clone());
             } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_KEEPALIVE_SECS)
             {
+                // 10s 无活动后每 3s 发一次加密 Keepalive，快速维持 NAT 映射并在 24s 内识别死链
                 let due = sess
                     .last_keepalive_sent
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(15));
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3));
                 if due {
                     sess.last_keepalive_sent = Some(now);
                     to_keepalive.push(peer.clone());
                 }
             }
+        }
+        for (peer, sid_hex, kind, eph_hex) in to_resend_signal {
+            let env = self.build_signal(sid_hex, kind, eph_hex);
+            let _ = self.outbound_signal_tx.send(OutboundSignal {
+                peer_pubkey: peer,
+                envelope: env,
+            });
         }
         for peer in to_probe {
             if let Some(s) = self.sessions_by_peer.get(&peer) {
@@ -630,7 +727,7 @@ impl P2pActor {
             .incoming_transfers
             .iter()
             .filter(|(_, inc)| {
-                now.duration_since(inc.last_activity) > Duration::from_secs(P2P_IDLE_SECS)
+                now.duration_since(inc.last_activity) > Duration::from_secs(P2P_IDLE_SECS.max(45))
             })
             .map(|(tid, _)| tid.clone())
             .collect();
@@ -647,18 +744,42 @@ impl P2pActor {
             }
         }
 
-        // 3. 未接受的 FileOffer 重试与建连超时检测（已接受传输由 10ms fast_tick 处理选择性 RTO 与续发）
+        // 3. 未接受的 FileOffer 重试、假死会话快速重打洞与建连超时检测
         let mut resend_offers: Vec<(String, P2pFileOffer)> = Vec::new();
+        let mut repunch_peers: Vec<(String, Duration)> = Vec::new();
         let mut failed_ids: Vec<(String, String)> = Vec::new();
         for (tid, t) in self.outgoing_transfers.iter_mut() {
             if !t.accepted {
-                if now.duration_since(t.started_at) >= t.connect_timeout {
+                let elapsed = now.duration_since(t.started_at);
+                if elapsed >= t.connect_timeout {
                     failed_ids.push((tid.clone(), "P2P 文件传输超时".to_string()));
                 } else if now.duration_since(t.last_tx) >= Duration::from_millis(250) {
                     t.last_tx = now;
-                    resend_offers.push((t.peer_pubkey.clone(), t.offer.clone()));
+                    // 若复用旧已连会话发了 750ms 仍零收包且仍有剩余超时预算，说明原 NAT 映射已死：立即淘汰并重打洞
+                    let silent_dead_session = elapsed >= Duration::from_millis(750)
+                        && t.connect_timeout.saturating_sub(elapsed) >= Duration::from_millis(1200)
+                        && self
+                            .sessions_by_peer
+                            .get(&t.peer_pubkey)
+                            .is_some_and(|s| s.connected && s.last_activity < t.started_at);
+                    if silent_dead_session {
+                        repunch_peers.push((
+                            t.peer_pubkey.clone(),
+                            t.connect_timeout.saturating_sub(elapsed),
+                        ));
+                    } else {
+                        resend_offers.push((t.peer_pubkey.clone(), t.offer.clone()));
+                    }
                 }
             }
+        }
+        for (peer, rem_timeout) in repunch_peers {
+            if let Some(old) = self.sessions_by_peer.remove(&peer) {
+                self.peer_by_session.remove(&old.session_id);
+                self.publish_status();
+            }
+            let (tx, _rx) = oneshot::channel();
+            self.on_connect_peer(peer, rem_timeout, tx).await;
         }
         for (peer, offer) in resend_offers {
             if self

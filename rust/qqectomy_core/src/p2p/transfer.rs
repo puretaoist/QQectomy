@@ -37,6 +37,7 @@ pub(super) struct OutgoingTransfer {
     pub(super) read_buf: Vec<u8>,
     pub(super) read_buf_start: u64,
     pub(super) read_buf_len: usize,
+    pub(super) retransmit_buf: Vec<u8>,
     pub(super) chunk_size: usize,
     pub(super) accepted: bool,
     pub(super) acked_offset: u64,
@@ -92,6 +93,37 @@ impl OutgoingTransfer {
         Some(&self.read_buf[rel..rel + avail])
     }
 
+    /// 重传专用读接口：命中顺序缓存时零拷贝复用，未命中时仅读取单片到独立缓冲，绝不颠簸 256 KiB 顺序读缓存。
+    pub(super) fn read_chunk_retransmit(&mut self, offset: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        let cache_end = self.read_buf_start.saturating_add(self.read_buf_len as u64);
+        let req_end = offset.saturating_add(len as u64);
+        if offset >= self.read_buf_start && req_end <= cache_end {
+            let rel = (offset - self.read_buf_start) as usize;
+            let avail = (self.read_buf_len - rel).min(len);
+            return Some(&self.read_buf[rel..rel + avail]);
+        }
+        if self.retransmit_buf.len() < len {
+            self.retransmit_buf.resize(len, 0);
+        }
+        self.file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut filled = 0usize;
+        while filled < len {
+            match self.file.read(&mut self.retransmit_buf[filled..len]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if filled == 0 {
+            return None;
+        }
+        Some(&self.retransmit_buf[..filled])
+    }
+
     pub(super) fn record_rtt_sample(&mut self, sample_ms: f64) {
         let clamped = sample_ms.clamp(1.0, 2000.0);
         if !self.has_rtt {
@@ -107,9 +139,10 @@ impl OutgoingTransfer {
 
     pub(super) fn rto(&self) -> Duration {
         if !self.has_rtt {
-            Duration::from_millis(120)
+            // 初始 RTO 300ms，适配国内 4G/5G 与跨网链路，避免首轮突发尚未回 ACK 就触发虚假超时
+            Duration::from_millis(300)
         } else {
-            let ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(40.0, 400.0) as u64;
+            let ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(40.0, 1500.0) as u64;
             Duration::from_millis(ms)
         }
     }
@@ -364,6 +397,7 @@ impl P2pActor {
                 read_buf: vec![0u8; P2P_READ_CACHE_BYTES],
                 read_buf_start: 0,
                 read_buf_len: 0,
+                retransmit_buf: vec![0u8; P2P_CHUNK_SIZE],
                 chunk_size,
                 accepted: false,
                 acked_offset: 0,
@@ -372,7 +406,7 @@ impl P2pActor {
                 retransmit_queue: VecDeque::new(),
                 retransmit_set: HashSet::new(),
                 cwnd: P2P_INITIAL_CWND,
-                ssthresh: P2P_WINDOW_CHUNKS,
+                ssthresh: P2P_MAX_CWND,
                 cwnd_ack_acc: 0,
                 last_congestion_reduce: now,
                 srtt_ms: 40.0,
@@ -698,6 +732,7 @@ impl P2pActor {
                 return;
             }
             inc.last_activity = now;
+            let prev_gap = !inc.ooo_chunks.is_empty();
             match inc.insert_and_drain(offset, data) {
                 Ok((wrote_any, has_gap)) => {
                     inc.chunks_since_ack = inc.chunks_since_ack.saturating_add(1);
@@ -715,8 +750,13 @@ impl P2pActor {
                         progress_ev = Some((inc.offer.clone(), inc.received_offset));
                     }
 
-                    // 合并延迟 SACK：正常顺序每 16 块或 12ms 回一次（降 16× ACK 包），出现乱序空洞或完成时立即回 SACK
-                    let should_ack_now = has_gap
+                    // 合并延迟 SACK：正常顺序每 16 块或 12ms 回一次；首次检测到空洞立即回 SACK，
+                    // 持续空洞期间按每 4 块或 4ms 合并节流，防止逐包 SACK 引发单 RTT 重传风暴。
+                    let gap_ack_due = has_gap
+                        && (!prev_gap
+                            || inc.chunks_since_ack >= 4
+                            || now.duration_since(inc.last_ack_sent) >= Duration::from_millis(4));
+                    let should_ack_now = gap_ack_due
                         || inc.received_offset >= total
                         || inc.chunks_since_ack >= P2P_ACK_COALESCE_CHUNKS
                         || now.duration_since(inc.last_ack_sent)
@@ -811,7 +851,19 @@ impl P2pActor {
             Ok(actual) if actual == expected_sha && actual == inc.offer.descriptor.sha256 => {
                 let stored_name = safe_media_filename(&actual, &inc.offer.descriptor.file_name);
                 let final_path = self.media_dir.join(&stored_name);
-                if fs::rename(&inc.part_path, &final_path).is_ok() {
+                // Windows 上目标文件已存在时 fs::rename 会失败：若已有同哈希文件直接复用并清 .part，否则删旧再重命名
+                let moved = if fs::rename(&inc.part_path, &final_path).is_ok() {
+                    true
+                } else if final_path.exists()
+                    && compute_file_sha256(&final_path).ok().as_deref() == Some(actual.as_str())
+                {
+                    let _ = fs::remove_file(&inc.part_path);
+                    true
+                } else {
+                    let _ = fs::remove_file(&final_path);
+                    fs::rename(&inc.part_path, &final_path).is_ok()
+                };
+                if moved {
                     if self.verified_transfers.len() >= 128 {
                         self.verified_transfers.pop_front();
                     }
@@ -904,8 +956,9 @@ impl P2pActor {
                 t.record_rtt_sample(sample);
             }
 
+            let cum_advanced = clamped_cum > t.acked_offset;
             let mut made_progress = newly_acked > 0;
-            if clamped_cum > t.acked_offset {
+            if cum_advanced {
                 t.acked_offset = clamped_cum;
                 if t.frontier_offset < t.acked_offset {
                     t.frontier_offset = t.acked_offset;
@@ -931,13 +984,25 @@ impl P2pActor {
                 }
             }
 
-            // 3. 选择性快速重传：仅重传被后续 SACK 越过 >= 2 次的缺失块，彻底消除 Go-Back-N 风暴
+            // 3. RACK 风格选择性快速重传：要求 dup_sacks >= 3（抗正常 2 包乱序）且同块每 RTT 最多快重传 1 次，
+            //    彻底根治单 RTT 内反复重传同一块导致耗尽重传上限和打崩 cwnd 的风暴。
             if max_sacked_end > clamped_cum {
                 let mut loss_triggered = false;
+                let srtt = t.srtt_ms;
+                let initial_gap = Duration::from_millis((srtt * 0.25).clamp(10.0, 50.0) as u64);
+                let repeat_gap = Duration::from_millis(srtt.max(25.0) as u64);
                 for (&off, chunk) in t.inflight.iter_mut() {
                     if off < max_sacked_end {
                         chunk.dup_sacks = chunk.dup_sacks.saturating_add(1);
-                        if chunk.dup_sacks >= 2 && t.retransmit_set.insert(off) {
+                        let min_gap = if chunk.retransmits == 0 {
+                            initial_gap
+                        } else {
+                            repeat_gap
+                        };
+                        if chunk.dup_sacks >= 3
+                            && now.saturating_duration_since(chunk.sent_at) >= min_gap
+                            && t.retransmit_set.insert(off)
+                        {
                             chunk.dup_sacks = 0;
                             t.retransmit_queue.push_back((off, chunk.len));
                             loss_triggered = true;
@@ -948,14 +1013,19 @@ impl P2pActor {
                 if loss_triggered {
                     t.on_loss_event(now);
                 }
-            } else if sack_ranges.is_empty()
+            } else if !cum_advanced
+                && sack_ranges.is_empty()
                 && clamped_cum == t.acked_offset
                 && !t.inflight.is_empty()
             {
-                // 兼容不带 SACK 的旧版对端：仅在首块收到 3 次重复累计 ACK 时快速重传首块
+                // 兼容不带 SACK 的旧版对端：仅在首块收到 3 次重复累计 ACK 且满足单 RTT 冷却时快速重传
+                let min_gap = Duration::from_millis(t.srtt_ms.max(25.0) as u64);
                 if let Some((&first_off, first_chunk)) = t.inflight.iter_mut().next() {
                     first_chunk.dup_sacks = first_chunk.dup_sacks.saturating_add(1);
-                    if first_chunk.dup_sacks >= 3 && t.retransmit_set.insert(first_off) {
+                    if first_chunk.dup_sacks >= 3
+                        && now.saturating_duration_since(first_chunk.sent_at) >= min_gap
+                        && t.retransmit_set.insert(first_off)
+                    {
                         first_chunk.dup_sacks = 0;
                         t.retransmit_queue.push_back((first_off, first_chunk.len));
                         t.on_loss_event(now);
@@ -1017,7 +1087,7 @@ impl P2pActor {
                     {
                         continue;
                     }
-                    let Some(bytes) = t.read_chunk(off, len) else {
+                    let Some(bytes) = t.read_chunk_retransmit(off, len) else {
                         continue;
                     };
                     let frame = encode_chunk_frame(transfer_id, off, bytes);

@@ -12,6 +12,7 @@ impl EchoEngine {
         let events = self.events.clone();
         let active_dir = self.active_account_dir.clone();
         let wakeup = self.outbox_wakeup.clone();
+        let nostr_pool = self.nostr_pool.clone();
         let sender = self.send_context();
         self.rt.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -20,6 +21,14 @@ impl EchoEngine {
                 tokio::select! {
                     _ = interval.tick() => {}
                     _ = wakeup.notified() => {}
+                }
+                // 离线无任何可用中继时不领取并消耗自动重试次数，待任一中继连上后由 on_status 立刻唤醒
+                if !nostr_pool
+                    .guard()
+                    .as_ref()
+                    .is_some_and(|p| p.connected_count() > 0)
+                {
+                    continue;
                 }
                 let now = now_unix_secs();
                 let expected_media = active_dir.guard().join("media");

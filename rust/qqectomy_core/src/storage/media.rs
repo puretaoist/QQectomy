@@ -122,10 +122,6 @@ impl Storage {
             params![sender_pubkey, &chunk.message_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        self.conn.execute(
-            "DELETE FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
-            params![sender_pubkey, &chunk.message_id],
-        )?;
         if rows.len() != total {
             return Ok(None);
         }
@@ -141,6 +137,11 @@ impl Storage {
             }
             combined.extend_from_slice(&data);
         }
+        // 所有片齐全后再校验并清理分片表，避免异常残片提前误删
+        self.conn.execute(
+            "DELETE FROM nostr_media_chunks WHERE sender_pubkey = ?1 AND message_id = ?2",
+            params![sender_pubkey, &chunk.message_id],
+        )?;
         if combined.len() as u64 != chunk.descriptor.size
             || sha256_hex(&combined) != chunk.descriptor.sha256
         {

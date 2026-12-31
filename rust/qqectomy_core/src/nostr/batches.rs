@@ -115,19 +115,22 @@ impl Batch {
     ) {
         let finished = {
             let mut state = self.state.lock().unwrap();
-            let Some(relays) = state.remaining.get_mut(id) else {
-                return;
-            };
-            if !relays.remove(relay) {
-                return;
-            }
             let outcome = match result {
                 Ok(()) => {
-                    state.remaining.remove(id);
+                    // 任意中继（含快照后刚重连上的中继）确认接收均应视为该事件投递成功
+                    if state.remaining.remove(id).is_none() {
+                        return;
+                    }
                     state.failures.remove(id);
                     state.remaining.is_empty().then_some(Ok(()))
                 }
                 Err((kind, reason)) => {
+                    let Some(relays) = state.remaining.get_mut(id) else {
+                        return;
+                    };
+                    if !relays.remove(relay) {
+                        return;
+                    }
                     let all_tried = relays.is_empty();
                     state
                         .failures
@@ -162,6 +165,10 @@ impl Batch {
             callback(outcome);
             self.done.notify_one();
         }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().completion.is_none()
     }
 
     pub fn cancel(&self, reason: &str) {
@@ -204,14 +211,20 @@ mod tests {
             Box::new(move |result| output.lock().unwrap().push(result)),
         );
         batch.record("relay-a", "self", Ok(()));
-        batch.record("unknown", "recipient-a", Ok(()));
+        // 快照外中继的失败不会误伤原快照集合
+        batch.record(
+            "unknown",
+            "recipient-a",
+            Err((RelayFailureKind::DefinitiveReject, "blocked".into())),
+        );
         batch.record(
             "relay-a",
             "recipient-a",
             Err((RelayFailureKind::DefinitiveReject, "blocked".into())),
         );
         assert!(results.lock().unwrap().is_empty());
-        batch.record("relay-b", "recipient-a", Ok(()));
+        // 快照后刚重连上的中继返回 OK true 必须能确认送达，避免误报中继拒收
+        batch.record("relay-late", "recipient-a", Ok(()));
         assert!(results.lock().unwrap().is_empty());
         batch.record("relay-a", "recipient-b", Ok(()));
         batch.record(
@@ -220,6 +233,7 @@ mod tests {
             Err((RelayFailureKind::Ambiguous, "late failure".into())),
         );
         batch.cancel("late timeout");
+        assert!(batch.is_finished());
         assert_eq!(*results.lock().unwrap(), vec![Ok(())]);
     }
 

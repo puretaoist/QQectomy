@@ -123,6 +123,8 @@ pub(super) struct PeerSession {
     pub(super) my_eph: EchoKeyPair,
     pub(super) peer_eph_hex: Option<String>,
     pub(super) peer_nat_type: Option<NatType>,
+    pub(super) peer_srflx_v4: Option<SocketAddr>,
+    pub(super) peer_offer_ts: Option<i64>,
     pub(super) candidates: Vec<SocketAddr>,
     pub(super) remote_addr: Option<SocketAddr>,
     pub(super) aux_socket: Option<Arc<UdpSocket>>,
@@ -134,9 +136,11 @@ pub(super) struct PeerSession {
     pub(super) tx_cipher: Option<XChaCha20Poly1305>,
     pub(super) rx_cipher: Option<XChaCha20Poly1305>,
     pub(super) tx_seq: u64,
-    pub(super) replay: BitReplayWindow<32>,
+    pub(super) replay: BitReplayWindow<128>,
     pub(super) last_activity: Instant,
     pub(super) last_keepalive_sent: Option<Instant>,
+    pub(super) last_signal_sent: Instant,
+    pub(super) signal_retries: u8,
     pub(super) last_seen_unix: i64,
     pub(super) connect_waiters: Vec<oneshot::Sender<Result<(), P2pError>>>,
 }
@@ -156,6 +160,7 @@ impl PeerSession {
         my_eph: EchoKeyPair,
         connect_timeout: Duration,
     ) -> Self {
+        let now = Instant::now();
         Self {
             peer_pubkey,
             session_id,
@@ -163,6 +168,8 @@ impl PeerSession {
             my_eph,
             peer_eph_hex: None,
             peer_nat_type: None,
+            peer_srflx_v4: None,
+            peer_offer_ts: None,
             candidates: Vec::new(),
             remote_addr: None,
             aux_socket: None,
@@ -175,8 +182,10 @@ impl PeerSession {
             rx_cipher: None,
             tx_seq: 0,
             replay: BitReplayWindow::default(),
-            last_activity: Instant::now(),
+            last_activity: now,
             last_keepalive_sent: None,
+            last_signal_sent: now,
+            signal_retries: 0,
             last_seen_unix: now_unix_secs(),
             connect_waiters: Vec::new(),
         }

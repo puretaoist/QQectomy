@@ -68,15 +68,19 @@ pub(super) fn clear_all_p2p_failures(map: &Mutex<HashMap<String, P2pFailureRecor
     map.guard().clear();
 }
 
-/// 供 `EchoEngine` 与后台异步消费任务共用的静默 P2P 预热函数（带 60s 单联系人冷却）。
+/// 供 `EchoEngine` 与后台异步消费任务共用的静默 P2P 预热函数（带 60s 单联系人冷却 + 尊重失败退避冷却）。
 pub(super) fn try_prewarm_p2p_with(
     rt: &tokio::runtime::Handle,
     p2p_node: &Arc<Mutex<Option<Arc<P2pNode>>>>,
     cooldown: &Arc<Mutex<HashMap<String, Instant>>>,
+    fail_cooldown: &Arc<Mutex<HashMap<String, P2pFailureRecord>>>,
     peer_pubkey: &str,
 ) {
     let pk = peer_pubkey.trim();
     if pk.len() != 64 {
+        return;
+    }
+    if is_p2p_in_cooldown(fail_cooldown, pk) {
         return;
     }
     let Some(node) = p2p_node.guard().clone() else {
@@ -165,6 +169,7 @@ impl EchoEngine {
             self.rt.handle(),
             &self.p2p_node,
             &self.p2p_prewarm_cooldown,
+            &self.p2p_fail_cooldown,
             peer_pubkey,
         );
     }
@@ -225,11 +230,24 @@ impl EchoEngine {
         if let Some(old) = guard.take() {
             old.shutdown();
         }
-        let (relays, proxy_url, initial_sync_cursor, expected_media) = {
+        let (relays, proxy_url, relay_cursors, fallback_sync_cursor, expected_media) = {
             let st = self.storage.guard();
+            let list = st.list_relays().unwrap_or_default();
+            let mut cursors = HashMap::with_capacity(list.len());
+            for r in &list {
+                if let Some(ts) = st
+                    .get_meta(&format!("nostr_sync_ts:{}", r.url))
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse::<i64>().ok())
+                {
+                    cursors.insert(r.url.clone(), ts);
+                }
+            }
             (
-                st.list_relays().unwrap_or_default(),
+                list,
                 st.get_meta("nostr_proxy").ok().flatten(),
+                cursors,
                 st.get_meta("nostr_last_sync_ts")
                     .ok()
                     .flatten()
@@ -245,14 +263,17 @@ impl EchoEngine {
         let pk_st = expected_pk.clone();
         let media_st = expected_media.clone();
         let wakeup = self.outbox_wakeup.clone();
+        let p2p_st = self.p2p_node.clone();
         let prev_connected = Arc::new(Mutex::new(HashSet::<String>::new()));
         let on_status: Arc<dyn Fn(Vec<RelayStatus>) + Send + Sync> = Arc::new(move |list| {
             if keys_st.guard().pubkey_hex() != pk_st {
                 return;
             }
             let mut newly_connected = false;
+            let mut recovered_from_offline = false;
             {
                 let mut prev = prev_connected.guard();
+                let was_offline = prev.is_empty();
                 let current: HashSet<String> = list
                     .iter()
                     .filter(|r| r.enabled && r.connected)
@@ -260,6 +281,9 @@ impl EchoEngine {
                     .collect();
                 if current.iter().any(|u| !prev.contains(u)) {
                     newly_connected = true;
+                }
+                if was_offline && !current.is_empty() {
+                    recovered_from_offline = true;
                 }
                 *prev = current;
             }
@@ -270,11 +294,17 @@ impl EchoEngine {
                 }
                 wakeup.notify_one();
             }
+            if recovered_from_offline {
+                if let Some(node) = p2p_st.guard().clone() {
+                    node.refresh_stun();
+                }
+            }
             Self::push_event(&events, CoreEvent::RelayStatusChanged { relays: list });
         });
         let storage_cur = self.storage.clone();
         let keys_cur = self.keys.clone();
-        let on_sync_cursor: Arc<dyn Fn(i64) + Send + Sync> = Arc::new(move |ts| {
+        // 按单个中继独立记录同步游标，避免快/空中继污染慢中继的历史补拉进度
+        let on_sync_cursor: Arc<dyn Fn(&str, i64) + Send + Sync> = Arc::new(move |relay_url, ts| {
             if ts <= 0 || keys_cur.guard().pubkey_hex() != expected_pk {
                 return;
             }
@@ -282,14 +312,15 @@ impl EchoEngine {
             if st.media_dir() != expected_media.as_path() {
                 return;
             }
+            let key = format!("nostr_sync_ts:{relay_url}");
             let prev = st
-                .get_meta("nostr_last_sync_ts")
+                .get_meta(&key)
                 .ok()
                 .flatten()
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0);
             if ts > prev {
-                let _ = st.set_meta("nostr_last_sync_ts", &ts.to_string());
+                let _ = st.set_meta(&key, &ts.to_string());
             }
         });
         let pool = NostrPool::spawn(
@@ -297,8 +328,10 @@ impl EchoEngine {
             my_keys,
             relays,
             proxy_url,
-            initial_sync_cursor,
-            self.incoming_nostr_tx.clone(),
+            relay_cursors,
+            fallback_sync_cursor,
+            self.incoming_nostr_live_tx.clone(),
+            self.incoming_nostr_hist_tx.clone(),
             on_status,
             on_sync_cursor,
         );

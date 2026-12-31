@@ -68,7 +68,8 @@ pub struct EchoEngine {
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
-    incoming_nostr_tx: mpsc::UnboundedSender<NostrEvent>,
+    incoming_nostr_live_tx: mpsc::UnboundedSender<NostrEvent>,
+    incoming_nostr_hist_tx: mpsc::UnboundedSender<NostrEvent>,
     outbound_signal_tx: mpsc::UnboundedSender<OutboundSignal>,
     incoming_p2p_tx: mpsc::UnboundedSender<P2pIncomingEvent>,
     last_smtp_sent: Arc<Mutex<Option<Instant>>>,
@@ -231,7 +232,8 @@ impl EchoEngine {
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
         let nostr_pool = Arc::new(Mutex::new(None));
         let p2p_node = Arc::new(Mutex::new(None));
-        let (incoming_nostr_tx, incoming_nostr_rx) = mpsc::unbounded_channel();
+        let (incoming_nostr_live_tx, incoming_nostr_live_rx) = mpsc::unbounded_channel();
+        let (incoming_nostr_hist_tx, incoming_nostr_hist_rx) = mpsc::unbounded_channel();
         let (outbound_signal_tx, outbound_signal_rx) = mpsc::unbounded_channel();
         let (incoming_p2p_tx, incoming_p2p_rx) = mpsc::unbounded_channel();
 
@@ -247,7 +249,8 @@ impl EchoEngine {
             events,
             nostr_pool,
             p2p_node,
-            incoming_nostr_tx,
+            incoming_nostr_live_tx,
+            incoming_nostr_hist_tx,
             outbound_signal_tx,
             incoming_p2p_tx,
             last_smtp_sent: Arc::new(Mutex::new(None)),
@@ -258,7 +261,7 @@ impl EchoEngine {
             p2p_fail_cooldown: Arc::new(Mutex::new(HashMap::new())),
         };
 
-        engine.spawn_nostr_consumer(incoming_nostr_rx);
+        engine.spawn_nostr_consumer(incoming_nostr_live_rx, incoming_nostr_hist_rx);
         engine.spawn_p2p_signal_forwarder(outbound_signal_rx);
         engine.spawn_p2p_consumer(incoming_p2p_rx);
         engine.restart_nostr_pool();

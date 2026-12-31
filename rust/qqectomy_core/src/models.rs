@@ -292,11 +292,13 @@ impl Default for P2pConfig {
         Self {
             enabled: true,
             stun_servers: vec![
-                "stun.miwifi.com:3478".to_string(),
-                "stun.qq.com:3478".to_string(),
                 "stun.chat.bilibili.com:3478".to_string(),
+                "stun.hitv.com:3478".to_string(),
+                "stun.douyucdn.cn:18000".to_string(),
+                "stun.miwifi.com:3478".to_string(),
+                "fwa.lifesizecloud.com:3478".to_string(),
+                "stun.hot-chilli.net:3478".to_string(),
                 "stun.cloudflare.com:3478".to_string(),
-                "stun.l.google.com:19302".to_string(),
             ],
             timeout_ms: 8000,
         }

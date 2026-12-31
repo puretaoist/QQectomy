@@ -125,7 +125,11 @@ impl ReceivedMessage {
 }
 
 impl EchoEngine {
-    pub(super) fn spawn_nostr_consumer(&self, mut rx: mpsc::UnboundedReceiver<NostrEvent>) {
+    pub(super) fn spawn_nostr_consumer(
+        &self,
+        mut live_rx: mpsc::UnboundedReceiver<NostrEvent>,
+        mut hist_rx: mpsc::UnboundedReceiver<NostrEvent>,
+    ) {
         let storage = self.storage.clone();
         let keys = self.keys.clone();
         let events = self.events.clone();
@@ -135,11 +139,12 @@ impl EchoEngine {
         let root_dir = self.root_dir.clone();
         let rt_handle = self.rt.handle().clone();
         let prewarm_cooldown = self.p2p_prewarm_cooldown.clone();
+        let fail_cooldown = self.p2p_fail_cooldown.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
             // 多中继解包前按 (当前账号公钥, wrap.id) 去重：
             // 普通事件走长窗口 LRU；小内容分片仅走短窗口（60s）去重，配合 SQLite 24h 分片持久化，
-            // 既能过滤 5 个中继并发重复推送，又不会在分片过期或重连补拉时永久丢弃重发分片。
+            // 既能过滤多中继并发重复推送，又不会在分片过期或重连补拉时永久丢弃重发分片。
             const SEEN_WRAPS_CAP: usize = 4096;
             let mut seen_wraps: HashSet<(String, String)> = HashSet::with_capacity(512);
             let mut seen_order: VecDeque<(String, String)> = VecDeque::with_capacity(512);
@@ -149,8 +154,11 @@ impl EchoEngine {
             repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut fetch_cooldown: HashMap<(String, String, String), (Instant, u32)> = HashMap::new();
             loop {
-                let wrap = tokio::select! {
-                    next = rx.recv() => match next { Some(wrap) => wrap, None => break },
+                // 优先消费实时新消息（live_rx），避免 48h 历史回溯阻塞即时文字、P2P 信令与回执
+                let (wrap, is_live) = tokio::select! {
+                    biased;
+                    next = live_rx.recv() => match next { Some(wrap) => (wrap, true), None => break },
+                    next = hist_rx.recv() => match next { Some(wrap) => (wrap, false), None => break },
                     _ = repair.tick() => {
                         let kp = keys.guard().clone();
                         let account = kp.pubkey_hex();
@@ -191,6 +199,11 @@ impl EchoEngine {
                 };
                 let kp = keys.guard().clone();
                 let my_pk = kp.pubkey_hex();
+                let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
+                // 先核对账号目录再写去重表，避免切号瞬间把旧账号事件写进 seen_wraps 导致切回后永久丢消息
+                if storage.guard().media_dir() != expected_media.as_path() {
+                    continue;
+                }
                 let wrap_key = (my_pk.clone(), wrap.id.clone());
                 let now_inst = Instant::now();
                 if seen_wraps.contains(&wrap_key)
@@ -203,6 +216,25 @@ impl EchoEngine {
                 let Ok(dec) = unwrap_nip17_gift_wrap(&kp, &wrap) else {
                     continue;
                 };
+                let outgoing = dec.sender_pubkey == my_pk;
+                // 若是尚未就绪群聊的乱序消息（例如早于 GroupInvite 到达），暂不记入 seen_wraps 以便后续重放恢复
+                let defer_seen_for_unset_group = !outgoing
+                    && dec.group_id.is_some()
+                    && !dec.content.starts_with(P2P_SIGNAL_PREFIX)
+                    && !dec.content.starts_with(SOCIAL_CTRL_PREFIX)
+                    && !dec.content.starts_with(NOSTR_SMALL_MEDIA_CHUNK_PREFIX)
+                    && {
+                        let st = storage.guard();
+                        if st.media_dir() != expected_media.as_path() {
+                            continue;
+                        }
+                        let gid = dec.group_id.as_deref().unwrap_or("");
+                        let existing = st.get_conversation(&format!("grp:{gid}")).ok().flatten();
+                        !accepts_incoming(existing.as_ref(), ConversationKind::Group, &dec.sender_pubkey)
+                    };
+                if defer_seen_for_unset_group {
+                    continue;
+                }
                 if dec.content.starts_with(NOSTR_SMALL_MEDIA_CHUNK_PREFIX) {
                     if seen_chunk_wraps.len() >= CHUNK_WRAP_DEDUP_CAP {
                         seen_chunk_wraps
@@ -217,8 +249,6 @@ impl EchoEngine {
                         }
                     }
                 }
-                let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
-                let outgoing = dec.sender_pubkey == my_pk;
 
                 // 1. P2P 加密信令控制包（仅放行未拉黑的联系人或同群成员，防陌生人/黑名单探测 IP）
                 if let Some(raw_sig) = dec.content.strip_prefix(P2P_SIGNAL_PREFIX) {
@@ -506,13 +536,18 @@ impl EchoEngine {
                             .flatten()
                             .unwrap_or_else(|| "我".to_string())
                     } else {
-                        st.find_contact_by_pubkey(&dec.sender_pubkey)
-                            .ok()
-                            .flatten()
-                            .map(|c| c.name)
-                            .unwrap_or_else(|| {
-                                format!("{}…", &dec.sender_pubkey[..8.min(dec.sender_pubkey.len())])
-                            })
+                        if let Some(mut c) = st.find_contact_by_pubkey(&dec.sender_pubkey).ok().flatten() {
+                            // 收到已邀请好友发来的 E2EE 私聊即证明双向互通，自动升格为 mutual
+                            if conv_kind == ConversationKind::Direct && c.trust_state == "invited" {
+                                c.trust_state = "mutual".to_string();
+                                c.updated_at = now_unix_secs();
+                                let _ = st.upsert_contact(&c);
+                                EchoEngine::push_event(&events, CoreEvent::ContactUpdated { contact: c.clone() });
+                            }
+                            c.name
+                        } else {
+                            format!("{}…", &dec.sender_pubkey[..8.min(dec.sender_pubkey.len())])
+                        }
                     };
 
                     if existing.is_none() {
@@ -617,13 +652,22 @@ impl EchoEngine {
                 };
 
                 if let Some(received) = inserted {
-                    let msg = &received.message;
+                    let msg = received.message.clone();
+                    let is_accepted_dm = !outgoing
+                        && conv_kind == ConversationKind::Direct
+                        && received
+                            .conversation
+                            .as_ref()
+                            .is_some_and(|c| c.request_state == "accepted");
+                    // 先把新消息推送到前端渲染，再异步处理回执与预热，消除额外的首帧延迟
+                    received.notify(&events);
+                    let now_secs = now_unix_secs();
                     if let Some((fetch_mid, fetch_sha, missing)) = pending_media_fetch {
                         if msg.attachment_path.is_none() {
                             {
                                 let st = storage.guard();
                                 if st.media_dir() != expected_media.as_path() { continue; }
-                                let _ = st.schedule_media_ref(&fetch_mid, now_unix_secs());
+                                let _ = st.schedule_media_ref(&fetch_mid, now_secs);
                             }
                             fetch_cooldown.insert((my_pk.clone(), msg.sender_id.clone(), fetch_mid.clone()),
                                 (Instant::now() + Duration::from_secs(15), 1));
@@ -631,31 +675,33 @@ impl EchoEngine {
                                 message_id: fetch_mid,
                                 sha256: fetch_sha,
                                 missing_chunks: missing,
-                                ts: now_unix_secs(),
+                                ts: now_secs,
                             };
                             let node = p2p_node.guard().clone();
                             send_control(node, &pool, &kp, &msg.sender_id, req);
                         }
                     }
-                    if complete_payload {
-                        acknowledge_received(&storage, &kp, &pool, None, msg);
-                    }
-                    // 收到已接受私聊好友的新消息后，静默在后台预热 P2P 隧道，供后续图片/文字秒传
-                    if !outgoing
-                        && conv_kind == ConversationKind::Direct
-                        && received
-                            .conversation
-                            .as_ref()
-                            .is_some_and(|c| c.request_state == "accepted")
+                    // 仅对实时或最近 10 分钟内的消息发送送达回执，避免重启历史补拉时爆发回执风暴触发限流；
+                    // 若已有活跃 P2P 会话则优先走 P2P 毫秒级回执。
+                    if complete_payload
+                        && (is_live || now_secs.saturating_sub(msg.created_at) <= 600)
                     {
+                        let active_node = p2p_node
+                            .guard()
+                            .clone()
+                            .filter(|n| n.has_active_session(&msg.sender_id));
+                        acknowledge_received(&storage, &kp, &pool, active_node, &msg);
+                    }
+                    // 仅在收到实时新私聊消息（2 分钟内）时静默预热 P2P，严禁历史回放刷爆中继
+                    if is_live && is_accepted_dm && now_secs.saturating_sub(msg.created_at) <= 120 {
                         connections::try_prewarm_p2p_with(
                             &rt_handle,
                             &p2p_node,
                             &prewarm_cooldown,
+                            &fail_cooldown,
                             &msg.sender_id,
                         );
                     }
-                    received.notify(&events);
                 }
             }
         });
@@ -899,10 +945,11 @@ impl EchoEngine {
                     ReceivedMessage::persist(&st, m, false)
                 };
                 if let Some(received) = inserted {
+                    let msg = received.message.clone();
+                    received.notify(&events);
                     let keypair = keys.guard().clone();
                     let node = p2p_node.guard().clone();
-                    acknowledge_received(&storage, &keypair, &pool, node, &received.message);
-                    received.notify(&events);
+                    acknowledge_received(&storage, &keypair, &pool, node, &msg);
                 }
             }
         });
