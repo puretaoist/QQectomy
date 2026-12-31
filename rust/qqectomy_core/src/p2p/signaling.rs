@@ -2,38 +2,121 @@
 
 use super::*;
 
-fn spawn_port_spray(
+/// 无放回全端口空间洗牌（1024..=65535），供多轮生日打洞按游标严格不重复扫描。
+pub(super) fn build_shuffled_port_pool() -> Vec<u16> {
+    let mut ports: Vec<u16> = (1024u16..=65535u16).collect();
+    let mut rng_buf = [0u8; 4];
+    for i in (1..ports.len()).rev() {
+        OsRng.fill_bytes(&mut rng_buf);
+        let j = (u32::from_le_bytes(rng_buf) as usize) % (i + 1);
+        ports.swap(i, j);
+    }
+    ports
+}
+
+/// EasySymmetric 方向性 50 端口预扫列表：先按实测步长方向顺扫 50 个预测端口，再补小范围邻域（±6）。
+pub(super) fn build_easy_symmetric_ports(base_port: u16, stride: i32) -> Vec<u16> {
+    let base = base_port as i32;
+    let stride_eff = if stride == 0 { 1 } else { stride };
+    let mut ports = Vec::with_capacity(64);
+    for k in 1..=50 {
+        let p = base + stride_eff * k;
+        if (1024..=65535).contains(&p) {
+            let port = p as u16;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    for d in -6..=6 {
+        if d == 0 {
+            continue;
+        }
+        let p = base + d;
+        if (1024..=65535).contains(&p) {
+            let port = p as u16;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+/// 节流喷射多轮无放回端口（覆盖多公网 IPv4 出口池，每端口 1ms 节流防家用路由器丢包）。
+#[allow(clippy::too_many_arguments)]
+fn spawn_non_repeating_spray(
     sock: Arc<UdpSocket>,
-    peer_ip: IpAddr,
-    ports: Vec<u16>,
+    peer_ips: Vec<IpAddr>,
+    prefix_ports: Vec<u16>,
     probe_pkt: Vec<u8>,
-    round_pause_ms: u64,
+    sym_lock: Arc<tokio::sync::Mutex<()>>,
     cancel: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
-        let deadline = Instant::now() + Duration::from_millis(5000);
-        while Instant::now() < deadline
-            && !cancel.load(Ordering::SeqCst)
-            && !shutdown.load(Ordering::SeqCst)
-        {
-            for chunk in ports.chunks(32) {
+        // try_cone_before_sym 抢跑窗口：先给主套接字 250ms 让 FullCone / UPnP / LAN / IPv6 1 RTT 直接成链
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = sym_lock.lock_owned().await;
+        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(5500);
+
+        // 1. 若有 EasySymmetric 50 端口方向预测列表，先发 2 轮低流量预扫（仅为随机扫的 1/20）
+        if !prefix_ports.is_empty() {
+            for _round in 0..2 {
                 if Instant::now() >= deadline
                     || cancel.load(Ordering::SeqCst)
                     || shutdown.load(Ordering::SeqCst)
                 {
-                    break;
+                    return;
                 }
-                for &port in chunk {
-                    let _ = sock
-                        .send_to(&probe_pkt, SocketAddr::new(peer_ip, port))
-                        .await;
+                for chunk in prefix_ports.chunks(16) {
+                    if Instant::now() >= deadline
+                        || cancel.load(Ordering::SeqCst)
+                        || shutdown.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    for &port in chunk {
+                        for &ip in &peer_ips {
+                            let _ = sock.send_to(&probe_pkt, SocketAddr::new(ip, port)).await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(16)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(15)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            if round_pause_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(round_pause_ms)).await;
+        }
+
+        // 2. 无放回洗牌全端口空间按游标分轮扫描（每轮 700 端口，3 轮覆盖 2100 个严格不同端口，配合对端 84 socket 达 ~93% 命中率）
+        let pool = build_shuffled_port_pool();
+        let mut cursor = 0usize;
+        for round in 0..3 {
+            let round_budget = if round < 2 { 700 } else { 500 };
+            let end = (cursor + round_budget).min(pool.len());
+            for &port in &pool[cursor..end] {
+                if Instant::now() >= deadline
+                    || cancel.load(Ordering::SeqCst)
+                    || shutdown.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                for &ip in &peer_ips {
+                    let _ = sock.send_to(&probe_pkt, SocketAddr::new(ip, port)).await;
+                }
+                // 1ms 节流避免突发千包触发路由/Wi-Fi anti-flood 丢包
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            cursor = end;
+            if cursor >= pool.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     });
 }
@@ -81,7 +164,12 @@ impl P2pActor {
         }
     }
 
-    /// EasyTier 风格非对称 / 双 EasySymmetric NAT 打洞（端口预测喷射 + 128 套接字分阶段生日攻击）。
+    /// EasyTier 风格非对称 / 双 EasySymmetric NAT 打洞：
+    /// - 250ms 抢跑窗口优先让 Cone/UPnP/LAN/IPv6 主通道直接成链；
+    /// - 全局 `sym_punch_lock` 串行化对称打洞，防止多联系人并发上线打爆 NAT conntrack 表；
+    /// - Cone → HardSym：3 轮无放回洗牌扫描 + 1ms 节流 + 多公网 IPv4 覆盖；
+    /// - HardSym → Cone：84 套接字跨轮保活 + 跨 Nostr 延迟多次重探；
+    /// - EasySym ↔ EasySym：双端 25 套接字互打预测偏移窗口（攻克双端 4G/5G 顺序 CGNAT）。
     pub(super) fn maybe_start_asymmetric_punch(&mut self, peer_pubkey: &str) {
         let local_nat = self.nat_type_v4;
         let Some(sess) = self.sessions_by_peer.get_mut(peer_pubkey) else {
@@ -99,6 +187,10 @@ impl P2pActor {
         else {
             return;
         };
+        // 防 Windows Clash/VPN TUN 自环：若目标路由落入虚拟网卡则不发无效打洞包
+        if route_uses_virtual_tun(peer_pub_v4) {
+            return;
+        }
 
         let is_cone_to_sym = local_nat == NatType::Cone && peer_nat.is_symmetric();
         let is_sym_to_cone = local_nat.is_symmetric() && peer_nat == NatType::Cone;
@@ -123,66 +215,73 @@ impl P2pActor {
         sess.punch_started = true;
         sess.punch_cancel = Some(cancel.clone());
         let shutdown = self.shutdown_flag.clone();
+        let sym_lock = self.sym_punch_lock.clone();
 
-        if is_cone_to_sym || is_easy_sym_pair {
+        if is_cone_to_sym {
             let sock = self.socket.clone();
-            let peer_ip = peer_pub_v4.ip();
-            match peer_nat {
-                NatType::EasySymmetric { stride } => {
-                    let base = peer_pub_v4.port() as i32;
-                    let stride_eff = if stride == 0 { 1 } else { stride };
-                    let mut ports = Vec::new();
-                    for k in -8..=24 {
-                        let p = base + stride_eff * k;
-                        if (1024..=65535).contains(&p) {
-                            let port = p as u16;
-                            if !ports.contains(&port) {
-                                ports.push(port);
-                            }
-                        }
-                    }
-                    for d in -8..=8 {
-                        if d == 0 {
-                            continue;
-                        }
-                        let p = base + d;
-                        if (1024..=65535).contains(&p) {
-                            let port = p as u16;
-                            if !ports.contains(&port) {
-                                ports.push(port);
-                            }
-                        }
-                    }
-                    spawn_port_spray(sock, peer_ip, ports, probe_pkt, 100, cancel, shutdown);
+            let mut peer_ips = vec![peer_pub_v4.ip()];
+            for &ip in &sess.peer_public_ipv4s {
+                if !peer_ips.contains(&ip) {
+                    peer_ips.push(ip);
                 }
-                NatType::HardSymmetric => {
-                    // 1024 随机端口 × 对端 128 套接字 → 生日碰撞概率由 ~31% 提升至 ~87%
-                    let mut ports = Vec::with_capacity(1024);
-                    let mut seen = HashSet::with_capacity(1024);
-                    let mut rng_buf = [0u8; 2];
-                    while ports.len() < 1024 {
-                        OsRng.fill_bytes(&mut rng_buf);
-                        let raw = u16::from_be_bytes(rng_buf);
-                        let port = 1024 + (raw % 64512);
-                        if seen.insert(port) {
-                            ports.push(port);
-                        }
-                    }
-                    spawn_port_spray(sock, peer_ip, ports, probe_pkt, 40, cancel, shutdown);
-                }
-                _ => {}
             }
-        } else if is_sym_to_cone {
+            let prefix_ports = match peer_nat {
+                NatType::EasySymmetric { stride } => {
+                    build_easy_symmetric_ports(peer_pub_v4.port(), stride)
+                }
+                _ => Vec::new(),
+            };
+            spawn_non_repeating_spray(
+                sock,
+                peer_ips,
+                prefix_ports,
+                probe_pkt,
+                sym_lock,
+                cancel,
+                shutdown,
+            );
+        } else if is_sym_to_cone || is_easy_sym_pair {
             let sid = sess.session_id;
             let expected_peer = sess.peer_pubkey.clone();
             let my_pk = self.keys.pubkey_hex();
             let expected_role = if sess.initiator { 2 } else { 1 };
             let known_peer_eph = sess.peer_eph_hex.clone();
             let cmd_tx = self.cmd_tx.clone();
+            // HardSym → Cone 开 84 套接字保活（控制 conntrack 占用）；双 EasySym 各开 25 套接字互打预测偏移窗口
+            let socket_count = if is_easy_sym_pair { 25usize } else { 84usize };
+            let target_addrs: Vec<SocketAddr> = if is_easy_sym_pair {
+                let stride = match peer_nat {
+                    NatType::EasySymmetric { stride } if stride != 0 => stride,
+                    _ => 1,
+                };
+                let mut addrs = Vec::with_capacity(4);
+                // 聚焦对端新开 25 套接字后的核心端口窗口（base + stride*12 / *20 / *28）
+                for offset in [12i32, 20, 28] {
+                    let p = (peer_pub_v4.port() as i32) + stride * offset;
+                    if (1024..=65535).contains(&p) {
+                        addrs.push(SocketAddr::new(peer_pub_v4.ip(), p as u16));
+                    }
+                }
+                if addrs.is_empty() {
+                    addrs.push(peer_pub_v4);
+                }
+                addrs
+            } else {
+                vec![peer_pub_v4]
+            };
 
             tokio::spawn(async move {
-                let mut sockets = Vec::with_capacity(128);
-                for _ in 0..128 {
+                // try_cone_before_sym 抢跑等待：若主套接字 250ms 内已直连成功，零额外套接字开销
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _guard = sym_lock.lock_owned().await;
+                if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                let mut sockets = Vec::with_capacity(socket_count);
+                for _ in 0..socket_count {
                     if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
                         return;
                     }
@@ -236,14 +335,13 @@ impl P2pActor {
                 }
                 drop(win_tx);
 
-                // 分批节流发射并跨 Nostr 信令延迟窗口多次重探（0ms / 350ms / 900ms / 1700ms / 2600ms），
-                // 避免在对端尚未收到 Answer 开洞前就耗尽探测或触发 CGNAT 新流频控。
+                // 84/25 套接字跨轮保活并跨越 Nostr 延迟窗口分批重探（0 / 350 / 900 / 1700 / 2600 / 3600ms）
                 let resend_sockets = sockets.clone();
                 let resend_pkt = probe_pkt;
                 let resend_cancel = cancel.clone();
                 let resend_shutdown = shutdown.clone();
                 let resend_handle = tokio::spawn(async move {
-                    for delay_ms in [0u64, 350, 550, 800, 900] {
+                    for delay_ms in [0u64, 350, 550, 800, 900, 1000] {
                         if delay_ms > 0 {
                             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         }
@@ -252,21 +350,23 @@ impl P2pActor {
                         {
                             return;
                         }
-                        for chunk in resend_sockets.chunks(16) {
+                        for chunk in resend_sockets.chunks(14) {
                             if resend_cancel.load(Ordering::SeqCst)
                                 || resend_shutdown.load(Ordering::SeqCst)
                             {
                                 return;
                             }
                             for s in chunk {
-                                let _ = s.send_to(&resend_pkt, peer_pub_v4).await;
+                                for &dst in &target_addrs {
+                                    let _ = s.send_to(&resend_pkt, dst).await;
+                                }
                             }
                             tokio::time::sleep(Duration::from_millis(15)).await;
                         }
                     }
                 });
 
-                let deadline = tokio::time::sleep(Duration::from_secs(5));
+                let deadline = tokio::time::sleep(Duration::from_secs(6));
                 tokio::pin!(deadline);
                 let mut check = tokio::time::interval(Duration::from_millis(50));
 
@@ -440,10 +540,12 @@ impl P2pActor {
             return;
         };
         if let Some(addr) = sess.remote_addr {
-            let _ = self.send_raw_to(&pkt, addr, sess.aux_socket.as_ref()).await;
+            if !route_uses_virtual_tun(addr) {
+                let _ = self.send_raw_to(&pkt, addr, sess.aux_socket.as_ref()).await;
+            }
         }
         for &c in &sess.candidates {
-            if Some(c) != sess.remote_addr {
+            if Some(c) != sess.remote_addr && !route_uses_virtual_tun(c) {
                 let _ = self.send_raw_to(&pkt, c, sess.aux_socket.as_ref()).await;
             }
         }
@@ -508,12 +610,12 @@ impl P2pActor {
             .iter()
             .filter_map(|c| c.addr.parse::<SocketAddr>().ok())
             .collect();
-        let srflx_v4: Option<SocketAddr> = env
+        let srflx_v4s: Vec<SocketAddr> = env
             .candidates
             .iter()
             .filter(|c| c.kind == CandidateKind::Srflx)
             .filter_map(|c| c.addr.parse::<SocketAddr>().ok())
-            .find(|a| match a {
+            .filter(|a| match a {
                 SocketAddr::V4(v4) => {
                     let ip = *v4.ip();
                     !ip.is_private()
@@ -524,7 +626,18 @@ impl P2pActor {
                         && !is_cgnat_ipv4(ip)
                 }
                 SocketAddr::V6(_) => false,
-            });
+            })
+            .collect();
+        let srflx_v4 = srflx_v4s.first().copied();
+        let peer_pub_ips: Vec<IpAddr> = {
+            let mut ips = Vec::new();
+            for a in &srflx_v4s {
+                if !ips.contains(&a.ip()) {
+                    ips.push(a.ip());
+                }
+            }
+            ips
+        };
 
         match env.kind {
             SignalKind::Offer => {
@@ -558,14 +671,14 @@ impl P2pActor {
                         return;
                     }
                     if existing.connected {
+                        // 仅拒绝更早时间戳的迟到 Offer，以及正在传文件时的并发重复 Offer；
+                        // 允许对端在同秒断线重连后携带新 session_id 立即重建会话。
                         let peer_older = existing
                             .peer_offer_ts
-                            .is_some_and(|prev| env.ts <= prev);
-                        let recently_alive = existing.last_activity.elapsed() < Duration::from_secs(5)
-                            || has_active_transfer;
+                            .is_some_and(|prev| env.ts < prev);
                         if peer_older
                             || env.ts < existing.last_seen_unix.saturating_sub(30)
-                            || (recently_alive && env.ts <= existing.last_seen_unix + 5)
+                            || (has_active_transfer && env.ts <= existing.last_seen_unix + 5)
                         {
                             return;
                         }
@@ -605,6 +718,7 @@ impl P2pActor {
                     PeerSession::new(from_pubkey.clone(), sid, false, my_eph, default_timeout);
                 sess.peer_nat_type = env.nat_type;
                 sess.peer_srflx_v4 = srflx_v4;
+                sess.peer_public_ipv4s = peer_pub_ips;
                 sess.peer_offer_ts = Some(env.ts);
                 sess.candidates = parsed_cands;
                 if sess.ensure_keys(&env.ephemeral_pubkey_hex).is_err() {
@@ -642,6 +756,11 @@ impl P2pActor {
                         }
                         if srflx_v4.is_some() {
                             sess.peer_srflx_v4 = srflx_v4;
+                        }
+                        for ip in &peer_pub_ips {
+                            if !sess.peer_public_ipv4s.contains(ip) {
+                                sess.peer_public_ipv4s.push(*ip);
+                            }
                         }
                         let mut added_cand = false;
                         for a in parsed_cands {
@@ -707,10 +826,15 @@ impl P2pActor {
             tx_id.copy_from_slice(&buf[8..20]);
             if let Some((srv_addr, _sent_at)) = self.pending_stun.remove(&tx_id) {
                 if let Some(mapped) = parse_stun_binding_response(buf, &tx_id) {
+                    // 缓存已实测连通的活跃 STUN 节点，后续稳态保活与跨 socket 步长探测直接复用
+                    if !self.active_stun_addrs.contains(&srv_addr) {
+                        self.active_stun_addrs.push(srv_addr);
+                    }
                     let now = Instant::now();
                     let mut changed = false;
                     let mut pub_addr_changed = false;
                     let mut pub_ip_changed = false;
+                    let mut probe_cross_socket: Option<(IpAddr, u16)> = None;
                     match mapped {
                         SocketAddr::V4(_) => {
                             // 切网导致公网 IP 变更时清空旧网络的 STUN 观测，并刷新本机网卡候选
@@ -719,6 +843,7 @@ impl P2pActor {
                                 .is_some_and(|prev| prev.ip() != mapped.ip())
                             {
                                 self.stun_observations_v4.clear();
+                                self.cross_socket_probed = false;
                                 pub_ip_changed = true;
                             }
                             if self.public_addr != Some(mapped) {
@@ -742,6 +867,11 @@ impl P2pActor {
                                     self.nat_type_v4 = new_nat;
                                     changed = true;
                                 }
+                                if matches!(self.nat_type_v4, NatType::EasySymmetric { .. })
+                                    && !self.cross_socket_probed
+                                {
+                                    probe_cross_socket = Some((mapped.ip(), mapped.port()));
+                                }
                             }
                         }
                         SocketAddr::V6(v6) => {
@@ -753,6 +883,9 @@ impl P2pActor {
                                 pub_addr_changed = true;
                             }
                         }
+                    }
+                    if let Some((ip, port)) = probe_cross_socket {
+                        self.trigger_cross_socket_stride_probe(ip, port);
                     }
                     if pub_ip_changed && !self.has_explicit_bind {
                         self.refresh_local_candidates();
@@ -886,6 +1019,7 @@ impl P2pActor {
                                 became_connected = true;
                             } else {
                                 sess.last_activity = Instant::now();
+                                sess.tx_since_rx = None;
                                 sess.last_seen_unix = now_unix_secs();
                             }
                             pt

@@ -11,7 +11,9 @@ use crate::accounts::{
 };
 use crate::crypto::EchoKeyPair;
 use crate::models::{AccountSummary, CoreEvent, EmailConfig, Identity};
-use crate::nostr::{now_unix_secs, NostrEvent, NostrPool, DEFAULT_RELAYS};
+use crate::nostr::{
+    now_unix_secs, NostrEvent, NostrPool, DEFAULT_RELAYS, LEGACY_REJECTING_DEFAULT_RELAYS,
+};
 use crate::p2p::{OutboundSignal, P2pIncomingEvent, P2pNode};
 use crate::social::valid_avatar_sha256;
 use crate::storage::Storage;
@@ -138,11 +140,28 @@ impl EchoEngine {
             let _ = storage.set_meta("display_name", default_display_name);
         }
 
-        // 若该账号尚无任何 Relay，自动写入默认国内直连中继
-        if storage.list_relays().map_err(|e| e.to_string())?.is_empty() {
+        // 若该账号尚无任何 Relay，自动写入默认国内直连可发可收中继；
+        // 老账号升级时执行一次性无损迁移：移除旧默认中实测拒收 CN/非白名单的地址并补齐可用默认中继（保留用户自定义中继）。
+        let existing_relays = storage.list_relays().map_err(|e| e.to_string())?;
+        if existing_relays.is_empty() {
             for r in DEFAULT_RELAYS {
                 let _ = storage.upsert_relay(r, true);
             }
+            let _ = storage.set_meta("default_relays_migrated_v2", "1");
+        } else if storage
+            .get_meta("default_relays_migrated_v2")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("1")
+        {
+            for bad in LEGACY_REJECTING_DEFAULT_RELAYS {
+                let _ = storage.remove_relay(bad);
+            }
+            for r in DEFAULT_RELAYS {
+                let _ = storage.upsert_relay(r, true);
+            }
+            let _ = storage.set_meta("default_relays_migrated_v2", "1");
         }
 
         // 防御性清理：若意外存在明文 secret_hex 或 email auth_code，一并迁入保险箱并清除

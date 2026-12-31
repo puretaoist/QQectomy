@@ -124,6 +124,7 @@ pub(super) struct PeerSession {
     pub(super) peer_eph_hex: Option<String>,
     pub(super) peer_nat_type: Option<NatType>,
     pub(super) peer_srflx_v4: Option<SocketAddr>,
+    pub(super) peer_public_ipv4s: Vec<IpAddr>,
     pub(super) peer_offer_ts: Option<i64>,
     pub(super) candidates: Vec<SocketAddr>,
     pub(super) remote_addr: Option<SocketAddr>,
@@ -138,6 +139,8 @@ pub(super) struct PeerSession {
     pub(super) tx_seq: u64,
     pub(super) replay: BitReplayWindow<128>,
     pub(super) last_activity: Instant,
+    /// 自上次收到有效回包后的首次发包时刻（用于 `tx && !rx` 单向黑洞检测，收到回包即清零）。
+    pub(super) tx_since_rx: Option<Instant>,
     pub(super) last_keepalive_sent: Option<Instant>,
     pub(super) last_signal_sent: Instant,
     pub(super) signal_retries: u8,
@@ -169,6 +172,7 @@ impl PeerSession {
             peer_eph_hex: None,
             peer_nat_type: None,
             peer_srflx_v4: None,
+            peer_public_ipv4s: Vec::new(),
             peer_offer_ts: None,
             candidates: Vec::new(),
             remote_addr: None,
@@ -183,6 +187,7 @@ impl PeerSession {
             tx_seq: 0,
             replay: BitReplayWindow::default(),
             last_activity: now,
+            tx_since_rx: None,
             last_keepalive_sent: None,
             last_signal_sent: now,
             signal_retries: 0,
@@ -277,6 +282,7 @@ impl PeerSession {
     pub(super) fn notify_connected(&mut self) {
         self.connected = true;
         self.last_activity = Instant::now();
+        self.tx_since_rx = None;
         self.last_seen_unix = now_unix_secs();
         for w in self.connect_waiters.drain(..) {
             let _ = w.send(Ok(()));
@@ -285,10 +291,11 @@ impl PeerSession {
 }
 
 impl P2pActor {
-    pub(super) async fn send_encrypted_frame(
+    pub(super) async fn send_encrypted_frame_inner(
         &mut self,
         peer_pubkey: &str,
         payload: &[u8],
+        track_tx: bool,
     ) -> Result<(), P2pError> {
         let (pkt, addr, aux_socket) = {
             let sess = self
@@ -300,9 +307,21 @@ impl P2pActor {
             }
             let addr = sess.remote_addr.ok_or(P2pError::NotConnected)?;
             let pkt = sess.encrypt_data(payload)?;
+            if track_tx {
+                sess.tx_since_rx.get_or_insert_with(Instant::now);
+            }
             (pkt, addr, sess.aux_socket.clone())
         };
         self.send_raw_to(&pkt, addr, aux_socket.as_ref()).await
+    }
+
+    pub(super) async fn send_encrypted_frame(
+        &mut self,
+        peer_pubkey: &str,
+        payload: &[u8],
+    ) -> Result<(), P2pError> {
+        self.send_encrypted_frame_inner(peer_pubkey, payload, true)
+            .await
     }
 
     pub(super) async fn send_control_frame(
@@ -314,6 +333,8 @@ impl P2pActor {
         let mut payload = Vec::with_capacity(1 + json_bytes.len());
         payload.push(FRAME_JSON);
         payload.extend_from_slice(&json_bytes);
-        self.send_encrypted_frame(peer_pubkey, &payload).await
+        let track_tx = !matches!(frame, ControlFrame::Keepalive | ControlFrame::KeepaliveAck);
+        self.send_encrypted_frame_inner(peer_pubkey, &payload, track_tx)
+            .await
     }
 }

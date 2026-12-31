@@ -42,6 +42,8 @@ pub use stun::{build_stun_binding_request, parse_stun_binding_response};
 
 use protocol::*;
 use session::*;
+#[cfg(test)]
+use signaling::*;
 use stun::*;
 use transfer::*;
 
@@ -97,6 +99,7 @@ enum ActorCmd {
     },
     RefreshStun,
     StunResolved(Vec<SocketAddr>),
+    CrossSocketStride(i32),
     BirthdayWin {
         peer_pubkey: String,
         session_id: [u8; 16],
@@ -214,9 +217,12 @@ impl P2pNode {
                 pending_stun: HashMap::new(),
                 stun_observations_v4: HashMap::new(),
                 resolved_stun_addrs: Vec::new(),
+                active_stun_addrs: Vec::new(),
                 last_stun_keepalive: Instant::now(),
                 stun_retry_attempts: 0,
+                cross_socket_probed: false,
                 last_trickle_at: None,
+                sym_punch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 sessions_by_peer: HashMap::new(),
                 peer_by_session: HashMap::new(),
                 outgoing_transfers: HashMap::new(),
@@ -371,9 +377,12 @@ struct P2pActor {
     pending_stun: HashMap<[u8; 12], (SocketAddr, Instant)>,
     stun_observations_v4: HashMap<SocketAddr, (SocketAddr, Instant)>,
     resolved_stun_addrs: Vec<SocketAddr>,
+    active_stun_addrs: Vec<SocketAddr>,
     last_stun_keepalive: Instant,
     stun_retry_attempts: u8,
+    cross_socket_probed: bool,
     last_trickle_at: Option<Instant>,
+    sym_punch_lock: Arc<tokio::sync::Mutex<()>>,
     sessions_by_peer: HashMap<String, PeerSession>,
     peer_by_session: HashMap<[u8; 16], String>,
     outgoing_transfers: HashMap<String, OutgoingTransfer>,
@@ -463,7 +472,9 @@ impl P2pActor {
                         ActorCmd::RefreshStun => {
                             self.stun_observations_v4.clear();
                             self.resolved_stun_addrs.clear();
+                            self.active_stun_addrs.clear();
                             self.stun_retry_attempts = 0;
+                            self.cross_socket_probed = false;
                             if !self.has_explicit_bind {
                                 self.refresh_local_candidates();
                                 self.publish_status();
@@ -475,6 +486,16 @@ impl P2pActor {
                                 self.resolved_stun_addrs = addrs;
                                 self.stun_retry_attempts = 0;
                                 self.send_stun_requests_to_cached().await;
+                            }
+                        }
+                        ActorCmd::CrossSocketStride(delta) => {
+                            if matches!(self.nat_type_v4, NatType::EasySymmetric { .. })
+                                && delta != 0
+                                && delta.abs() < 100
+                            {
+                                self.nat_type_v4 = NatType::EasySymmetric { stride: delta };
+                                self.publish_status();
+                                self.trickle_candidates_to_handshaking();
                             }
                         }
                         ActorCmd::BirthdayWin {
@@ -684,9 +705,27 @@ impl P2pActor {
                 }
             } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_IDLE_SECS) {
                 expired.push(peer.clone());
+            } else if sess
+                .tx_since_rx
+                .is_some_and(|tx0| now.saturating_duration_since(tx0) >= Duration::from_secs(7))
+            {
+                // EasyTier 风格单向黑洞快检：发出业务包后连续 7s 零回包（tx && !rx），立刻淘汰假死会话而非傻等 24s
+                expired.push(peer.clone());
+            } else if sess
+                .tx_since_rx
+                .is_some_and(|tx0| now.saturating_duration_since(tx0) >= Duration::from_secs(2))
+            {
+                // 发出业务包 2s 无回包时把探活间隔复位到 1.5s，快速验证链路活性
+                let due = sess
+                    .last_keepalive_sent
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1500));
+                if due {
+                    sess.last_keepalive_sent = Some(now);
+                    to_keepalive.push(peer.clone());
+                }
             } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_KEEPALIVE_SECS)
             {
-                // 10s 无活动后每 3s 发一次加密 Keepalive，快速维持 NAT 映射并在 24s 内识别死链
+                // 空闲 10s 后每 3s 发一次加密 Keepalive，快速维持 NAT 映射并在 24s 内识别死链
                 let due = sess
                     .last_keepalive_sent
                     .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3));

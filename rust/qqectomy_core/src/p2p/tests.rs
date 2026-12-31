@@ -1062,3 +1062,21 @@ fn peer_public_ipv4_excludes_cgnat_and_tun_and_picks_real_public() {
         "stun"
     );
 }
+
+#[test]
+fn shuffled_port_pool_is_strictly_unique_and_easy_sym_ports_follow_direction() {
+    let pool = build_shuffled_port_pool();
+    assert_eq!(pool.len(), (65535 - 1024 + 1) as usize);
+    let uniq: HashSet<u16> = pool.iter().copied().collect();
+    assert_eq!(uniq.len(), pool.len());
+    assert!(pool.iter().all(|&p| p >= 1024));
+
+    let inc_ports = build_easy_symmetric_ports(40000, 2);
+    assert_eq!(inc_ports[0], 40002);
+    assert_eq!(inc_ports[49], 40100);
+    assert!(inc_ports.contains(&39994));
+
+    let dec_ports = build_easy_symmetric_ports(40000, -3);
+    assert_eq!(dec_ports[0], 39997);
+    assert_eq!(dec_ports[49], 39850);
+}

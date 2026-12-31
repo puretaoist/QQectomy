@@ -94,6 +94,23 @@ pub(super) fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
     octets[0] == 100 && (octets[1] & 0xC0) == 64
 }
 
+/// 检测发往目标 IPv4 的 OS 路由是否落入 Clash/VPN Fake-IP TUN 虚拟网卡（198.18.0.0/15），防止打洞自环。
+pub(super) fn route_uses_virtual_tun(target: SocketAddr) -> bool {
+    let SocketAddr::V4(_) = target else {
+        return false;
+    };
+    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if sock.connect(target).is_err() {
+        return false;
+    }
+    match sock.local_addr() {
+        Ok(SocketAddr::V4(v4)) => is_virtual_tun_ipv4(*v4.ip()),
+        _ => false,
+    }
+}
+
 /// 探测本机多网卡真实局域网/公网出网 IPv4（UDP connect 仅查询路由表，不发送任何数据包）。
 pub(super) fn detect_local_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
@@ -355,6 +372,17 @@ impl P2pActor {
                 });
             }
         }
+        // 多出口 IPv4 CGNAT 场景下补充观测到的其余公网 Srflx 候选，供对端非对称打洞覆盖全部出口 IP
+        for &(mapped, _) in self.stun_observations_v4.values() {
+            let s = mapped.to_string();
+            if !out.iter().any(|c| c.addr == s) {
+                out.push(P2pCandidate {
+                    kind: CandidateKind::Srflx,
+                    addr: s,
+                    priority: 95,
+                });
+            }
+        }
         out
     }
 
@@ -458,23 +486,75 @@ impl P2pActor {
         // 清理超过 6s 的旧轮次 STUN 观测，防止 NAT 端口自然轮换后混入旧端口把 Cone 误判为 HardSymmetric
         self.stun_observations_v4
             .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(6));
-        let targets = self.resolved_stun_addrs.clone();
+        let discovering = self.public_addr.is_none() || self.nat_type_v4 == NatType::Unknown;
+        // 稳态保活优先只打已测通的活跃 STUN 节点（最多 4 台），冷启动/未知 NAT 阶段双发防移动网单包丢失
+        let targets: Vec<SocketAddr> = if !discovering && !self.active_stun_addrs.is_empty() {
+            self.active_stun_addrs.iter().take(4).copied().collect()
+        } else {
+            self.resolved_stun_addrs.clone()
+        };
+        let repeat = if discovering { 2 } else { 1 };
         for srv_addr in targets {
+            for _ in 0..repeat {
+                let mut tx_id = [0u8; 12];
+                OsRng.fill_bytes(&mut tx_id);
+                let pkt = build_stun_binding_request(tx_id);
+                let sent = if srv_addr.is_ipv6() {
+                    if let Some(ref s6) = self.socket_v6 {
+                        s6.send_to(&pkt, srv_addr).await.is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    self.socket.send_to(&pkt, srv_addr).await.is_ok()
+                };
+                if sent {
+                    self.pending_stun.insert(tx_id, (srv_addr, now));
+                }
+            }
+        }
+    }
+
+    /// 跨 Socket 端口步长探测：初判 EasySymmetric 时临时另开 1 个 UDP socket 查活跃 STUN，
+    /// 测出真实的新开 socket 端口增减方向（EasyInc / EasyDec），大幅提高 50 端口预扫与双 EasySym 打洞命中率。
+    pub(super) fn trigger_cross_socket_stride_probe(&mut self, base_ip: IpAddr, base_port: u16) {
+        if self.cross_socket_probed {
+            return;
+        }
+        let Some(srv_addr) = self
+            .active_stun_addrs
+            .iter()
+            .chain(self.resolved_stun_addrs.iter())
+            .copied()
+            .find(|a| a.is_ipv4())
+        else {
+            return;
+        };
+        self.cross_socket_probed = true;
+        let cmd_tx = self.cmd_tx.clone();
+        tokio::spawn(async move {
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                return;
+            };
             let mut tx_id = [0u8; 12];
             OsRng.fill_bytes(&mut tx_id);
             let pkt = build_stun_binding_request(tx_id);
-            let sent = if srv_addr.is_ipv6() {
-                if let Some(ref s6) = self.socket_v6 {
-                    s6.send_to(&pkt, srv_addr).await.is_ok()
-                } else {
-                    false
-                }
-            } else {
-                self.socket.send_to(&pkt, srv_addr).await.is_ok()
-            };
-            if sent {
-                self.pending_stun.insert(tx_id, (srv_addr, now));
+            if sock.send_to(&pkt, srv_addr).await.is_err() {
+                return;
             }
-        }
+            let mut buf = [0u8; 512];
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await
+            {
+                if let Some(mapped) = parse_stun_binding_response(&buf[..n], &tx_id) {
+                    if mapped.ip() == base_ip {
+                        let delta = (mapped.port() as i32) - (base_port as i32);
+                        if delta != 0 && delta.abs() < 100 {
+                            let _ = cmd_tx.send(ActorCmd::CrossSocketStride(delta));
+                        }
+                    }
+                }
+            }
+        });
     }
 }
