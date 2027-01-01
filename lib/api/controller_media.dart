@@ -12,6 +12,7 @@ mixin _EchoMedia on _EchoState {
     String? attachmentName,
     RoutePreference? routeOverride,
     bool sendOriginal = false,
+    String? replyToId,
   });
 
   Future<void> _requestMissingAvatars() async {
@@ -266,6 +267,27 @@ mixin _EchoMedia on _EchoState {
         body: emoji.wireBody,
       );
 
+  /// 全平台多文件选择器（支持一次选中多张图片或多个文档，Android 兜底单选）。
+  Future<List<PickedFileInfo>> pickAttachments() async {
+    try {
+      final files = await openFiles();
+      if (files.isNotEmpty) {
+        final out = <PickedFileInfo>[];
+        for (final xf in files) {
+          final len = await xf.length();
+          out.add(PickedFileInfo(path: xf.path, name: xf.name, size: len));
+        }
+        return out;
+      }
+      return const <PickedFileInfo>[];
+    } on MissingPluginException {
+      final single = await pickAttachment();
+      return single == null ? const <PickedFileInfo>[] : <PickedFileInfo>[single];
+    } on Object {
+      return const <PickedFileInfo>[];
+    }
+  }
+
   /// 全平台文件选择器（优先 `file_selector`，Android 不可用时兜底原生 MethodChannel）。
   Future<PickedFileInfo?> pickAttachment() async {
     try {
@@ -327,6 +349,7 @@ mixin _EchoMedia on _EchoState {
       }
       _recordingPath = path;
       isRecordingVoice = true;
+      recordingStartedAt = DateTime.now();
       notifyListeners();
     } finally {
       _startingVoiceRecording = false;
@@ -339,6 +362,7 @@ mixin _EchoMedia on _EchoState {
     final path = await _recorder?.stop() ?? _recordingPath;
     _recordingPath = null;
     isRecordingVoice = false;
+    recordingStartedAt = null;
     if (!_disposed) notifyListeners();
     if (path == null || path.isEmpty) return null;
     final f = File(path);

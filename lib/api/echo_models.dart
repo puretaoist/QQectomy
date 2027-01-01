@@ -95,6 +95,7 @@ enum MessageStatus {
   sending,
   relayAccepted,
   delivered,
+  read,
   unconfirmed,
   sent,
   failed;
@@ -103,6 +104,7 @@ enum MessageStatus {
         'sending' => MessageStatus.sending,
         'relay_accepted' => MessageStatus.relayAccepted,
         'delivered' => MessageStatus.delivered,
+        'read' => MessageStatus.read,
         'unconfirmed' => MessageStatus.unconfirmed,
         'failed' => MessageStatus.failed,
         _ => MessageStatus.sent,
@@ -303,6 +305,9 @@ class EchoConversation {
   final bool muted;
   final String? avatarSha256;
   final String? avatarPath;
+  final bool pinned;
+  final bool archived;
+  final int unreadMentions;
 
   const EchoConversation({
     required this.id,
@@ -322,6 +327,9 @@ class EchoConversation {
     this.muted = false,
     this.avatarSha256,
     this.avatarPath,
+    this.pinned = false,
+    this.archived = false,
+    this.unreadMentions = 0,
   });
 
   bool get isPendingRequest => requestState == 'pending_in';
@@ -354,6 +362,9 @@ class EchoConversation {
         muted: _b(j, 'muted'),
         avatarSha256: j['avatar_sha256'] as String?,
         avatarPath: j['avatar_path'] as String?,
+        pinned: _b(j, 'pinned'),
+        archived: _b(j, 'archived'),
+        unreadMentions: _i(j, 'unread_mentions'),
       );
 
   EchoConversation copyWith({
@@ -367,6 +378,9 @@ class EchoConversation {
     bool? muted,
     String? avatarSha256,
     String? avatarPath,
+    bool? pinned,
+    bool? archived,
+    int? unreadMentions,
   }) =>
       EchoConversation(
         id: id,
@@ -386,6 +400,9 @@ class EchoConversation {
         muted: muted ?? this.muted,
         avatarSha256: avatarSha256 ?? this.avatarSha256,
         avatarPath: avatarPath ?? this.avatarPath,
+        pinned: pinned ?? this.pinned,
+        archived: archived ?? this.archived,
+        unreadMentions: unreadMentions ?? this.unreadMentions,
       );
 }
 
@@ -405,6 +422,16 @@ class EchoMessage {
   final int attachmentSize;
   final String? error;
   final String? fallbackReason;
+  final String? replyToId;
+  final String? replyToSender;
+  final String? replyToSnippet;
+  final int? editedAt;
+  final bool recalled;
+  final Map<String, List<String>> reactions;
+
+  bool get hasReply => replyToId != null && replyToId!.isNotEmpty;
+  bool get isEdited => !recalled && editedAt != null && editedAt! > 0;
+  bool get hasReactions => !recalled && reactions.isNotEmpty;
 
   bool get isTryingP2p =>
       outgoing &&
@@ -415,7 +442,8 @@ class EchoMessage {
     if (!outgoing ||
         (status != MessageStatus.sent &&
             status != MessageStatus.relayAccepted &&
-            status != MessageStatus.delivered) ||
+            status != MessageStatus.delivered &&
+            status != MessageStatus.read) ||
         transport == TransportKind.p2p) {
       return false;
     }
@@ -435,6 +463,7 @@ class EchoMessage {
       (MessageStatus.sending, TransportKind.nostr) => '等待中继确认',
       (MessageStatus.relayAccepted, _) => '中继已接受，未确认好友收到',
       (MessageStatus.delivered, _) => '已送达好友设备',
+      (MessageStatus.read, _) => '对方已读',
       (MessageStatus.unconfirmed, _) => '投递待确认',
       (MessageStatus.failed, TransportKind.nostr) => '中继拒收或投递未确认',
       (MessageStatus.failed, _) => '发送失败',
@@ -459,7 +488,28 @@ class EchoMessage {
     this.attachmentSize = 0,
     this.error,
     this.fallbackReason,
+    this.replyToId,
+    this.replyToSender,
+    this.replyToSnippet,
+    this.editedAt,
+    this.recalled = false,
+    this.reactions = const <String, List<String>>{},
   });
+
+  static Map<String, List<String>> _parseReactions(dynamic raw) {
+    if (raw is! Map) return const <String, List<String>>{};
+    final out = <String, List<String>>{};
+    for (final entry in raw.entries) {
+      final k = entry.key.toString();
+      if (k.isEmpty || entry.value is! List) continue;
+      final users = (entry.value as List<dynamic>)
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList(growable: false);
+      if (users.isNotEmpty) out[k] = users;
+    }
+    return out;
+  }
 
   factory EchoMessage.fromJson(Map<String, dynamic> j) => EchoMessage(
         id: _s(j, 'id'),
@@ -477,6 +527,12 @@ class EchoMessage {
         attachmentSize: _i(j, 'attachment_size'),
         error: j['error'] as String?,
         fallbackReason: j['fallback_reason'] as String?,
+        replyToId: j['reply_to_id'] as String?,
+        replyToSender: j['reply_to_sender'] as String?,
+        replyToSnippet: j['reply_to_snippet'] as String?,
+        editedAt: (j['edited_at'] as num?)?.toInt(),
+        recalled: _b(j, 'recalled'),
+        reactions: _parseReactions(j['reactions']),
       );
 }
 

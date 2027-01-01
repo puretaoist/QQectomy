@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../pages/shared_media_page.dart';
 import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
 import 'group_management_dialogs.dart';
@@ -254,6 +255,94 @@ void showConversationInfoSheet(
               },
             ),
           ],
+          const SizedBox(height: 12),
+          const Divider(),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              TgButton(
+                icon: Icons.perm_media_outlined,
+                label: '共享媒体与文件',
+                dense: true,
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SharedMediaPage(
+                        ctrl: ctrl,
+                        conversation: conv,
+                      ),
+                    ),
+                  );
+                },
+              ),
+              TgButton(
+                icon: conv.pinned
+                    ? Icons.push_pin_rounded
+                    : Icons.push_pin_outlined,
+                label: conv.pinned ? '取消置顶' : '置顶对话',
+                dense: true,
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  runWithErrorSnackBar(
+                    messenger,
+                    () => ctrl.setConversationFlags(
+                      conversationId: conv.id,
+                      pinned: !conv.pinned,
+                    ),
+                    successText: conv.pinned ? '已取消置顶' : '已置顶对话',
+                  );
+                },
+              ),
+              TgButton(
+                icon: conv.archived
+                    ? Icons.unarchive_outlined
+                    : Icons.archive_outlined,
+                label: conv.archived ? '移出归档' : '归档对话',
+                dense: true,
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  runWithErrorSnackBar(
+                    messenger,
+                    () => ctrl.setConversationFlags(
+                      conversationId: conv.id,
+                      archived: !conv.archived,
+                    ),
+                    successText: conv.archived ? '已移出归档' : '已归档对话',
+                  );
+                },
+              ),
+              TextButton.icon(
+                icon: Icon(
+                  Icons.cleaning_services_outlined,
+                  size: 17,
+                  color: TelegramColors.danger,
+                ),
+                label: Text(
+                  '清空聊天记录',
+                  style: TextStyle(color: TelegramColors.danger),
+                ),
+                onPressed: () async {
+                  final ok = await showTgConfirmDialog(
+                    context,
+                    title: '清空本地聊天记录？',
+                    content: '仅删除本机该会话的全部历史消息，不影响对方设备。',
+                    confirmLabel: '清空',
+                    danger: true,
+                  );
+                  if (!ok || !context.mounted) return;
+                  Navigator.of(context).pop();
+                  await runWithErrorSnackBar(
+                    messenger,
+                    () => ctrl.clearConversation(conv.id),
+                    successText: '已清空本地聊天记录',
+                  );
+                },
+              ),
+            ],
+          ),
         ],
       ),
     ),

@@ -17,6 +17,7 @@ import '../widgets/glass_surface.dart';
 import '../widgets/telegram_avatar.dart';
 import '../widgets/telegram_list_item.dart';
 import '../widgets/tg_action_bar.dart';
+import '../widgets/tg_popup_menu.dart';
 
 class MyProfilePage extends ConsumerWidget {
   const MyProfilePage({super.key, this.bottomReserve = 80});
@@ -331,35 +332,35 @@ class MyProfilePage extends ConsumerWidget {
                                     },
                                     child: const Text('切换'),
                                   ),
-                                PopupMenuButton<String>(
+                                TgPopupMenuButton(
+                                  tooltip: '账号操作',
+                                  size: 36,
+                                  width: 184,
                                   icon: Icon(
                                     Icons.more_vert,
                                     size: 18,
                                     color: TelegramColors.textSecondary,
                                   ),
-                                  onSelected: (v) {
-                                    if (v == 'note') {
-                                      showEditAccountNoteDialog(
+                                  itemBuilder: (_) => <TgPopupMenuItem>[
+                                    TgPopupMenuItem(
+                                      icon: Icons.edit_note_rounded,
+                                      label: '修改本地备注',
+                                      onTap: () => showEditAccountNoteDialog(
                                         context,
                                         ctrl,
                                         acc,
-                                      );
-                                    } else if (v == 'delete') {
-                                      showConfirmDeleteAccountDialog(
-                                        context,
-                                        ctrl,
-                                        acc,
-                                      );
-                                    }
-                                  },
-                                  itemBuilder: (_) => <PopupMenuEntry<String>>[
-                                    const PopupMenuItem<String>(
-                                      value: 'note',
-                                      child: Text('修改本地备注'),
+                                      ),
                                     ),
-                                    const PopupMenuItem<String>(
-                                      value: 'delete',
-                                      child: Text('删除本地账号'),
+                                    TgPopupMenuItem(
+                                      icon: Icons.delete_outline_rounded,
+                                      label: '删除本地账号',
+                                      danger: true,
+                                      dividerBefore: true,
+                                      onTap: () => showConfirmDeleteAccountDialog(
+                                        context,
+                                        ctrl,
+                                        acc,
+                                      ),
                                     ),
                                   ],
                                 ),

@@ -9,7 +9,10 @@ import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_search_bar.dart';
 import '../widgets/conversation_row.dart';
+import '../widgets/glass_surface.dart';
 import '../widgets/message_requests_banner.dart';
+import '../widgets/telegram_avatar.dart';
+import '../widgets/telegram_list_item.dart';
 import '../widgets/tg_action_bar.dart';
 
 class ChatsTab extends StatelessWidget {
@@ -59,6 +62,8 @@ class ChatsTab extends StatelessWidget {
     final tokens = splitSearchTokens(searchQuery);
     final q = searchQuery.trim();
     final acceptedConvs = ctrl.acceptedConversations;
+    final activeConvs = ctrl.activeConversations;
+    final archivedConvs = ctrl.archivedConversations;
     final pendingReqs = ctrl.pendingRequests;
 
     bool matchesAll(String haystack) {
@@ -67,7 +72,7 @@ class ChatsTab extends StatelessWidget {
     }
 
     final filteredConvs = tokens.isEmpty
-        ? acceptedConvs
+        ? activeConvs
         : acceptedConvs
             .where(
               (c) => matchesAll(
@@ -160,6 +165,11 @@ class ChatsTab extends StatelessWidget {
                               action: action,
                             ),
                           ),
+                        if (archivedConvs.isNotEmpty && q.isEmpty)
+                          _ArchivedChatsRow(
+                            archived: archivedConvs,
+                            onTap: () => _showArchivedSheet(context),
+                          ),
                         for (int i = 0;
                             i < filteredConvs.length;
                             i++) ...<Widget>[
@@ -172,8 +182,13 @@ class ChatsTab extends StatelessWidget {
                             ),
                             avatarCorners: prefs.avatarCorners,
                             isBot: ctrl.isBotConversation(filteredConvs[i]),
+                            typingLabel: ctrl.typingLabelFor(filteredConvs[i].id),
                             onTap: () => onOpenConversation(
                               filteredConvs[i].id,
+                            ),
+                            onLongPress: () => _showConversationActions(
+                              context,
+                              filteredConvs[i],
                             ),
                           ),
                           if (!prefs.disableDividers &&
@@ -195,19 +210,11 @@ class ChatsTab extends StatelessWidget {
                           for (final contact in matchedContacts)
                             ListTile(
                               dense: true,
-                              leading: CircleAvatar(
-                                radius: 19,
-                                backgroundColor:
-                                    TelegramColors.accent.withValues(alpha: 0.16),
-                                child: Text(
-                                  contact.name.isNotEmpty
-                                      ? contact.name.characters.first
-                                      : '?',
-                                  style: TextStyle(
-                                    color: TelegramColors.accent,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
+                              leading: TelegramAvatar(
+                                name: contact.name,
+                                size: 38,
+                                corners: prefs.avatarCorners,
+                                imagePath: contact.avatarPath,
                               ),
                               title: Text.rich(
                                 TextSpan(
@@ -367,6 +374,240 @@ class ChatsTab extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  void _showArchivedSheet(BuildContext context) {
+    final archived = ctrl.archivedConversations;
+    showGlassSheet<void>(
+      context: context,
+      builder: (sheetCtx) => ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.65,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 12, 8),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      '已归档对话 (${archived.length})',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: TelegramColors.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      Icons.close_rounded,
+                      color: TelegramColors.textSecondary,
+                    ),
+                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: archived.length,
+                itemBuilder: (_, i) {
+                  final c = archived[i];
+                  return ConversationRow(
+                    conversation: c,
+                    selected: false,
+                    avatarPath: ctrl.avatarPathForConversation(c),
+                    avatarCorners: prefs.avatarCorners,
+                    isBot: ctrl.isBotConversation(c),
+                    typingLabel: ctrl.typingLabelFor(c.id),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onOpenConversation(c.id);
+                    },
+                    onLongPress: () {
+                      Navigator.of(sheetCtx).pop();
+                      _showConversationActions(context, c);
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showConversationActions(BuildContext context, EchoConversation conv) {
+    final messenger = ScaffoldMessenger.of(context);
+    showGlassSheet<void>(
+      context: context,
+      builder: (sheetCtx) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: <Widget>[
+          ListTile(
+            leading: Icon(
+              conv.pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+              color: TelegramColors.accent,
+            ),
+            title: Text(conv.pinned ? '取消置顶' : '置顶对话'),
+            onTap: () {
+              Navigator.of(sheetCtx).pop();
+              runWithErrorSnackBar(
+                messenger,
+                () => ctrl.setConversationFlags(
+                  conversationId: conv.id,
+                  pinned: !conv.pinned,
+                ),
+              );
+            },
+          ),
+          ListTile(
+            leading: Icon(
+              conv.archived ? Icons.unarchive_outlined : Icons.archive_outlined,
+              color: TelegramColors.accent,
+            ),
+            title: Text(conv.archived ? '移出归档' : '归档对话'),
+            onTap: () {
+              Navigator.of(sheetCtx).pop();
+              runWithErrorSnackBar(
+                messenger,
+                () => ctrl.setConversationFlags(
+                  conversationId: conv.id,
+                  archived: !conv.archived,
+                ),
+              );
+            },
+          ),
+          ListTile(
+            leading: Icon(
+              Icons.cleaning_services_outlined,
+              color: TelegramColors.danger,
+            ),
+            title: Text(
+              '清空本地聊天记录',
+              style: TextStyle(color: TelegramColors.danger),
+            ),
+            onTap: () async {
+              Navigator.of(sheetCtx).pop();
+              final ok = await showTgConfirmDialog(
+                context,
+                title: '清空本地聊天记录？',
+                content: '仅删除本机该会话的全部历史消息，不影响对方设备。',
+                confirmLabel: '清空',
+                danger: true,
+              );
+              if (ok) {
+                await runWithErrorSnackBar(
+                  messenger,
+                  () => ctrl.clearConversation(conv.id),
+                  successText: '已清空本地聊天记录',
+                );
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ArchivedChatsRow extends StatelessWidget {
+  const _ArchivedChatsRow({
+    required this.archived,
+    required this.onTap,
+  });
+
+  final List<EchoConversation> archived;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final unread = archived.fold<int>(0, (s, c) => s + c.unreadCount);
+    final preview = archived.take(3).map((c) => c.title).join('、');
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          height: 62,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: TelegramMetrics.chatRowPadding,
+            ),
+            child: Row(
+              children: <Widget>[
+                Container(
+                  width: TelegramMetrics.avatarSize,
+                  height: TelegramMetrics.avatarSize,
+                  decoration: BoxDecoration(
+                    color: TelegramColors.textMuted.withValues(alpha: 0.22),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.archive_outlined,
+                    color: TelegramColors.textSecondary,
+                    size: 24,
+                  ),
+                ),
+                const SizedBox(width: TelegramMetrics.chatAvatarGap),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '已归档对话 (${archived.length})',
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w600,
+                          color: TelegramColors.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        preview,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: TelegramColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (unread > 0)
+                  Container(
+                    constraints: const BoxConstraints(minWidth: 22),
+                    height: 22,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: TelegramColors.textMuted,
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      '$unread',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

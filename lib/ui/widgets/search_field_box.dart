@@ -80,6 +80,8 @@ class _SearchFieldBoxState extends State<SearchFieldBox> {
                   filled: false,
                   isDense: true,
                   border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
                   contentPadding: EdgeInsets.zero,
                   hintText: widget.hintText,
                   hintStyle: TextStyle(

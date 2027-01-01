@@ -165,6 +165,7 @@ class TelegramPalette {
   );
 
   TelegramPalette copyWith({
+    Color? bgHeader,
     Color? accent,
     Color? accentHover,
     Color? bgSelected,
@@ -180,7 +181,7 @@ class TelegramPalette {
         bgApp: bgApp,
         bgSidebar: bgSidebar,
         bgChat: bgChat,
-        bgHeader: bgHeader,
+        bgHeader: bgHeader ?? this.bgHeader,
         bgGlassPanel: bgGlassPanel,
         bgInput: bgInput,
         bgHover: bgHover,
@@ -367,7 +368,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFFFFFFF),
       bgChat: const Color(0xFFE7EFE3),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFEEF6EB),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFFE3FCCF),
       bubbleOutEnd: const Color(0xFFD2F5B8),
@@ -397,7 +398,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFFAFAFC),
       bgChat: const Color(0xFFF0F1F5),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFF3F4F8),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFF262A33),
       bubbleOutEnd: const Color(0xFF3B414F),
@@ -424,7 +425,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFFAF8FE),
       bgChat: const Color(0xFFF1ECFA),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFF3EEFC),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFF7E61EA),
       bubbleOutEnd: const Color(0xFF9A6BF2),
@@ -451,7 +452,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFF6FBF8),
       bgChat: const Color(0xFFEAF4EE),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFECF7F1),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFF2AA16F),
       bubbleOutEnd: const Color(0xFF1E8465),
@@ -478,7 +479,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFFFFBF7),
       bgChat: const Color(0xFFFBF0E6),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFFDF2E9),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFFEC7444),
       bubbleOutEnd: const Color(0xFFF29A4B),
@@ -505,7 +506,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFFFF8FB),
       bgChat: const Color(0xFFFBEBF2),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFFCEEF4),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFFE6538A),
       bubbleOutEnd: const Color(0xFFC6469A),
@@ -532,7 +533,7 @@ final List<TelegramThemePreset> telegramThemePresets = <TelegramThemePreset>[
     light: _tintedLight(
       bgApp: const Color(0xFFF6FBFE),
       bgChat: const Color(0xFFE8F4FA),
-      bgHeader: const Color(0xFFFFFFFF),
+      bgHeader: const Color(0xFFECF6FC),
       bubbleIn: const Color(0xFFFFFFFF),
       bubbleOut: const Color(0xFF189BC7),
       bubbleOutEnd: const Color(0xFF2B79D9),
@@ -562,7 +563,12 @@ TelegramPalette paletteWithAccent({
     accent.withValues(alpha: dark ? 0.26 : 0.13),
     base.bgApp,
   );
+  final Color tintedHeader = Color.alphaBlend(
+    accent.withValues(alpha: dark ? 0.14 : 0.08),
+    base.bgHeader,
+  );
   return base.copyWith(
+    bgHeader: tintedHeader,
     accent: accent,
     accentHover: hover,
     bgSelected: selected,
@@ -778,18 +784,12 @@ ThemeData buildTelegramTheme({required TelegramPalette palette}) {
     ),
     popupMenuTheme: PopupMenuThemeData(
       color: palette.bgGlassPanel,
-      elevation: 6,
-      shadowColor: Colors.black.withValues(alpha: dark ? 0.36 : 0.14),
+      elevation: 0,
+      shadowColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       textStyle: TextStyle(color: palette.textPrimary, fontSize: 15),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: dark
-              ? Colors.white.withValues(alpha: 0.09)
-              : Colors.black.withValues(alpha: 0.07),
-          width: 0.7,
-        ),
       ),
     ),
     bottomSheetTheme: BottomSheetThemeData(

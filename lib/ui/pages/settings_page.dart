@@ -197,6 +197,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ];
 
     final securityRows = <Widget>[
+      if (_matches(tokens, '已读回执 read receipt 隐私 蓝勾 双勾'))
+        TgSettingRow(
+          icon: Icons.done_all_rounded,
+          iconGradient: TgIconGradients.blue,
+          title: '发送已读回执',
+          subtitle: '查看私聊消息后向互信好友同步“已读”状态',
+          trailing: Switch(
+            value: ctrl.readReceiptsEnabled,
+            onChanged: (v) => ctrl.setReadReceiptsEnabled(v),
+          ),
+          onTap: () => ctrl.setReadReceiptsEnabled(!ctrl.readReceiptsEnabled),
+        ),
+      if (_matches(tokens, '应用内通知 横幅 提醒 banner notification'))
+        TgSettingRow(
+          icon: Icons.notifications_active_outlined,
+          iconGradient: TgIconGradients.cyan,
+          title: '应用内新消息横幅',
+          subtitle: '前台收到其他会话消息时在顶部弹出快捷预览',
+          trailing: Switch(
+            value: prefs.inAppNotifications,
+            onChanged: (v) =>
+                ref.read(uiPrefsProvider.notifier).setInAppNotifications(v),
+          ),
+          onTap: () => ref
+              .read(uiPrefsProvider.notifier)
+              .setInAppNotifications(!prefs.inAppNotifications),
+        ),
       if (_matches(tokens, '应用锁 pin 密钥 保险箱 安全 vault lock'))
         TgSettingRow(
           icon: Icons.lock_outline_rounded,

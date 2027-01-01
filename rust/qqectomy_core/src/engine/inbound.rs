@@ -687,8 +687,34 @@ impl EchoEngine {
                             .as_ref()
                             .filter(|mf| mf.delivered_via != "nostr_ref")
                             .map(|mf| format!("大文件清单（正文经 {} 投递）", mf.delivered_via)),
+                        reply_to_id: dec.reply_to_id,
+                        reply_to_sender: dec.reply_to_sender,
+                        reply_to_snippet: dec.reply_to_snippet,
+                        ..Message::default()
                     };
-                    ReceivedMessage::persist(&st, msg, manifest_only.is_some())
+                    let res = ReceivedMessage::persist(&st, msg, manifest_only.is_some());
+                    if let Some(mut received) = res {
+                        if !received.updated
+                            && !outgoing
+                            && conv_kind == ConversationKind::Group
+                        {
+                            let my_dn = st
+                                .get_meta("display_name")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                            if super::interactions::body_mentions_me(
+                                &received.message.body,
+                                &my_dn,
+                            ) {
+                                let _ = st.increment_unread_mentions(&conv_id);
+                                received.conversation = st.get_conversation(&conv_id).ok().flatten();
+                            }
+                        }
+                        Some(received)
+                    } else {
+                        None
+                    }
                 };
 
                 if let Some(received) = inserted {

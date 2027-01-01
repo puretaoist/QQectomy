@@ -17,9 +17,10 @@ fn read_delivery_options(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryOp
     })
 }
 
-const MSG_COLS: &str = "id, conversation_id, sender_id, sender_name, body, \
+pub(super) const MSG_COLS: &str = "id, conversation_id, sender_id, sender_name, body, \
     transport, encrypted, outgoing, status, created_at, \
-    attachment_name, attachment_path, attachment_size, error, fallback_reason";
+    attachment_name, attachment_path, attachment_size, error, fallback_reason, \
+    reply_to_id, reply_to_sender, reply_to_snippet, edited_at, recalled, reactions_json";
 
 impl Storage {
     pub fn list_all_messages(&self) -> Result<Vec<Message>, StorageError> {
@@ -32,10 +33,11 @@ impl Storage {
 
     /// 写入消息（按 `id` 幂等去重）；若为新消息返回 `Ok(true)` 并同步更新会话摘要和 FTS 索引。
     pub fn insert_message(&self, msg: &Message) -> Result<bool, StorageError> {
+        let reactions_json = serde_json::to_string(&msg.reactions).unwrap_or_else(|_| "{}".into());
         let changed = self.conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO messages({MSG_COLS}) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"
             ),
             params![
                 msg.id,
@@ -53,31 +55,25 @@ impl Storage {
                 msg.attachment_size,
                 msg.error,
                 msg.fallback_reason,
+                msg.reply_to_id,
+                msg.reply_to_sender,
+                msg.reply_to_snippet,
+                msg.edited_at,
+                if msg.recalled { 1 } else { 0 },
+                reactions_json,
             ],
         )?;
         if changed == 0 {
             return Ok(false);
         }
         let is_builtin_lottie = msg.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:");
-        if !msg.body.is_empty() && !is_builtin_lottie {
+        if !msg.recalled && !msg.body.is_empty() && !is_builtin_lottie {
             let _ = self.conn.execute(
                 "INSERT INTO messages_fts(msg_id, conversation_id, body) VALUES(?1, ?2, ?3)",
                 params![msg.id, msg.conversation_id, msg.body],
             );
         }
-        let preview = if is_builtin_lottie {
-            "[动态表情]".to_string()
-        } else if !msg.body.is_empty() {
-            msg.body.chars().take(80).collect::<String>()
-        } else if let Some(ref name) = msg.attachment_name {
-            if is_sticker_attachment_name(name) {
-                "[表情]".to_string()
-            } else {
-                format!("[附件] {name}")
-            }
-        } else {
-            String::new()
-        };
+        let preview = message_preview(msg);
         let unread_inc = if msg.outgoing { 0 } else { 1 };
         self.conn.execute(
             "UPDATE conversations
@@ -280,7 +276,7 @@ impl Storage {
             "UPDATE messages SET status = 'delivered', error = NULL
              WHERE id = ?1 AND conversation_id = ?2 AND sender_id = ?3
                AND outgoing = 1 AND encrypted = 1 AND transport IN ('nostr', 'p2p', 'email')
-               AND status <> 'delivered'",
+               AND status NOT IN ('delivered', 'read')",
             params![id, format!("dm:{peer}"), account],
         )?;
         if changed == 0 {
@@ -335,10 +331,11 @@ impl Storage {
                  transport = ?3,
                  error = ?4,
                  fallback_reason = COALESCE(?5, fallback_reason)
-             WHERE id = ?1 AND status <> 'delivered'
-               AND (status <> 'sent' OR ?2 = 'delivered')
+             WHERE id = ?1 AND status <> 'read'
+               AND (status <> 'delivered' OR ?2 = 'read')
+               AND (status <> 'sent' OR ?2 IN ('delivered', 'read'))
                AND (status <> 'unconfirmed' OR ?2 <> 'sending')
-               AND (status <> 'relay_accepted' OR ?2 IN ('relay_accepted', 'delivered'))",
+               AND (status <> 'relay_accepted' OR ?2 IN ('relay_accepted', 'delivered', 'read'))",
             params![
                 id,
                 status_to_str(status),
@@ -356,7 +353,10 @@ impl Storage {
             }
         } else if matches!(
             status,
-            MessageStatus::RelayAccepted | MessageStatus::Sent | MessageStatus::Delivered
+            MessageStatus::RelayAccepted
+                | MessageStatus::Sent
+                | MessageStatus::Delivered
+                | MessageStatus::Read
         ) {
             let _ = self.conn.execute(
                 "DELETE FROM outbox_tasks WHERE message_id = ?1",
@@ -610,7 +610,7 @@ impl Storage {
         let sql = format!(
             "SELECT {MSG_COLS}
              FROM messages
-             WHERE {}
+             WHERE recalled = 0 AND {}
              ORDER BY created_at DESC, id DESC
              LIMIT ?{lim_idx}",
             clauses.join(" AND ")
@@ -635,32 +635,55 @@ fn str_to_transport(s: &str) -> TransportKind {
     }
 }
 
-fn status_to_str(s: MessageStatus) -> &'static str {
+pub(super) fn message_preview(msg: &Message) -> String {
+    if msg.recalled {
+        return "已撤回一条消息".to_string();
+    }
+    if msg.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:") {
+        "[动态表情]".to_string()
+    } else if !msg.body.is_empty() {
+        msg.body.chars().take(80).collect::<String>()
+    } else if let Some(ref name) = msg.attachment_name {
+        if is_sticker_attachment_name(name) {
+            "[表情]".to_string()
+        } else {
+            format!("[附件] {name}")
+        }
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn status_to_str(s: MessageStatus) -> &'static str {
     match s {
         MessageStatus::Sending => "sending",
         MessageStatus::RelayAccepted => "relay_accepted",
         MessageStatus::Delivered => "delivered",
+        MessageStatus::Read => "read",
         MessageStatus::Unconfirmed => "unconfirmed",
         MessageStatus::Sent => "sent",
         MessageStatus::Failed => "failed",
     }
 }
 
-fn str_to_status(s: &str) -> MessageStatus {
+pub(super) fn str_to_status(s: &str) -> MessageStatus {
     match s {
         "sending" => MessageStatus::Sending,
         "relay_accepted" => MessageStatus::RelayAccepted,
         "delivered" => MessageStatus::Delivered,
+        "read" => MessageStatus::Read,
         "unconfirmed" => MessageStatus::Unconfirmed,
         "failed" => MessageStatus::Failed,
         _ => MessageStatus::Sent,
     }
 }
 
-fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+pub(super) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let t_s: String = r.get(5)?;
     let s_s: String = r.get(8)?;
     let attachment_name: Option<String> = r.get(10)?;
+    let reactions_raw: String = r.get::<_, Option<String>>(20)?.unwrap_or_default();
+    let reactions = serde_json::from_str(&reactions_raw).unwrap_or_default();
     Ok(Message {
         id: r.get(0)?,
         conversation_id: r.get(1)?,
@@ -677,5 +700,11 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         attachment_size: r.get(12)?,
         error: r.get(13)?,
         fallback_reason: r.get(14)?,
+        reply_to_id: r.get(15)?,
+        reply_to_sender: r.get(16)?,
+        reply_to_snippet: r.get(17)?,
+        edited_at: r.get(18)?,
+        recalled: r.get::<_, i64>(19).unwrap_or(0) != 0,
+        reactions,
     })
 }

@@ -105,6 +105,7 @@ impl EchoEngine {
                         SendIntent::Retry(msg.id.clone()),
                         Some(&expected_media),
                         true,
+                        None,
                     );
                     let store = storage.guard();
                     if store.media_dir() != expected_media.as_path() {
@@ -157,7 +158,7 @@ impl EchoEngine {
             .filter(|m| m.outgoing)
             .ok_or_else(|| "原消息不存在".to_string())?;
         drop(store);
-        if msg.status == MessageStatus::Delivered {
+        if matches!(msg.status, MessageStatus::Delivered | MessageStatus::Read) {
             return Ok(serde_json::to_value(msg).unwrap());
         }
         if !matches!(
@@ -178,6 +179,7 @@ impl EchoEngine {
             SendIntent::Retry(msg.id),
             Some(&account_media),
             true,
+            None,
         )
     }
 }

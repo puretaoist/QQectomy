@@ -46,6 +46,15 @@ commands! {
         account: String,
         bot_pubkey: String,
     } => cmd_delete_bot,
+    SetBotAvatar {
+        account: String,
+        bot_pubkey: String,
+        data_b64: String,
+    } => cmd_set_bot_avatar,
+    ClearBotAvatar {
+        account: String,
+        bot_pubkey: String,
+    } => cmd_clear_bot_avatar,
     ExportBotNsec {
         account: String,
         bot_pubkey: String,
@@ -178,7 +187,42 @@ commands! {
         route_override: Option<RoutePreference>,
         #[serde(default)]
         send_original: bool,
+        #[serde(default)]
+        reply_to_id: Option<String>,
     } => send_message,
+    EditMessage {
+        message_id: String,
+        new_body: String,
+    } => cmd_edit_message,
+    RecallMessage { message_id: String } => cmd_recall_message,
+    ReactMessage {
+        message_id: String,
+        emoji: String,
+        #[serde(default)]
+        remove: bool,
+    } => cmd_react_message,
+    DeleteMessages {
+        conversation_id: String,
+        message_ids: Vec<String>,
+    } => cmd_delete_messages,
+    ClearConversation { conversation_id: String } => cmd_clear_conversation,
+    ForwardMessages {
+        message_ids: Vec<String>,
+        target_conversation_id: String,
+    } => cmd_forward_messages,
+    SetConversationFlags {
+        conversation_id: String,
+        pinned: Option<bool>,
+        archived: Option<bool>,
+    } => cmd_set_conversation_flags,
+    SendTyping { conversation_id: String } => cmd_send_typing,
+    GetReadReceiptsEnabled => cmd_get_read_receipts_enabled,
+    SetReadReceiptsEnabled { enabled: bool } => cmd_set_read_receipts_enabled,
+    ListConversationMedia {
+        conversation_id: String,
+        category: String,
+        limit: Option<usize>,
+    } => cmd_list_conversation_media,
     RetryMessage { message_id: String } => cmd_retry_message,
     GetDraft {
         conversation_id: String,

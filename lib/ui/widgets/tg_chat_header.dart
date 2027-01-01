@@ -15,6 +15,7 @@ import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
 import 'telegram_avatar.dart';
 import 'telegram_list_item.dart';
+import 'tg_popup_menu.dart';
 
 class TgChatHeader extends StatelessWidget {
   const TgChatHeader({
@@ -258,6 +259,8 @@ class TgChatHeader extends StatelessWidget {
                                               filled: false,
                                               isDense: true,
                                               border: InputBorder.none,
+                                              enabledBorder: InputBorder.none,
+                                              focusedBorder: InputBorder.none,
                                               hintText: '搜索聊天记录…',
                                               hintStyle: TextStyle(
                                                 color: TelegramColors.textMuted,
@@ -353,75 +356,42 @@ class TgChatHeader extends StatelessWidget {
                               SizedBox(
                                 width: _s,
                                 height: _s,
-                                child: PopupMenuButton<String>(
+                                child: TgPopupMenuButton(
                                   tooltip: '更多与通道切换',
-                                  padding: EdgeInsets.zero,
-                                  // 注意：PopupMenuButton.constraints 约束的是弹出菜单本身而非按钮；
-                                  // 按钮尺寸须通过 style/SizedBox 控制，避免菜单被压成 46×46 裁切溢出。
-                                  style: IconButton.styleFrom(
-                                    fixedSize: const Size(_s, _s),
-                                    minimumSize: const Size(_s, _s),
-                                    tapTargetSize:
-                                        MaterialTapTargetSize.shrinkWrap,
-                                  ),
-                                  offset: const Offset(0, 6),
-                                  position: PopupMenuPosition.under,
+                                  size: _s,
+                                  width: 212,
                                   icon: Icon(
                                     Icons.more_vert_rounded,
                                     color: TelegramColors.glassIcon,
                                     size: 22,
                                   ),
-                                  onSelected: (v) {
-                                    switch (v) {
-                                      case 'search':
-                                        onStartSearch?.call();
-                                      case 'info':
-                                        onShowInfo?.call();
-                                      default:
-                                        if (v.startsWith('route:')) {
-                                          onSelectRoute?.call(
-                                            RoutePreference.fromWire(
-                                              v.substring(6),
-                                            ),
-                                          );
-                                        }
-                                    }
-                                  },
-                                  itemBuilder: (_) => <PopupMenuEntry<String>>[
+                                  itemBuilder: (_) => <TgPopupMenuItem>[
                                     if (onStartSearch != null)
-                                      const PopupMenuItem<String>(
-                                        value: 'search',
-                                        child: Row(
-                                          children: <Widget>[
-                                            Icon(
-                                              Icons.search_rounded,
-                                              size: 19,
-                                            ),
-                                            SizedBox(width: 10),
-                                            Text('搜索聊天记录'),
-                                          ],
-                                        ),
+                                      TgPopupMenuItem(
+                                        icon: Icons.search_rounded,
+                                        label: '搜索聊天记录',
+                                        onTap: onStartSearch!,
                                       ),
                                     if (onShowInfo != null)
-                                      const PopupMenuItem<String>(
-                                        value: 'info',
-                                        child: Row(
-                                          children: <Widget>[
-                                            Icon(
-                                              Icons.info_outline_rounded,
-                                              size: 19,
-                                            ),
-                                            SizedBox(width: 10),
-                                            Text('会话与加密信息'),
-                                          ],
-                                        ),
+                                      TgPopupMenuItem(
+                                        icon: Icons.info_outline_rounded,
+                                        label: '会话与加密信息',
+                                        onTap: onShowInfo!,
                                       ),
-                                    const PopupMenuDivider(),
-                                    for (final r in RoutePreference.values)
-                                      CheckedPopupMenuItem<String>(
-                                        value: 'route:${r.wire}',
-                                        checked: r == currentRoute,
-                                        child: Text('通道：${r.label}'),
+                                    for (int i = 0;
+                                        i < RoutePreference.values.length;
+                                        i++)
+                                      TgPopupMenuItem(
+                                        checked: RoutePreference.values[i] ==
+                                            currentRoute,
+                                        dividerBefore: i == 0 &&
+                                            (onStartSearch != null ||
+                                                onShowInfo != null),
+                                        label:
+                                            '通道：${RoutePreference.values[i].label}',
+                                        onTap: () => onSelectRoute?.call(
+                                          RoutePreference.values[i],
+                                        ),
                                       ),
                                   ],
                                 ),

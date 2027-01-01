@@ -627,6 +627,9 @@ mod tests {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         })
         .unwrap();
         let media_path = st.store_media_blob("photo.jpg", b"jpeg-sample-bytes", 1700000000).unwrap();
@@ -654,6 +657,7 @@ mod tests {
             attachment_size: 17,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         })
         .unwrap();
         fs::write(acc_dir.join("ui_prefs.json"), r#"{"dark":true,"accentId":"violet"}"#).unwrap();

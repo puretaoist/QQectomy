@@ -61,6 +61,10 @@ impl Delivery {
                 .map_or(0, |(desc, _, _)| desc.size as i64),
             error: None,
             fallback_reason: self.plan.fallback_reason_hint.map(str::to_owned),
+            reply_to_id: self.reply_to_id.clone(),
+            reply_to_sender: self.reply_to_sender.clone(),
+            reply_to_snippet: self.reply_to_snippet.clone(),
+            ..Message::default()
         };
         if mixed {
             message.encrypted = false;
@@ -219,7 +223,7 @@ impl Delivery {
     }
 
     fn wraps(&self, content: &str, include_self: bool) -> Result<Vec<NostrEvent>, String> {
-        crate::nostr::build_nip17_gift_wraps_at(
+        crate::nostr::build_nip17_gift_wraps_full(
             &self.keys,
             &self.nostr_recipients,
             content,
@@ -228,6 +232,12 @@ impl Delivery {
             Some(&self.message_id),
             include_self,
             self.now,
+            false,
+            crate::nostr::ReplyTags {
+                id: self.reply_to_id.as_deref(),
+                sender: self.reply_to_sender.as_deref(),
+                snippet: self.reply_to_snippet.as_deref(),
+            },
         )
         .map(|(_, wraps)| wraps)
         .map_err(|err| err.to_string())
@@ -286,12 +296,15 @@ impl Delivery {
         let group_title = self.group_title().map(str::to_owned);
         let message_id = self.message_id.clone();
         let created_at = self.now;
+        let reply_id = self.reply_to_id.clone();
+        let reply_sender = self.reply_to_sender.clone();
+        let reply_snippet = self.reply_to_snippet.clone();
         tokio::task::spawn_blocking(move || {
             let mut all_wraps = Vec::with_capacity(
                 payloads.len() * (recipients.len() + usize::from(include_self)),
             );
             for payload in payloads {
-                let (_, wraps) = crate::nostr::build_nip17_gift_wraps_at(
+                let (_, wraps) = crate::nostr::build_nip17_gift_wraps_full(
                     &keys,
                     &recipients,
                     &payload,
@@ -300,6 +313,12 @@ impl Delivery {
                     Some(&message_id),
                     include_self,
                     created_at,
+                    false,
+                    crate::nostr::ReplyTags {
+                        id: reply_id.as_deref(),
+                        sender: reply_sender.as_deref(),
+                        snippet: reply_snippet.as_deref(),
+                    },
                 )
                 .map_err(|err| err.to_string())?;
                 all_wraps.extend(wraps);
@@ -452,6 +471,9 @@ impl Delivery {
                         group_title: this.group_title().map(str::to_owned),
                         body: this.body.clone(),
                         created_at: this.now,
+                        reply_to_id: this.reply_to_id.clone(),
+                        reply_to_sender: this.reply_to_sender.clone(),
+                        reply_to_snippet: this.reply_to_snippet.clone(),
                     };
                     node.send_text(peer.clone(), chat).await
                 };

@@ -1,7 +1,11 @@
-/// L4 聊天背景：复刻 Telegram 内置四角融合渐变壁纸 + 4 种可调强度矢量暗纹 + 本地图片毛玻璃虚化。
+/// L4 聊天背景：复刻 Telegram `MotionBackgroundDrawable` 4 锚点有机径向流体渐变
+/// + 4 套无缝矢量插画暗纹（暗色微光 / 浅色调和印纹）+ 本地图片毛玻璃虚化。
 library;
 
+import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -20,7 +24,7 @@ class ChatWallpaper {
 
   final String id;
 
-  /// 深色模式四角色：[左上, 右上, 左下, 右下]，对应 Telegram `ColorWallpaper(color, gc1, gc2, gc3)`。
+  /// 深色模式四角色：[左上, 右上, 左下, 右下]，对应 Telegram `ColorWallpaper`。
   final List<Color> dark;
 
   /// 亮色模式四角色，同一顺序。
@@ -34,10 +38,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'plain',
     dark: <Color>[
-      Color(0xFF1E3557),
-      Color(0xFF151A36),
-      Color(0xFF1C4352),
-      Color(0xFF2A4541),
+      Color(0xFF1F3D66),
+      Color(0xFF141E3E),
+      Color(0xFF184A5C),
+      Color(0xFF284B47),
     ],
     light: <Color>[
       Color(0xFF8DC0EB),
@@ -50,10 +54,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'forest',
     dark: <Color>[
-      Color(0xFF2D4836),
-      Color(0xFF172B19),
-      Color(0xFF364331),
-      Color(0xFF103231),
+      Color(0xFF2F543D),
+      Color(0xFF152D1E),
+      Color(0xFF394D33),
+      Color(0xFF113836),
     ],
     light: <Color>[
       Color(0xFFDBDDBB),
@@ -66,10 +70,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'dusk',
     dark: <Color>[
-      Color(0xFF3A1C3A),
-      Color(0xFF24193C),
-      Color(0xFF392E3E),
-      Color(0xFF1A1632),
+      Color(0xFF472048),
+      Color(0xFF251A46),
+      Color(0xFF42314A),
+      Color(0xFF1B1638),
     ],
     light: <Color>[
       Color(0xFFDAEAC8),
@@ -82,10 +86,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'ocean',
     dark: <Color>[
-      Color(0xFF1A3A52),
-      Color(0xFF142038),
-      Color(0xFF164A57),
-      Color(0xFF13263A),
+      Color(0xFF1B4563),
+      Color(0xFF142240),
+      Color(0xFF145666),
+      Color(0xFF122940),
     ],
     light: <Color>[
       Color(0xFF97BEEB),
@@ -98,10 +102,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'sunset',
     dark: <Color>[
-      Color(0xFF36211E),
-      Color(0xFF4A312A),
-      Color(0xFF261820),
-      Color(0xFF3E2934),
+      Color(0xFF432622),
+      Color(0xFF56362B),
+      Color(0xFF2B1923),
+      Color(0xFF482D3B),
     ],
     light: <Color>[
       Color(0xFFF1B383),
@@ -114,10 +118,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'blossom',
     dark: <Color>[
-      Color(0xFF3B1D31),
-      Color(0xFF24172D),
-      Color(0xFF46243A),
-      Color(0xFF1E1426),
+      Color(0xFF49203A),
+      Color(0xFF281834),
+      Color(0xFF522744),
+      Color(0xFF21142B),
     ],
     light: <Color>[
       Color(0xFFFAD0E0),
@@ -130,10 +134,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'midnight',
     dark: <Color>[
-      Color(0xFF0A0D14),
-      Color(0xFF050608),
-      Color(0xFF0E1420),
-      Color(0xFF06080C),
+      Color(0xFF0E1626),
+      Color(0xFF05070B),
+      Color(0xFF131E30),
+      Color(0xFF06090F),
     ],
     light: <Color>[
       Color(0xFFE8ECF2),
@@ -146,10 +150,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'mint',
     dark: <Color>[
-      Color(0xFF19352E),
-      Color(0xFF132425),
-      Color(0xFF223E35),
-      Color(0xFF102421),
+      Color(0xFF1D4138),
+      Color(0xFF13272A),
+      Color(0xFF274B3F),
+      Color(0xFF102A26),
     ],
     light: <Color>[
       Color(0xFFCDE9DE),
@@ -162,10 +166,10 @@ const List<ChatWallpaper> wallpaperChoices = <ChatWallpaper>[
   ChatWallpaper(
     id: 'sand',
     dark: <Color>[
-      Color(0xFF2E2922),
-      Color(0xFF1F1D1A),
       Color(0xFF383127),
-      Color(0xFF24201C),
+      Color(0xFF221F1B),
+      Color(0xFF42392D),
+      Color(0xFF27221D),
     ],
     light: <Color>[
       Color(0xFFF3E8D8),
@@ -180,6 +184,93 @@ ChatWallpaper wallpaperOf(String id) => wallpaperChoices.firstWhere(
   (w) => w.id == id,
   orElse: () => wallpaperChoices.first,
 );
+
+/// 全局 LRU 缓存预烘焙好的 48×48 有机 4 锚点流体渐变图，避免列表多卡片重复计算。
+final Map<String, Future<ui.Image>> _meshImageCache =
+    <String, Future<ui.Image>>{};
+
+const List<(double, double)> _kOrganicAnchors = <(double, double)>[
+  (0.18, 0.14),
+  (0.86, 0.24),
+  (0.16, 0.82),
+  (0.80, 0.88),
+];
+
+Future<ui.Image> _getOrBakeOrganicMesh(
+  String key,
+  List<Color> colors, {
+  required bool dark,
+}) {
+  return _meshImageCache.putIfAbsent(key, () {
+    if (_meshImageCache.length > 32) {
+      _meshImageCache.clear();
+    }
+    return _bakeOrganicMeshImage(colors, dark: dark);
+  });
+}
+
+Future<ui.Image> _bakeOrganicMeshImage(
+  List<Color> rawColors, {
+  required bool dark,
+}) {
+  const dim = 48;
+  // 暗色模式压暗基底 28%，使对话气泡更沉稳且为微光图腾留出层次空间
+  final colors = dark
+      ? rawColors
+          .map((c) => Color.lerp(c, const Color(0xFF090E16), 0.28)!)
+          .toList(growable: false)
+      : rawColors;
+
+  final rgba = Uint8List(dim * dim * 4);
+  var offset = 0;
+  for (var y = 0; y < dim; y++) {
+    final v = (y + 0.5) / dim;
+    for (var x = 0; x < dim; x++) {
+      final u = (x + 0.5) / dim;
+      var wSum = 0.0;
+      var rSum = 0.0;
+      var gSum = 0.0;
+      var bSum = 0.0;
+      for (var i = 0; i < 4; i++) {
+        final (ax, ay) = _kOrganicAnchors[i];
+        final dx = u - ax;
+        final dy = v - ay;
+        final w = 1.0 / math.pow(dx * dx + dy * dy + 0.14, 1.35);
+        final c = colors[i];
+        wSum += w;
+        rSum += c.r * w;
+        gSum += c.g * w;
+        bSum += c.b * w;
+      }
+      rgba[offset++] = ((rSum / wSum) * 255).round().clamp(0, 255);
+      rgba[offset++] = ((gSum / wSum) * 255).round().clamp(0, 255);
+      rgba[offset++] = ((bSum / wSum) * 255).round().clamp(0, 255);
+      rgba[offset++] = 255;
+    }
+  }
+  final completer = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+    rgba,
+    dim,
+    dim,
+    ui.PixelFormat.rgba8888,
+    completer.complete,
+  );
+  return completer.future;
+}
+
+Color _averageColor(List<Color> colors) {
+  var r = 0.0;
+  var g = 0.0;
+  var b = 0.0;
+  for (final c in colors) {
+    r += c.r;
+    g += c.g;
+    b += c.b;
+  }
+  final n = colors.length;
+  return Color.from(alpha: 1, red: r / n, green: g / n, blue: b / n);
+}
 
 class ChatWallpaperBackground extends StatefulWidget {
   const ChatWallpaperBackground({
@@ -209,50 +300,14 @@ class ChatWallpaperBackground extends StatefulWidget {
 class _ChatWallpaperBackgroundState extends State<ChatWallpaperBackground> {
   ui.Image? _mesh;
   String? _meshKey;
-  String? _pendingKey;
 
-  @override
-  void dispose() {
-    _mesh?.dispose();
-    super.dispose();
-  }
-
-  /// 把四个角颜色烧进一张 2×2 像素图，绘制时放大做双线性插值即为四角融合渐变。
-  Future<void> _ensureMesh(String key, List<Color> colors) async {
-    if (_meshKey == key || _pendingKey == key) return;
-    _pendingKey = key;
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    canvas.drawRect(const Rect.fromLTWH(0, 0, 1, 1), Paint()..color = colors[0]);
-    canvas.drawRect(const Rect.fromLTWH(1, 0, 1, 1), Paint()..color = colors[1]);
-    canvas.drawRect(const Rect.fromLTWH(0, 1, 1, 1), Paint()..color = colors[2]);
-    canvas.drawRect(const Rect.fromLTWH(1, 1, 1, 1), Paint()..color = colors[3]);
-    final picture = recorder.endRecording();
-    ui.Image? img;
-    try {
-      img = await picture.toImage(2, 2);
-    } catch (_) {
-      img = null;
-    } finally {
-      picture.dispose();
-    }
-    if (!mounted) {
-      img?.dispose();
-      return;
-    }
-    if (img == null) {
-      _pendingKey = null;
-      return;
-    }
-    final old = _mesh;
-    setState(() {
-      _mesh = img;
-      _meshKey = key;
-      _pendingKey = null;
+  void _loadMesh(String key, List<Color> colors, {required bool dark}) {
+    if (_meshKey == key) return;
+    _meshKey = key;
+    _getOrBakeOrganicMesh(key, colors, dark: dark).then((img) {
+      if (!mounted || _meshKey != key) return;
+      setState(() => _mesh = img);
     });
-    if (old != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
-    }
   }
 
   @override
@@ -279,7 +334,6 @@ class _ChatWallpaperBackgroundState extends State<ChatWallpaperBackground> {
         fit: StackFit.passthrough,
         children: <Widget>[
           Positioned.fill(child: ClipRect(child: photo)),
-          // 暗色模式柔光压暗、浅色模式微亮雾面，保障消息气泡与文字清晰可读
           Positioned.fill(
             child: IgnorePointer(
               child: ColoredBox(
@@ -296,39 +350,58 @@ class _ChatWallpaperBackgroundState extends State<ChatWallpaperBackground> {
 
     final w = wallpaperOf(widget.wallpaperId);
     final colors = dark ? w.dark : w.light;
-    final key = '${w.id}:${dark ? 'd' : 'l'}';
+    final key = '${w.id}:${dark ? 'd' : 'l'}:v2';
     if (_meshKey != key) {
-      _ensureMesh(key, colors);
+      _loadMesh(key, colors, dark: dark);
     }
-    // 暗纹 alpha 在 0%..100% 之间映射到 0.00..0.14（默认 45% ≈ 0.063，柔和且可供毛玻璃透底）
-    final alpha = (widget.patternOpacity.clamp(0.0, 1.0) * (dark ? 0.13 : 0.11));
-    final patternColor =
-        (dark ? Colors.white : Colors.black).withValues(alpha: alpha);
+
+    // Telegram 同款图腾色调：
+    // - 暗色模式：同色系提亮微光图腾 + 极柔外晕，呈宝石质感
+    // - 浅色模式：同色系加深印纹，宛如高级信纸压花
+    final avg = _averageColor(colors);
+    final strength = widget.patternOpacity.clamp(0.0, 1.0);
+    final Color patternColor;
+    final Color? glowColor;
+    if (dark) {
+      final luminous = Color.lerp(avg, Colors.white, 0.56)!;
+      patternColor = luminous.withValues(alpha: strength * 0.22);
+      glowColor = luminous.withValues(alpha: strength * 0.06);
+    } else {
+      final tintedInk = Color.lerp(avg, Colors.black, 0.58)!;
+      patternColor = tintedInk.withValues(alpha: strength * 0.18);
+      glowColor = null;
+    }
 
     return CustomPaint(
-      painter: _MeshGradientPainter(
+      painter: _OrganicMeshPainter(
         image: _meshKey == key ? _mesh : null,
         colors: colors,
+        dark: dark,
         pattern: widget.pattern,
         patternColor: patternColor,
+        glowColor: glowColor,
       ),
       child: widget.child,
     );
   }
 }
 
-class _MeshGradientPainter extends CustomPainter {
-  const _MeshGradientPainter({
+class _OrganicMeshPainter extends CustomPainter {
+  const _OrganicMeshPainter({
     required this.image,
     required this.colors,
+    required this.dark,
     required this.pattern,
     required this.patternColor,
+    this.glowColor,
   });
 
   final ui.Image? image;
   final List<Color> colors;
+  final bool dark;
   final String pattern;
   final Color patternColor;
+  final Color? glowColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -342,13 +415,17 @@ class _MeshGradientPainter extends CustomPainter {
           ..shader = LinearGradient(
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
-            colors: colors,
+            colors: dark
+                ? colors
+                    .map((c) => Color.lerp(c, const Color(0xFF090E16), 0.28)!)
+                    .toList(growable: false)
+                : colors,
           ).createShader(rect),
       );
     } else {
       final matrix = Matrix4.diagonal3Values(
-        size.width / 2,
-        size.height / 2,
+        size.width / img.width,
+        size.height / img.height,
         1,
       );
       final shader = ui.ImageShader(
@@ -363,13 +440,16 @@ class _MeshGradientPainter extends CustomPainter {
     WallpaperPatternPainter(
       color: patternColor,
       pattern: pattern,
+      glowColor: glowColor,
     ).paint(canvas, size);
   }
 
   @override
-  bool shouldRepaint(_MeshGradientPainter old) =>
+  bool shouldRepaint(_OrganicMeshPainter old) =>
       old.image != image ||
+      old.dark != dark ||
       !listEquals(old.colors, colors) ||
       old.pattern != pattern ||
-      old.patternColor != patternColor;
+      old.patternColor != patternColor ||
+      old.glowColor != glowColor;
 }

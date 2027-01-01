@@ -65,9 +65,18 @@ class TgActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final normalBar = Container(
+    final theme = Theme.of(context);
+    final headerBg =
+        theme.appBarTheme.backgroundColor ?? TelegramColors.bgHeader;
+    final titleColor =
+        theme.appBarTheme.foregroundColor ?? TelegramColors.textPrimary;
+    final subColor = theme.colorScheme.onSurfaceVariant;
+
+    final normalBar = AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
       key: const ValueKey<String>('tg-action-normal'),
-      color: TelegramColors.bgHeader,
+      color: headerBg,
       padding: EdgeInsets.only(top: topInset),
       child: SizedBox(
         height: heightOf(context),
@@ -78,6 +87,7 @@ class TgActionBar extends StatelessWidget {
                 icon: Icons.arrow_back,
                 onPressed: onBack!,
                 tooltip: '返回',
+                color: subColor,
               ),
             if (leading != null)
               Padding(
@@ -98,7 +108,7 @@ class TgActionBar extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: TelegramColors.textPrimary,
+                        color: titleColor,
                         fontSize: titleSizeOf(context),
                         fontWeight: FontWeight.w500,
                       ),
@@ -111,7 +121,7 @@ class TgActionBar extends StatelessWidget {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: TelegramColors.textSecondary,
+                            color: subColor,
                             fontSize: 13,
                           ),
                         ),
@@ -137,9 +147,11 @@ class TgActionBar extends StatelessWidget {
       switchInCurve: Curves.easeOutCubic,
       switchOutCurve: Curves.easeInCubic,
       child: searching
-          ? Container(
+          ? AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
               key: const ValueKey<String>('tg-action-search'),
-              color: TelegramColors.bgHeader,
+              color: headerBg,
               padding: EdgeInsets.fromLTRB(6, topInset + 6, 12, 8),
               child: Row(
                 children: <Widget>[
@@ -148,7 +160,7 @@ class TgActionBar extends StatelessWidget {
                     onPressed: onExitSearch,
                     icon: Icon(
                       Icons.arrow_back_rounded,
-                      color: TelegramColors.textSecondary,
+                      color: subColor,
                     ),
                   ),
                   Expanded(

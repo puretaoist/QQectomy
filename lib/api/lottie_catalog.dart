@@ -14,17 +14,19 @@ class BuiltinLottieEmoji {
   const BuiltinLottieEmoji({
     required this.id,
     required this.label,
+    this.category = '笑脸',
   });
 
   final String id;
   final String label;
+  final String category;
 
   String get assetPath => 'assets/lottie/$id.tgs';
   String get wireBody => '$kBuiltinLottiePrefix$id';
 }
 
-/// 基于开源 Google Noto Animated Emoji 打包的 16 个高频内置动态表情（本地 Gzip `.tgs`，总计 ~143 KiB）。
-const List<BuiltinLottieEmoji> kBuiltinLottieEmojis = <BuiltinLottieEmoji>[
+// Google Noto Animated Emoji（CC BY 4.0）。保留首批表情的历史 ID 和顺序。
+const _original = <BuiltinLottieEmoji>[
   BuiltinLottieEmoji(id: 'grinning', label: '开心'),
   BuiltinLottieEmoji(id: 'joy', label: '笑哭'),
   BuiltinLottieEmoji(id: 'rofl', label: '笑翻'),
@@ -36,16 +38,91 @@ const List<BuiltinLottieEmoji> kBuiltinLottieEmojis = <BuiltinLottieEmoji>[
   BuiltinLottieEmoji(id: 'rage', label: '生气'),
   BuiltinLottieEmoji(id: 'astonished', label: '惊讶'),
   BuiltinLottieEmoji(id: 'pleading', label: '委屈'),
-  BuiltinLottieEmoji(id: 'thumbs_up', label: '点赞'),
-  BuiltinLottieEmoji(id: 'clap', label: '鼓掌'),
-  BuiltinLottieEmoji(id: 'heart', label: '爱心'),
-  BuiltinLottieEmoji(id: 'fire', label: '火热'),
-  BuiltinLottieEmoji(id: 'party', label: '庆祝'),
+  BuiltinLottieEmoji(id: 'thumbs_up', label: '点赞', category: '手势'),
+  BuiltinLottieEmoji(id: 'clap', label: '鼓掌', category: '手势'),
+  BuiltinLottieEmoji(id: 'heart', label: '爱心', category: '情感'),
+  BuiltinLottieEmoji(id: 'fire', label: '火热', category: '情感'),
+  BuiltinLottieEmoji(id: 'party', label: '庆祝', category: '情感'),
 ];
 
-final Map<String, BuiltinLottieEmoji> _kBuiltinById = <String, BuiltinLottieEmoji>{
-  for (final item in kBuiltinLottieEmojis) item.id: item,
+// 新表情以 Unicode 码点序列作为资源 ID，保留变体选择符与零宽连接符。
+const _noto = <String, String>{
+  '笑脸':
+      '😃 😄 😁 😆 😅 😉 😗 😙 😚 😘 🥰 🤩 🥳 🫠 🙃 🙂 '
+      '🥲 🥹 ☺️ 😌 🙂‍↕️ 🙂‍↔️ 😏 🤤 😋 😛 😝 😜 🤪 🫪 😔 😬 '
+      '😑 😐 😶 😶‍🌫️ 🫥 🤐 🫡 🤫 🫢 🤭 🥱 🤗 🫣 😱 🤨 🧐 '
+      '😒 🙄 😮‍💨 😤 😠 🤬 😞 😓 😟 😥 😢 ☹️ 🙁 🫤 😕 😰 '
+      '😨 😧 😦 😮 😯 😳 🤯 😖 😣 😩 😫 😵 😵‍💫 🫨 🥴 🥵 '
+      '🥶 🤢 🤮 🫩 😴 😪 🤧 🤒 🤕 😷 🤥 😇 🤠 🤑 🤓 🥸 '
+      '🤡 💩 😈 👿 👻 💀 🤖 👹 ☃️ ⛄ 👽 👾 🌚 🌝 🌞 🌛 '
+      '🌜 😺 😸 😹 😻 😼 😽 🙀 😿 😾 🙈 🙉 🙊',
+  '情感':
+      '⭐ 🌟 ✨ ⚡ 💥 🫯 🕳️ 💯 🎊 🧡 💛 💚 🩵 💙 💜 🤎 '
+      '🖤 🩶 🤍 🩷 💘 💝 💖 💗 💓 💞 💕 💌 💟 ♥️ ❣️ ❤️‍🩹 '
+      '💔 ❤️‍🔥 💋',
+  '手势':
+      '🫂 🗣️ 👣 🫆 🧠 🫀 🩸 🦠 🦴 👀 👁️ 🫦 👃 👂 🦻 🦶 '
+      '🦵 🦿 🦾 💪 👎 🫶 🙌 👐 🤲 🤜 🤛 ✊ 👊 🫳 🫴 🫱 '
+      '🫲 🫸 🫷 👋 🤚 🖐️ ✋ 🖖 🤟 🤘 ✌️ 🤞 🫰 🤙 🤌 🤏 '
+      '👌 🫵 👉 👈 ☝️ 👆 👇 🖕 ✍️ 🤳 🙏 💅 🤝 🪂 🫈 💃',
+  '自然':
+      '💐 🌹 🥀 🌷 🪷 🌸 🪻 🌼 🍂 🍁 🍄 🌿 🌱 🍃 🍀 🌵 '
+      '🪾 🌲 🪨 🛘 🌋 🏞️ 🌅 🌄 🌊 🌬️ ❄️ 🌀 🌪️ 🌈 💧 ☁️ '
+      '🌧️ 🌩️ ⛅ 🪐 🌍 🌎 🌏 🌌 ☄️',
+  '动物':
+      '🦁 🐺 🐻 🐼 🦊 🐮 🦄 🦎 🐉 🦖 🦕 🐢 🐊 🐍 🐸 🐇 '
+      '🐀 🐩 🐕 🦮 🐕‍🦺 🐖 🐎 🫏 🐂 🐐 🦥 🦘 🐅 🐒 🦍 🦧 '
+      '🐿️ 🦝 🦔 🦦 🦇 🐦 🐦‍⬛ 🐓 🐣 🐤 🐥 🦅 🦉 🕊️ 🪿 🦩 '
+      '🦚 🐦‍🔥 🐧 🦭 🦈 🫍 🐬 🐳 🐟 🐡 🦞 🦀 🐙 🪼 🫧 🦂 '
+      '🕷️ 🐌 🐜 🦗 🦟 🪳 🪰 🐝 🐞 🦋 🐛 🪱 🐾',
+  '美食':
+      '🍓 🍒 🍎 🍅 🍉 🍊 🥕 🥭 🍍 🌽 🍋 🍈 🍐 🫛 🥬 🫑 '
+      '🥝 🥑 🥦 🥒 🫐 🍇 🫜 🥔 🧅 🫚 🧄 🫘 🍞 🥞 🍳 🧀 '
+      '🥓 🍗 🍔 🌭 🥨 🍕 🌮 🌯 🍝 🥗 🍜 🍢 🍡 🍨 🍦 🥧 '
+      '🍩 🍪 🧂 🍿 🧋 🧃 🍼 🍵 ☕ 🫖 🧉 🍻 🥂 🍾 🍷 🫗 '
+      '🍹 🥢 🍽️',
+  '旅行':
+      '🛑 🚧 🚨 ⛽ 🛟 ⚓ 🚦 🚲 🏍️ 🚗 🚚 🚜 🏎️ 🚕 🚌 🚂 '
+      '⛵ 🛶 🛸 🚀 ✈️ 🛫 🛬 🎢 🎡 🎠 🗿 🏚️ 🏠 🏕️ 🌇',
+  '活动':
+      '🎈 🎂 🎁 🎆 🪔 🪅 🪩 🥇 🥈 🥉 🏆 ⚽ ⚾ 🥎 🏀 🏉 '
+      '🎾 🏸 🥍 🏏 🏑 🏒 🎿 ⛸️ 🛼 🩰 🛹 ⛳ 🎯 🥏 🪃 🪁 '
+      '🎣 🥋 🎱 🏓 🎳 ♟️ 🎲 🎰 🪄 📷 📸 🫟 🎷 🎺 🪊 🎸 '
+      '🪕 🎻 🪉 🥁 🪇 📺 🎞️ 🎬 🎭 🎟️',
+  '物品':
+      '📟 🔌 🔋 🪫 💿 💻 🖨️ 🪎 🪙 💎 💸 ⚖️ 🛒 💡 🧹 🧦 '
+      '🎓 👑 💍 🪭 ☂️ 👠 👟 🌡️ 🩺 🛠️ 🪏 ⚙️ ⛓️‍💥 ⛓️ 🖇️ ✂️ '
+      '✏️ 📚 📊 📈 📉 🗑️ 📦 🗳️ ⏰ ⌛ ⏳ 🛎️ 🔔 📣 🔎 🔮 '
+      '💣 🪤 🔒',
+  '符号':
+      '♠️ ♈ ♉ ♊ ♋ ♌ ♍ ♎ ♏ ♐ ♑ ♒ ♓ ⛎ 🗯️ 💬 '
+      '❗ ❓ ⁉️ ‼️ ❌ 🆘 ♨️ 📴 ☢️ ☣️ ⚠️ ✅ 🆕 🆓 🆙 🆗 '
+      '🆒 🚮 ☮️ ☯️ ♾️ 🎶 ➕ ©️ ®️ ™️ 🏁 🚩 🏴 🏳️',
 };
+
+final List<BuiltinLottieEmoji> kBuiltinLottieEmojis = List.unmodifiable([
+  ..._original,
+  for (final group in _noto.entries)
+    for (final glyph in group.value.split(' '))
+      BuiltinLottieEmoji(
+        id: 'u${glyph.runes.map((r) => r.toRadixString(16)).join('_')}',
+        label: glyph,
+        category: group.key,
+      ),
+]);
+
+final Map<String, List<BuiltinLottieEmoji>> kBuiltinLottieGroups = {
+  '全部': kBuiltinLottieEmojis,
+  for (final category in _noto.keys)
+    category: List.unmodifiable(
+      kBuiltinLottieEmojis.where((e) => e.category == category),
+    ),
+};
+
+final Map<String, BuiltinLottieEmoji> _kBuiltinById =
+    <String, BuiltinLottieEmoji>{
+      for (final item in kBuiltinLottieEmojis) item.id: item,
+    };
 
 BuiltinLottieEmoji? parseBuiltinLottieBody(String? body) {
   if (body == null || !body.startsWith(kBuiltinLottiePrefix)) {

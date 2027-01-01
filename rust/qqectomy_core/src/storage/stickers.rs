@@ -257,6 +257,7 @@ mod tests {
             attachment_size: png.len() as i64,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         })
         .unwrap();
         let loaded = s.message_by_id("m-sticker").unwrap().unwrap();

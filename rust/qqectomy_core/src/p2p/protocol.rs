@@ -213,6 +213,12 @@ pub struct P2pChatText {
     pub group_title: Option<String>,
     pub body: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

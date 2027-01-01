@@ -14,6 +14,8 @@ class ConversationRow extends StatelessWidget {
     required this.avatarPath,
     required this.avatarCorners,
     required this.onTap,
+    this.onLongPress,
+    this.typingLabel,
     this.isBot = false,
   });
 
@@ -22,18 +24,23 @@ class ConversationRow extends StatelessWidget {
   final String? avatarPath;
   final double avatarCorners;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final String? typingLabel;
   final bool isBot;
 
   @override
   Widget build(BuildContext context) {
     final c = conversation;
     final timeLabel = _fmtShortTime(c.lastTime);
+    final isTyping = typingLabel != null && typingLabel!.isNotEmpty;
     return Material(
       color: selected
           ? TelegramColors.accent.withValues(alpha: 0.14)
           : Colors.transparent,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
+        onSecondaryTap: onLongPress,
         child: SizedBox(
           height: TelegramMetrics.chatRowHeight,
           child: Padding(
@@ -77,6 +84,15 @@ class ConversationRow extends StatelessWidget {
                                     padding: EdgeInsets.only(left: 5),
                                     child: TgBotBadge(compact: true),
                                   ),
+                                if (c.muted)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 4),
+                                    child: Icon(
+                                      Icons.volume_off_rounded,
+                                      size: 14,
+                                      color: TelegramColors.textMuted,
+                                    ),
+                                  ),
                                 if (c.hasNostr)
                                   const Padding(
                                     padding: EdgeInsets.only(left: 4),
@@ -115,17 +131,46 @@ class ConversationRow extends StatelessWidget {
                         children: <Widget>[
                           Expanded(
                             child: Text(
-                              c.lastMessage.isEmpty ? '点击开始加密对话' : c.lastMessage,
+                              isTyping
+                                  ? typingLabel!
+                                  : (c.lastMessage.isEmpty
+                                      ? '点击开始加密对话'
+                                      : c.lastMessage),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 14.5,
-                                color: TelegramColors.textSecondary,
+                                color: isTyping
+                                    ? TelegramColors.accent
+                                    : TelegramColors.textSecondary,
+                                fontWeight: isTyping
+                                    ? FontWeight.w500
+                                    : FontWeight.w400,
                               ),
                             ),
                           ),
+                          if (c.unreadMentions > 0) ...<Widget>[
+                            const SizedBox(width: 6),
+                            Container(
+                              width: 22,
+                              height: 22,
+                              decoration: BoxDecoration(
+                                color: TelegramColors.accent,
+                                shape: BoxShape.circle,
+                              ),
+                              alignment: Alignment.center,
+                              child: const Text(
+                                '@',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ],
                           if (c.unreadCount > 0) ...<Widget>[
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 6),
                             Container(
                               constraints: const BoxConstraints(minWidth: 22),
                               height: 22,
@@ -133,7 +178,9 @@ class ConversationRow extends StatelessWidget {
                                 horizontal: 6,
                               ),
                               decoration: BoxDecoration(
-                                color: TelegramColors.badge,
+                                color: c.muted
+                                    ? TelegramColors.textMuted
+                                    : TelegramColors.badge,
                                 borderRadius: BorderRadius.circular(11),
                               ),
                               alignment: Alignment.center,
@@ -145,6 +192,13 @@ class ConversationRow extends StatelessWidget {
                                   color: Colors.white,
                                 ),
                               ),
+                            ),
+                          ] else if (c.pinned) ...<Widget>[
+                            const SizedBox(width: 6),
+                            Icon(
+                              Icons.push_pin_rounded,
+                              size: 15,
+                              color: TelegramColors.textMuted,
                             ),
                           ],
                         ],

@@ -125,6 +125,27 @@ class EchoBotManagerGateway implements BotManagerGateway {
   }
 
   @override
+  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+    final raw =
+        await _command(Cmd.setBotAvatar, <String, dynamic>{
+              'bot_pubkey': botPubkey,
+              'data_b64': dataB64,
+            })
+            as Map<String, dynamic>;
+    return HostedBot.fromJson(raw);
+  }
+
+  @override
+  Future<HostedBot> clearBotAvatar(String botPubkey) async {
+    final raw =
+        await _command(Cmd.clearBotAvatar, <String, dynamic>{
+              'bot_pubkey': botPubkey,
+            })
+            as Map<String, dynamic>;
+    return HostedBot.fromJson(raw);
+  }
+
+  @override
   Future<String> exportBotNsec(
     String botPubkey, {
     required bool confirm,

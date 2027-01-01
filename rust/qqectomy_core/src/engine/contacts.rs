@@ -478,6 +478,9 @@ impl EchoEngine {
                     .unwrap_or(false),
                 avatar_sha256: None,
                 avatar_path: None,
+                pinned: base_conv.map(|c| c.pinned).unwrap_or(false),
+                archived: base_conv.map(|c| c.archived).unwrap_or(false),
+                unread_mentions: base_conv.map(|c| c.unread_mentions).unwrap_or(0),
             };
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
 

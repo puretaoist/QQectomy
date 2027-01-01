@@ -132,6 +132,9 @@ struct Delivery {
     conversation: Conversation,
     message_id: String,
     body: String,
+    reply_to_id: Option<String>,
+    reply_to_sender: Option<String>,
+    reply_to_snippet: Option<String>,
     email_recipients: Vec<String>,
     nostr_recipients: Vec<String>,
     attachment: Option<Attachment>,
@@ -280,6 +283,9 @@ impl EchoEngine {
             group_title: None,
             body: content.to_string(),
             created_at: now_unix_secs(),
+            reply_to_id: None,
+            reply_to_sender: None,
+            reply_to_snippet: None,
         }
     }
 
@@ -302,6 +308,7 @@ impl EchoEngine {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_message(
         &self,
         conversation_id: String,
@@ -310,9 +317,12 @@ impl EchoEngine {
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
         send_original: bool,
+        reply_to_id: Option<String>,
     ) -> Result<Value, String> {
         if attachment_path.is_none() {
-            if let Some(res) = self.try_send_local_bot_dm(&conversation_id, &body) {
+            if let Some(res) =
+                self.try_send_local_bot_dm(&conversation_id, &body, reply_to_id.as_deref())
+            {
                 return res;
             }
         }
@@ -327,6 +337,7 @@ impl EchoEngine {
             SendIntent::New(DeliveryOptions::default()),
             None,
             send_original,
+            reply_to_id,
         );
         if !has_attachment {
             if let Ok(ref sent_val) = res {
@@ -378,6 +389,7 @@ impl SendContext {
         intent: SendIntent,
         expected_media: Option<&Path>,
         send_original: bool,
+        reply_to_id: Option<String>,
     ) -> Result<Value, String> {
         let p2p_node_handle = self.p2p_node.guard().clone();
         let trimmed = body.trim().to_string();
@@ -395,6 +407,7 @@ impl SendContext {
             original_time,
             existing_id,
             options,
+            resolved_reply,
         ) = {
             let st = self.storage.guard();
             if expected_media.is_some_and(|expected| st.media_dir() != expected) {
@@ -433,12 +446,47 @@ impl SendContext {
                 }
                 _ => None,
             };
-            let original_time = match existing_id.as_deref() {
-                Some(id) => st
-                    .message_by_id(id)
-                    .map_err(|e| e.to_string())?
-                    .map(|m| m.created_at),
+            let original_msg = match existing_id.as_deref() {
+                Some(id) => st.message_by_id(id).map_err(|e| e.to_string())?,
                 None => None,
+            };
+            let original_time = original_msg.as_ref().map(|m| m.created_at);
+            let resolved_reply = if let Some(ref orig) = original_msg {
+                (
+                    orig.reply_to_id.clone(),
+                    orig.reply_to_sender.clone(),
+                    orig.reply_to_snippet.clone(),
+                )
+            } else if let Some(rid) = reply_to_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                if let Some(target) = st.message_by_id(rid).map_err(|e| e.to_string())? {
+                    if target.conversation_id == conv.id && !target.recalled {
+                        let snippet = if target.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:") {
+                            "[动态表情]".to_string()
+                        } else if !target.body.trim().is_empty() {
+                            target.body.trim().chars().take(100).collect::<String>()
+                        } else if let Some(ref att) = target.attachment_name {
+                            if crate::models::is_sticker_attachment_name(att) {
+                                "[表情]".to_string()
+                            } else {
+                                format!("[附件] {att}")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        (
+                            Some(target.id),
+                            Some(target.sender_name.chars().take(64).collect()),
+                            Some(snippet),
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
             };
             let keys = self.keys.guard().clone();
             (
@@ -451,8 +499,10 @@ impl SendContext {
                 original_time,
                 existing_id,
                 options,
+                resolved_reply,
             )
         };
+        let (reply_to_id, reply_to_sender, reply_to_snippet) = resolved_reply;
 
         let now = now_unix_secs();
 
@@ -501,6 +551,10 @@ impl SendContext {
                 attachment_size: att.as_ref().map(|(_, _, s)| *s).unwrap_or(0),
                 error: None,
                 fallback_reason: Some("本地设备传输助手".to_string()),
+                reply_to_id,
+                reply_to_sender,
+                reply_to_snippet,
+                ..Message::default()
             };
             self.storage
                 .guard()
@@ -702,6 +756,9 @@ impl SendContext {
             conversation: conv,
             message_id: unified_mid,
             body: trimmed,
+            reply_to_id,
+            reply_to_sender,
+            reply_to_snippet,
             email_recipients,
             nostr_recipients,
             attachment: attachment_info,

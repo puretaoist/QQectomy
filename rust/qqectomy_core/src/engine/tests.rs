@@ -288,6 +288,7 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
             attachment_size: 0,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         };
         assert!(st.insert_message(&original).unwrap());
         assert!(!st.insert_message(&original).unwrap());
@@ -576,6 +577,7 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
         attachment_size: 0,
         error: None,
         fallback_reason: None,
+        ..Message::default()
     };
     let receipt = || SocialControl::DeliveryReceipt {
         message_id: delivery_id.clone(),
@@ -987,6 +989,9 @@ fn stale_p2p_text_event_from_previous_account_is_dropped_after_switch() {
             group_title: None,
             body: "不应落入账号B".to_string(),
             created_at: 1_700_000_500,
+            reply_to_id: None,
+            reply_to_sender: None,
+            reply_to_snippet: None,
         },
     });
     std::thread::sleep(std::time::Duration::from_millis(120));
@@ -1004,6 +1009,9 @@ fn stale_p2p_text_event_from_previous_account_is_dropped_after_switch() {
             group_title: None,
             body: "属于账号B".to_string(),
             created_at: 1_700_000_501,
+            reply_to_id: None,
+            reply_to_sender: None,
+            reply_to_snippet: None,
         },
     });
     std::thread::sleep(std::time::Duration::from_millis(120));

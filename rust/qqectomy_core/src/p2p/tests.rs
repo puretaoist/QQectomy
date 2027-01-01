@@ -232,6 +232,9 @@ async fn loopback_handshake_text_and_chunked_file_with_resume() {
                 group_title: None,
                 body: "P2P 直连加密消息".to_string(),
                 created_at: now_unix_secs(),
+                reply_to_id: None,
+                reply_to_sender: None,
+                reply_to_snippet: None,
             },
         )
         .await
@@ -437,6 +440,9 @@ async fn peer_close_and_reconnect_reestablishes_session() {
                 group_title: None,
                 body: "断线重连后消息".to_string(),
                 created_at: now_unix_secs(),
+                reply_to_id: None,
+                reply_to_sender: None,
+                reply_to_snippet: None,
             },
         )
         .await
@@ -627,6 +633,9 @@ async fn pkt_data_auto_promotes_unconnected_session() {
         group_title: None,
         body: "直接 PKT_DATA 自动建连".to_string(),
         created_at: now_unix_secs(),
+        reply_to_id: None,
+        reply_to_sender: None,
+        reply_to_snippet: None,
     });
     let json_bytes = serde_json::to_vec(&frame).unwrap();
     let mut payload = Vec::with_capacity(1 + json_bytes.len());
@@ -664,6 +673,9 @@ async fn pkt_data_auto_promotes_unconnected_session() {
         group_title: None,
         body: "?".into(),
         created_at: now_unix_secs(),
+        reply_to_id: None,
+        reply_to_sender: None,
+        reply_to_snippet: None,
     };
     let failed = node_b.send_text(a_pk.clone(), msg).await;
     assert!(matches!(failed, Err(P2pError::Timeout(_))));

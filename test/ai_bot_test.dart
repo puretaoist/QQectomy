@@ -120,6 +120,25 @@ class _MemoryBotGateway implements BotManagerGateway {
   }
 
   @override
+  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+    final idx = stored.indexWhere((b) => b.pubkeyHex == botPubkey);
+    final updated = stored[idx].copyWith(
+      avatarSha256: '11' * 32,
+      avatarPath: '/tmp/bot_avatar.png',
+    );
+    stored[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<HostedBot> clearBotAvatar(String botPubkey) async {
+    final idx = stored.indexWhere((b) => b.pubkeyHex == botPubkey);
+    final updated = stored[idx].copyWith(clearAvatar: true);
+    stored[idx] = updated;
+    return updated;
+  }
+
+  @override
   Future<String> exportBotNsec(
     String botPubkey, {
     required bool confirm,
@@ -468,6 +487,28 @@ void main() {
       stored.removeWhere((b) => b['pubkey_hex'] == args['bot_pubkey']);
       return null;
     };
+    client.handlers[Cmd.setBotAvatar] = (args) {
+      final idx = stored.indexWhere(
+        (b) => b['pubkey_hex'] == args['bot_pubkey'],
+      );
+      stored[idx] = <String, dynamic>{
+        ...stored[idx],
+        'avatar_sha256': '11' * 32,
+        'avatar_path': '/tmp/mock_bot.png',
+      };
+      return stored[idx];
+    };
+    client.handlers[Cmd.clearBotAvatar] = (args) {
+      final idx = stored.indexWhere(
+        (b) => b['pubkey_hex'] == args['bot_pubkey'],
+      );
+      stored[idx] = <String, dynamic>{
+        ...stored[idx],
+        'avatar_sha256': null,
+        'avatar_path': null,
+      };
+      return stored[idx];
+    };
     client.handlers[Cmd.resetBots] = (_) {
       corrupt = false;
       stored.clear();
@@ -510,6 +551,13 @@ void main() {
     expect(replies, hasLength(1));
     expect(replies.single['bot_pubkey'], created.pubkeyHex);
     expect(replies.single['reply'], '你好呀！');
+
+    final withAvatar = await manager.setBotAvatar(created.pubkeyHex, 'ZmFrZQ==');
+    expect(withAvatar.avatarSha256, '11' * 32);
+    expect(manager.botByPubkey(created.pubkeyHex)?.avatarPath, '/tmp/mock_bot.png');
+    final clearedAvatar = await manager.clearBotAvatar(created.pubkeyHex);
+    expect(clearedAvatar.avatarSha256, isNull);
+    expect(manager.botByPubkey(created.pubkeyHex)?.avatarPath, isNull);
 
     await manager.deleteBot(created.pubkeyHex);
     expect(manager.bots, isEmpty);

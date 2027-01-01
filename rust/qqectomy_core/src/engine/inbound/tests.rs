@@ -62,6 +62,7 @@ fn p2p_completes_relay_placeholder_without_a_second_unread() {
         attachment_size: size as i64,
         error: None,
         fallback_reason: None,
+        ..Message::default()
     };
     let pending = ReceivedMessage::persist(&st, msg.clone(), true).unwrap();
     assert!(!pending.updated);

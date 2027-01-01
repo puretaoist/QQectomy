@@ -3,11 +3,15 @@
 /// - `BotDetailPage`：编辑单个独立 Bot 的身份、模型服务、访问权限/额度、展示可扫码添加的 Bot 二维码名片、安全导出 `nsec` 与删除。
 library;
 
+import 'dart:convert';
+
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../../api/avatar_processor.dart';
 import '../../api/echo_models.dart';
 import '../../ui/prefs/ui_prefs.dart';
 import '../../ui/theme/telegram_theme.dart';
@@ -28,17 +32,14 @@ Future<void> _resetCorruptVault(
   BuildContext context,
   BotManager manager,
 ) async {
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('重置无法读取的 Bot 保险箱？'),
-      content: const Text(
-        '将清除本账号下无法解密的本地 Bot 保险箱文件。你的主账号密钥与聊天记录不受影响。',
-      ),
-      actions: tgDialogActions(ctx, '重置', danger: true),
-    ),
+  final ok = await showTgConfirmDialog(
+    context,
+    title: '重置无法读取的 Bot 保险箱？',
+    content: '将清除本账号下无法解密的本地 Bot 保险箱文件。你的主账号密钥与聊天记录不受影响。',
+    confirmLabel: '重置',
+    danger: true,
   );
-  if (!context.mounted || ok != true) return;
+  if (!context.mounted || !ok) return;
   try {
     await manager.resetBots();
   } on AiFailure catch (e) {
@@ -360,6 +361,7 @@ class _BotListRow extends StatelessWidget {
             name: bot.name,
             size: 46,
             corners: avatarCorners,
+            imagePath: bot.avatarPath,
           ),
           Positioned(
             right: -1,
@@ -908,6 +910,73 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     }
   }
 
+  Future<void> _showBotAvatarActions(HostedBot bot) async {
+    if (manager.saving) return;
+    final messenger = ScaffoldMessenger.of(context);
+    await showGlassSheet<void>(
+      context: context,
+      builder: (sheetCtx) => ListView(
+        shrinkWrap: true,
+        children: <Widget>[
+          ListTile(
+            leading: Icon(Icons.photo_library_outlined, color: TelegramColors.accent),
+            title: Text(
+              bot.avatarSha256 == null ? '从相册选择 Bot 头像' : '更换 Bot 头像',
+              style: TextStyle(color: TelegramColors.textPrimary),
+            ),
+            subtitle: Text(
+              '自动居中裁剪为 ≤28KB 方形 PNG，并同步给好友',
+              style: TextStyle(color: TelegramColors.textSecondary, fontSize: 12.5),
+            ),
+            onTap: () async {
+              Navigator.pop(sheetCtx);
+              const group = XTypeGroup(
+                label: '头像图片',
+                extensions: <String>['png', 'jpg', 'jpeg', 'webp'],
+              );
+              final picked = await openFile(
+                acceptedTypeGroups: const <XTypeGroup>[group],
+              );
+              if (picked == null || picked.path.isEmpty) return;
+              try {
+                final pngBytes = await normalizeAvatarFile(picked.path);
+                await manager.setBotAvatar(
+                  bot.pubkeyHex,
+                  base64Encode(pngBytes),
+                );
+                if (mounted) {
+                  _setNotice('Bot 头像已更新并同步给联系人', _NoticeTone.success);
+                }
+              } on Object catch (e) {
+                messenger.showSnackBar(SnackBar(content: Text('$e')));
+              }
+            },
+          ),
+          if (bot.avatarSha256 != null)
+            ListTile(
+              leading: Icon(Icons.delete_outline_rounded, color: TelegramColors.danger),
+              title: Text(
+                '清除 Bot 头像',
+                style: TextStyle(color: TelegramColors.danger),
+              ),
+              onTap: () async {
+                Navigator.pop(sheetCtx);
+                try {
+                  await manager.clearBotAvatar(bot.pubkeyHex);
+                  if (mounted) {
+                    _setNotice('Bot 头像已清除', _NoticeTone.info);
+                  }
+                } on Object catch (e) {
+                  messenger.showSnackBar(SnackBar(content: Text('$e')));
+                }
+              },
+            ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    );
+  }
+
   Future<void> _deleteBot(HostedBot bot) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -1098,11 +1167,13 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                         _BotHeroHeader(
                           displayName: displayName,
                           npub: saved.npub,
+                          avatarPath: saved.avatarPath,
                           enabled: saved.enabled,
                           running: running,
                           saving: manager.saving,
                           providerLabel: _provider.label,
                           avatarCorners: prefs.avatarCorners,
+                          onEditAvatar: () => _showBotAvatarActions(saved),
                           onCopyNpub: () async {
                             await Clipboard.setData(
                               ClipboardData(text: saved.npub),
@@ -1486,9 +1557,11 @@ class _BotHeroHeader extends StatelessWidget {
     required this.saving,
     required this.providerLabel,
     required this.avatarCorners,
+    required this.onEditAvatar,
     required this.onCopyNpub,
     required this.onShowQr,
     required this.onTest,
+    this.avatarPath,
     this.onOpenChat,
     this.onPause,
     this.onStop,
@@ -1496,11 +1569,13 @@ class _BotHeroHeader extends StatelessWidget {
 
   final String displayName;
   final String npub;
+  final String? avatarPath;
   final bool enabled;
   final bool running;
   final bool saving;
   final String providerLabel;
   final double avatarCorners;
+  final VoidCallback onEditAvatar;
   final VoidCallback onCopyNpub;
   final VoidCallback onShowQr;
   final VoidCallback onTest;
@@ -1510,39 +1585,48 @@ class _BotHeroHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final statusColor = enabled ? TelegramColors.online : TelegramColors.textMuted;
     final statusLabel = running
         ? '正在生成回复…'
         : (enabled ? '运行中 · $providerLabel' : '已暂停 · $providerLabel');
     return Column(
       children: <Widget>[
-        Stack(
-          clipBehavior: Clip.none,
-          children: <Widget>[
-            TelegramAvatar(
-              name: displayName.isEmpty ? 'Bot' : displayName,
-              size: 74,
-              corners: avatarCorners,
-            ),
-            Positioned(
-              right: -2,
-              bottom: -2,
-              child: Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  color: statusColor,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: TelegramColors.bgApp, width: 2.5),
+        Tooltip(
+          message: avatarPath == null ? '设置 Bot 头像' : '更换 Bot 头像',
+          child: GestureDetector(
+            onTap: saving ? null : onEditAvatar,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                TelegramAvatar(
+                  name: displayName.isEmpty ? 'Bot' : displayName,
+                  size: 78,
+                  corners: avatarCorners,
+                  imagePath: avatarPath,
                 ),
-                child: const Icon(
-                  Icons.smart_toy_rounded,
-                  size: 13,
-                  color: Colors.white,
+                Positioned(
+                  right: -2,
+                  bottom: -2,
+                  child: Container(
+                    width: 26,
+                    height: 26,
+                    decoration: BoxDecoration(
+                      color: TelegramColors.accent,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: TelegramColors.bgApp,
+                        width: 2.2,
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.photo_camera_outlined,
+                      size: 13.5,
+                      color: Colors.white,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
+          ),
         ),
         const SizedBox(height: 10),
         Row(

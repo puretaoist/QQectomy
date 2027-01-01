@@ -7,8 +7,32 @@ import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/api/lottie_catalog.dart';
 
 void main() {
-  test('内置 16 个 Noto Lottie .tgs 资产完整且可合法解压为 Lottie JSON', () {
-    expect(kBuiltinLottieEmojis.length, 16);
+  test('保留历史 ID，所有基础表情分类完整且不含肤色变体', () {
+    final ids = kBuiltinLottieEmojis.map((entry) => entry.id).toList();
+    expect(
+      ids.take(16),
+      'grinning joy rofl blush heart_eyes thinking sunglasses '
+              'cry rage astonished pleading thumbs_up clap heart fire party'
+          .split(' '),
+    );
+    expect(ids.length, 611);
+    expect(ids.toSet(), hasLength(ids.length));
+    expect(ids.any(RegExp(r'1f3f[b-f]').hasMatch), isFalse);
+    expect(kBuiltinLottieGroups['全部'], same(kBuiltinLottieEmojis));
+    final grouped = kBuiltinLottieGroups.entries
+        .where((group) => group.key != '全部')
+        .expand((group) => group.value);
+    expect(grouped, unorderedEquals(kBuiltinLottieEmojis));
+    final disk = Directory('assets/lottie')
+        .listSync()
+        .whereType<File>()
+        .where((file) => file.path.endsWith('.tgs'))
+        .map((file) => file.uri.pathSegments.last);
+    expect(disk, unorderedEquals(ids.map((id) => '$id.tgs')));
+    expect(parseBuiltinLottieBody('${kBuiltinLottiePrefix}unknown'), isNull);
+  });
+
+  test('内置 Noto 动效均可解压为 Lottie JSON 且消息 ID 往返一致', () {
     for (final emoji in kBuiltinLottieEmojis) {
       final file = File(emoji.assetPath);
       expect(file.existsSync(), isTrue, reason: 'missing ${emoji.assetPath}');

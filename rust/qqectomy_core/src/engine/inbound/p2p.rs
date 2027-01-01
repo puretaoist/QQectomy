@@ -126,6 +126,9 @@ impl EchoEngine {
                         group_title,
                         body,
                         created_at,
+                        reply_to_id,
+                        reply_to_sender,
+                        reply_to_snippet,
                         attachment,
                     ) = match ev {
                         P2pIncomingEvent::TextMessage {
@@ -139,6 +142,15 @@ impl EchoEngine {
                             pm.group_title,
                             pm.body,
                             pm.created_at,
+                            pm.reply_to_id
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(128).collect()),
+                            pm.reply_to_sender
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(64).collect()),
+                            pm.reply_to_snippet
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(120).collect()),
                             None,
                         ),
                         P2pIncomingEvent::FileReceived {
@@ -158,6 +170,9 @@ impl EchoEngine {
                                 offer.group_title,
                                 offer.body,
                                 offer.created_at,
+                                None,
+                                None,
+                                None,
                                 Some((offer.descriptor, final_path, stored_file_name)),
                             )
                         }
@@ -252,8 +267,31 @@ impl EchoEngine {
                         attachment_size: att_size,
                         error: None,
                         fallback_reason: None,
+                        reply_to_id,
+                        reply_to_sender,
+                        reply_to_snippet,
+                        ..Message::default()
                     };
-                    ReceivedMessage::persist(&st, m, false)
+                    let res = ReceivedMessage::persist(&st, m, false);
+                    if let Some(mut received) = res {
+                        if !received.updated && conv_kind == ConversationKind::Group {
+                            let my_dn = st
+                                .get_meta("display_name")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                            if crate::engine::interactions::body_mentions_me(
+                                &received.message.body,
+                                &my_dn,
+                            ) {
+                                let _ = st.increment_unread_mentions(&conv_id);
+                                received.conversation = st.get_conversation(&conv_id).ok().flatten();
+                            }
+                        }
+                        Some(received)
+                    } else {
+                        None
+                    }
                 };
                 if let Some(received) = inserted {
                     let msg = received.message.clone();

@@ -3,7 +3,10 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../api/echo_controller.dart';
+import '../../api/echo_models.dart';
 import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
@@ -19,15 +22,23 @@ class TgChatInputBar extends StatelessWidget {
     required this.hasText,
     required this.sending,
     required this.recording,
+    this.recordingElapsed = '',
+    this.pendingFiles = const <PickedFileInfo>[],
     this.pendingFileName,
     this.pendingIsImage = false,
     this.sendOriginal = false,
     this.onToggleSendOriginal,
+    this.replyToMessage,
+    this.onCancelReply,
+    this.editingMessage,
+    this.onCancelEdit,
+    this.ctrlEnterToSend = false,
     required this.onSend,
     required this.onPickAttachment,
     required this.onToggleVoice,
     required this.onCancelVoice,
     required this.onClearPendingFile,
+    this.onRemovePendingFile,
     required this.onToggleStickers,
   });
 
@@ -42,22 +53,36 @@ class TgChatInputBar extends StatelessWidget {
   final bool hasText;
   final bool sending;
   final bool recording;
+  final String recordingElapsed;
+  final List<PickedFileInfo> pendingFiles;
   final String? pendingFileName;
   final bool pendingIsImage;
   final bool sendOriginal;
   final VoidCallback? onToggleSendOriginal;
+  final EchoMessage? replyToMessage;
+  final VoidCallback? onCancelReply;
+  final EchoMessage? editingMessage;
+  final VoidCallback? onCancelEdit;
+  final bool ctrlEnterToSend;
   final VoidCallback onSend;
   final VoidCallback onPickAttachment;
   final VoidCallback onToggleVoice;
   final VoidCallback onCancelVoice;
   final VoidCallback onClearPendingFile;
+  final ValueChanged<int>? onRemovePendingFile;
   final VoidCallback onToggleStickers;
 
   @override
   Widget build(BuildContext context) {
-    final showSend = hasText || pendingFileName != null;
+    final hasFiles = pendingFiles.isNotEmpty || pendingFileName != null;
+    final showSend = hasText || hasFiles || editingMessage != null;
     final bottomInset =
         includeBottomInset ? MediaQuery.viewPaddingOf(context).bottom : 0.0;
+    final isEditing = editingMessage != null;
+    final isReplying = !isEditing && replyToMessage != null;
+    final filesLabel = pendingFiles.length > 1
+        ? '待发 ${pendingFiles.length} 个附件：${pendingFiles.first.name} 等'
+        : '待发附件：${pendingFiles.isNotEmpty ? pendingFiles.first.name : (pendingFileName ?? '')}';
 
     return Padding(
       padding: EdgeInsets.fromLTRB(7, 0, 7, 9 + bottomInset),
@@ -68,12 +93,41 @@ class TgChatInputBar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               _animatedStrip(
+                visible: isEditing || isReplying,
+                keyName: isEditing ? 'edit-msg-strip' : 'reply-msg-strip',
+                padding: const EdgeInsets.only(
+                  left: 14,
+                  right: 6,
+                  top: 5,
+                  bottom: 5,
+                ),
+                icon: isEditing ? Icons.edit_rounded : Icons.reply_rounded,
+                iconColor: TelegramColors.accent,
+                text: isEditing
+                    ? '编辑消息：${editingMessage?.body ?? ''}'
+                    : isReplying
+                        ? '回复 ${replyToMessage?.senderName ?? ''}：${stickerPreviewText(replyToMessage?.body, replyToMessage?.attachmentName)}'
+                        : '',
+                maxLines: 1,
+                trailing: IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 18,
+                    color: TelegramColors.textSecondary,
+                  ),
+                  onPressed: isEditing ? onCancelEdit : onCancelReply,
+                ),
+              ),
+              _animatedStrip(
                 visible: recording,
                 keyName: 'voice-rec-strip',
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                 icon: Icons.mic_rounded,
                 iconColor: TelegramColors.danger,
-                text: '正在录制语音（AAC 32kbps）… 点右侧停止',
+                text: recordingElapsed.isEmpty
+                    ? '正在录制语音（AAC 32kbps）… 点右侧停止'
+                    : '正在录制语音 $recordingElapsed … 点右侧停止',
                 maxLines: 2,
                 trailing: TextButton(
                   onPressed: onCancelVoice,
@@ -82,18 +136,28 @@ class TgChatInputBar extends StatelessWidget {
                 ),
               ),
               _animatedStrip(
-                visible: pendingFileName != null,
+                visible: hasFiles,
                 keyName: 'pending-file-strip',
                 padding: const EdgeInsets.only(left: 14, right: 6, top: 4, bottom: 4),
                 icon: pendingIsImage
                     ? Icons.image_outlined
                     : Icons.attach_file_rounded,
                 iconColor: TelegramColors.accent,
-                text: '待发附件：${pendingFileName ?? ''}',
+                text: filesLabel,
                 maxLines: 1,
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
+                    if (pendingFiles.length > 1 && onRemovePendingFile != null)
+                      TextButton(
+                        onPressed: () =>
+                            onRemovePendingFile!(pendingFiles.length - 1),
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        child: const Text('移除末项'),
+                      ),
                     if (pendingIsImage && onToggleSendOriginal != null)
                       TextButton(
                         onPressed: onToggleSendOriginal,
@@ -134,34 +198,65 @@ class TgChatInputBar extends StatelessWidget {
                       children: <Widget>[
                         const SizedBox(width: 13),
                         Expanded(
-                          child: TextField(
-                            controller: controller,
-                            focusNode: focusNode,
-                            onTap: onInputTap,
-                            minLines: 1,
-                            maxLines: 6,
-                            cursorColor: TelegramColors.accent,
-                            style: TextStyle(
-                              color: TelegramColors.textPrimary,
-                              fontSize: 18,
-                              height: 1.3,
-                            ),
-                            textInputAction: TextInputAction.send,
-                            onSubmitted: (_) => onSend(),
-                            decoration: InputDecoration(
-                              filled: false,
-                              hintText: '消息',
-                              hintStyle: TextStyle(
-                                color: TelegramColors.glassIcon,
+                          child: Focus(
+                            onKeyEvent: (_, event) {
+                              if (event is! KeyDownEvent) {
+                                return KeyEventResult.ignored;
+                              }
+                              final isEnter =
+                                  event.logicalKey == LogicalKeyboardKey.enter ||
+                                      event.logicalKey ==
+                                          LogicalKeyboardKey.numpadEnter;
+                              if (!isEnter) return KeyEventResult.ignored;
+                              final hw = HardwareKeyboard.instance;
+                              if (ctrlEnterToSend) {
+                                if (hw.isControlPressed || hw.isMetaPressed) {
+                                  onSend();
+                                  return KeyEventResult.handled;
+                                }
+                                return KeyEventResult.ignored;
+                              } else {
+                                if (!hw.isShiftPressed &&
+                                    !hw.isAltPressed &&
+                                    !hw.isControlPressed &&
+                                    !hw.isMetaPressed) {
+                                  onSend();
+                                  return KeyEventResult.handled;
+                                }
+                                return KeyEventResult.ignored;
+                              }
+                            },
+                            child: TextField(
+                              controller: controller,
+                              focusNode: focusNode,
+                              onTap: onInputTap,
+                              minLines: 1,
+                              maxLines: 6,
+                              cursorColor: TelegramColors.accent,
+                              style: TextStyle(
+                                color: TelegramColors.textPrimary,
                                 fontSize: 18,
+                                height: 1.3,
                               ),
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              isDense: true,
-                              contentPadding: const EdgeInsets.only(
-                                top: 10,
-                                bottom: 11,
+                              textInputAction: ctrlEnterToSend
+                                  ? TextInputAction.newline
+                                  : TextInputAction.send,
+                              onSubmitted: ctrlEnterToSend ? null : (_) => onSend(),
+                              decoration: InputDecoration(
+                                filled: false,
+                                hintText: isEditing ? '编辑消息内容' : '消息',
+                                hintStyle: TextStyle(
+                                  color: TelegramColors.glassIcon,
+                                  fontSize: 18,
+                                ),
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                isDense: true,
+                                contentPadding: const EdgeInsets.only(
+                                  top: 10,
+                                  bottom: 11,
+                                ),
                               ),
                             ),
                           ),
@@ -244,11 +339,18 @@ class TgChatInputBar extends StatelessWidget {
                                                       color: Colors.white,
                                                     ),
                                                   )
-                                                : const CustomPaint(
-                                                    size: Size(20, 20),
-                                                    painter:
-                                                        _SendGlyphPainter(),
-                                                  ),
+                                                : isEditing
+                                                    ? const Icon(
+                                                        Icons.check_rounded,
+                                                        color: Colors.white,
+                                                        size: 20,
+                                                      )
+                                                    : const Icon(
+                                                        Icons
+                                                            .arrow_upward_rounded,
+                                                        color: Colors.white,
+                                                        size: 22,
+                                                      ),
                                           ),
                                         ),
                                       )
@@ -291,48 +393,6 @@ class TgChatInputBar extends StatelessWidget {
       ),
     );
   }
-}
-
-/// 白色纸飞机发送图标（形状参考 Telegram `send_plane_24`，72x72 视图）。
-class _SendGlyphPainter extends CustomPainter {
-  const _SendGlyphPainter();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final s = size.width / 72.0;
-    final path = Path()
-      ..moveTo(6.0 * s, 34.5 * s)
-      ..lineTo(64.5 * s, 7.5 * s)
-      ..lineTo(53.0 * s, 63.5 * s)
-      ..lineTo(37.5 * s, 45.0 * s)
-      ..close();
-    final paint = Paint()
-      ..color = Colors.white
-      ..style = PaintingStyle.fill;
-    canvas.drawPath(path, paint);
-    // 折线：机翼与机身的折痕留白
-    final fold = Paint()
-      ..color = TelegramColors.accent
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.2 * s
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    canvas.drawPath(
-      Path()
-        ..moveTo(23.5 * s, 38.0 * s)
-        ..lineTo(64.5 * s, 7.5 * s),
-      fold,
-    );
-    canvas.drawPath(
-      Path()
-        ..moveTo(23.5 * s, 38.0 * s)
-        ..lineTo(37.5 * s, 45.0 * s),
-      fold,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_SendGlyphPainter oldDelegate) => false;
 }
 
 Widget _animatedStrip({

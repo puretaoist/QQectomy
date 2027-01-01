@@ -9,7 +9,7 @@ import '../theme/telegram_theme.dart';
 import 'viewport_lottie.dart';
 
 /// 贴纸与动态表情面板：
-/// - 「动态表情」：16 个内置开源 Noto Lottie（本地 Gzip `.tgs`，发送仅传资源 ID，面板按需悬停预览省电）；
+/// - 「动态表情」：按分类加载 Noto Lottie，发送仅传资源 ID；
 /// - 「我的贴纸」：用户导入或收到的自定义静图/动图/Lottie（`.png`/`.jpg`/`.webp`/`.gif`/`.tgs`）。
 class StickerPanel extends StatefulWidget {
   const StickerPanel({
@@ -30,6 +30,7 @@ class StickerPanel extends StatefulWidget {
 class _StickerPanelState extends State<StickerPanel> {
   bool _busy = false;
   int _tab = 0; // 0 = 内置动态表情, 1 = 我的贴纸
+  String _category = '全部';
 
   @override
   void initState() {
@@ -122,6 +123,7 @@ class _StickerPanelState extends State<StickerPanel> {
       animation: widget.controller,
       builder: (context, _) {
         final items = widget.controller.stickers;
+        final emojis = kBuiltinLottieGroups[_category]!;
         return Material(
           color: TelegramColors.bubbleIn,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
@@ -143,7 +145,36 @@ class _StickerPanelState extends State<StickerPanel> {
                       const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                   child: Row(
                     children: [
-                      _tabChip('动态表情', 0),
+                      if (_tab == 0)
+                        DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            value: _category,
+                            elevation: 0,
+                            isDense: true,
+                            menuMaxHeight: 320,
+                            dropdownColor: TelegramColors.bubbleIn,
+                            iconEnabledColor: TelegramColors.accent,
+                            style: TextStyle(
+                              color: TelegramColors.accent,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                            items: [
+                              for (final group in kBuiltinLottieGroups.keys)
+                                DropdownMenuItem(
+                                  value: group,
+                                  child: Text(group == '全部' ? '动态表情' : group),
+                                ),
+                            ],
+                            onChanged: (group) {
+                              if (group != null) {
+                                setState(() => _category = group);
+                              }
+                            },
+                          ),
+                        )
+                      else
+                        _tabChip('动态表情', 0),
                       const SizedBox(width: 4),
                       _tabChip('我的贴纸 (${items.length})', 1),
                       const Spacer(),
@@ -159,16 +190,18 @@ class _StickerPanelState extends State<StickerPanel> {
                 Expanded(
                   child: _tab == 0
                       ? GridView.builder(
+                          key: ValueKey(_category),
                           padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
                           gridDelegate:
-                              const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 4,
+                              const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 80,
+                            mainAxisExtent: 68,
                             mainAxisSpacing: 6,
                             crossAxisSpacing: 6,
                           ),
-                          itemCount: kBuiltinLottieEmojis.length,
+                          itemCount: emojis.length,
                           itemBuilder: (context, index) {
-                            final emoji = kBuiltinLottieEmojis[index];
+                            final emoji = emojis[index];
                             return Tooltip(
                               message: emoji.label,
                               child: InkWell(

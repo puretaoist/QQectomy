@@ -249,6 +249,9 @@ mod tests {
                 muted: false,
                 avatar_sha256: None,
                 avatar_path: None,
+                pinned: false,
+                archived: false,
+                unread_mentions: 0,
             })
             .unwrap();
             st.insert_message(&Message {
@@ -267,6 +270,7 @@ mod tests {
                 attachment_size: 0,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             })
             .unwrap();
         }

@@ -22,6 +22,7 @@ import '../widgets/message_bubble.dart';
 import '../widgets/telegram_avatar.dart';
 import '../widgets/telegram_list_item.dart';
 import '../widgets/tg_action_bar.dart';
+import '../widgets/wallpaper_pattern.dart';
 
 class AppearanceSettingsPage extends ConsumerWidget {
   const AppearanceSettingsPage({super.key});
@@ -43,15 +44,14 @@ class AppearanceSettingsPage extends ConsumerWidget {
     BuildContext context,
     UiPrefsNotifier notifier,
   ) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('恢复默认外观？'),
-        content: const Text('将重置主题、强调色、聊天壁纸、暗纹、字号与圆角为出厂默认值。'),
-        actions: tgDialogActions(ctx, '恢复默认', danger: true),
-      ),
+    final ok = await showTgConfirmDialog(
+      context,
+      title: '恢复默认外观？',
+      content: '将重置主题、强调色、聊天壁纸、暗纹、字号与圆角为出厂默认值。',
+      confirmLabel: '恢复默认',
+      danger: true,
     );
-    if (ok == true) {
+    if (ok) {
       notifier.resetDefaults();
     }
   }
@@ -342,8 +342,12 @@ class AppearanceSettingsPage extends ConsumerWidget {
                                         label: Text('涂鸦'),
                                       ),
                                       ButtonSegment<String>(
-                                        value: 'stars',
-                                        label: Text('星空'),
+                                        value: 'space',
+                                        label: Text('星际'),
+                                      ),
+                                      ButtonSegment<String>(
+                                        value: 'botanical',
+                                        label: Text('森系'),
                                       ),
                                       ButtonSegment<String>(
                                         value: 'geometry',
@@ -354,7 +358,11 @@ class AppearanceSettingsPage extends ConsumerWidget {
                                         label: Text('无纹'),
                                       ),
                                     ],
-                                    selected: <String>{prefs.wallpaperPattern},
+                                    selected: <String>{
+                                      normalizeWallpaperPattern(
+                                        prefs.wallpaperPattern,
+                                      ),
+                                    },
                                     onSelectionChanged: (set) =>
                                         notifier.setWallpaperPattern(set.first),
                                   ),
@@ -410,6 +418,18 @@ class AppearanceSettingsPage extends ConsumerWidget {
                           max: UiPrefs.avatarCornersMax,
                           divisions: 15,
                           onChanged: notifier.setAvatarCorners,
+                        ),
+                        TgSettingRow(
+                          icon: Icons.keyboard_return_rounded,
+                          iconGradient: TgIconGradients.blue,
+                          title: '使用 Ctrl+Enter 发送消息',
+                          subtitle: '关闭时按 Enter 直接发送，Shift+Enter 换行',
+                          trailing: Switch(
+                            value: prefs.ctrlEnterToSend,
+                            onChanged: notifier.setCtrlEnterToSend,
+                          ),
+                          onTap: () => notifier
+                              .setCtrlEnterToSend(!prefs.ctrlEnterToSend),
                         ),
                         TgSettingRow(
                           icon: Icons.schedule_rounded,

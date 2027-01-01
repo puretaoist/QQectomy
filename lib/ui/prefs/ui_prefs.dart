@@ -25,6 +25,8 @@ class UiPrefs {
     this.avatarCorners = 30.0,
     this.disableDividers = true,
     this.timeWithSeconds = false,
+    this.ctrlEnterToSend = false,
+    this.inAppNotifications = true,
   });
 
   final String themeId;
@@ -41,6 +43,8 @@ class UiPrefs {
   final double avatarCorners;
   final bool disableDividers;
   final bool timeWithSeconds;
+  final bool ctrlEnterToSend;
+  final bool inAppNotifications;
 
   static const double bubbleRadiusMin = 0;
   static const double bubbleRadiusMax = 20;
@@ -82,11 +86,12 @@ class UiPrefs {
   };
 
   static String patternLabel(String id) => switch (id) {
-    'doodle' => '经典涂鸦',
-    'stars' => '星空微尘',
-    'geometry' => '几何极简',
+    'doodle' => '电报涂鸦',
+    'space' || 'stars' => '星际漫游',
+    'botanical' => '森系自然',
+    'geometry' => '极简几何',
     'none' => '纯净无纹',
-    _ => '经典涂鸦',
+    _ => '电报涂鸦',
   };
 
   UiPrefs copyWith({
@@ -104,6 +109,8 @@ class UiPrefs {
     double? avatarCorners,
     bool? disableDividers,
     bool? timeWithSeconds,
+    bool? ctrlEnterToSend,
+    bool? inAppNotifications,
   }) => UiPrefs(
     themeId: themeId ?? this.themeId,
     dark: dark ?? this.dark,
@@ -120,6 +127,8 @@ class UiPrefs {
     avatarCorners: avatarCorners ?? this.avatarCorners,
     disableDividers: disableDividers ?? this.disableDividers,
     timeWithSeconds: timeWithSeconds ?? this.timeWithSeconds,
+    ctrlEnterToSend: ctrlEnterToSend ?? this.ctrlEnterToSend,
+    inAppNotifications: inAppNotifications ?? this.inAppNotifications,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -137,6 +146,8 @@ class UiPrefs {
     'avatarCorners': avatarCorners,
     'disableDividers': disableDividers,
     'timeWithSeconds': timeWithSeconds,
+    'ctrlEnterToSend': ctrlEnterToSend,
+    'inAppNotifications': inAppNotifications,
   };
 
   factory UiPrefs.fromJson(Map<String, dynamic> j) => UiPrefs(
@@ -175,6 +186,11 @@ class UiPrefs {
         j['disableDividers'] is bool ? j['disableDividers'] as bool : true,
     timeWithSeconds:
         j['timeWithSeconds'] is bool ? j['timeWithSeconds'] as bool : false,
+    ctrlEnterToSend:
+        j['ctrlEnterToSend'] is bool ? j['ctrlEnterToSend'] as bool : false,
+    inAppNotifications: j['inAppNotifications'] is bool
+        ? j['inAppNotifications'] as bool
+        : true,
   );
 }
 
@@ -295,6 +311,16 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
 
   void setTimeWithSeconds(bool v) {
     state = state.copyWith(timeWithSeconds: v);
+    _persist();
+  }
+
+  void setCtrlEnterToSend(bool v) {
+    state = state.copyWith(ctrlEnterToSend: v);
+    _persist();
+  }
+
+  void setInAppNotifications(bool v) {
+    state = state.copyWith(inAppNotifications: v);
     _persist();
   }
 

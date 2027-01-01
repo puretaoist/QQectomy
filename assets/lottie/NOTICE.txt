@@ -1,0 +1,11 @@
+Google Noto Animated Emoji
+Creator: Google
+Official collection: https://googlefonts.github.io/noto-emoji-animation/
+Catalog: https://googlefonts.github.io/noto-emoji-animation/data/api.json
+Source: https://fonts.gstatic.com/s/e/notoemoji/latest/{codepoint}/lottie.json
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+QQectomy includes 611 animations without skin-tone variants. The original
+Lottie JSON animations are gzip-compressed as .tgs assets. File names,
+categories and display labels are adapted for QQectomy.

@@ -18,10 +18,13 @@ import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
 import '../widgets/chat_message_list.dart';
 import '../widgets/chat_search_bar.dart';
+import '../widgets/forward_target_sheet.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/media_viewers.dart';
+import '../widgets/mention_picker_overlay.dart';
 import '../widgets/message_action_popup.dart';
 import '../widgets/sticker_panel.dart';
+import '../widgets/telegram_list_item.dart';
 import '../widgets/tg_animations.dart';
 import '../widgets/tg_chat_header.dart';
 import '../widgets/tg_chat_input_bar.dart';
@@ -67,8 +70,17 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   final FocusNode _searchFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
 
-  PickedFileInfo? _pendingFile;
+  List<PickedFileInfo> _pendingFiles = <PickedFileInfo>[];
   bool _sendOriginal = false;
+  EchoMessage? _replyTo;
+  EchoMessage? _editing;
+  bool _selectionMode = false;
+  final Set<String> _selectedIds = <String>{};
+  String? _mentionQuery;
+  int _mentionStart = -1;
+  DateTime? _lastTypingSentAt;
+  Timer? _voiceTimer;
+  String _recordingElapsed = '';
   bool _showStickers = false;
   bool _sending = false;
   bool _loadingOlder = false;
@@ -99,8 +111,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   int _draftGeneration = 0;
   bool _sentInSession = false;
 
-  /// 已展示过的消息 ID，避免翻历史时反复播放入场动画。
+  /// 已展示过的消息 ID，避免翻历史时反复播放入场动画；`_historySeeded` 标记首屏历史已完成静默入表。
   final Set<String> _seenIds = <String>{};
+  bool _historySeeded = false;
 
   @override
   void initState() {
@@ -119,7 +132,19 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       if (nonEmpty != _hasText) {
         setState(() => _hasText = nonEmpty);
       }
-      if (!_restoringDraft) _scheduleDraftSave();
+      if (!_restoringDraft) {
+        if (_editing == null) _scheduleDraftSave();
+        _updateMentionQuery();
+        if (nonEmpty && _editing == null) {
+          final now = DateTime.now();
+          if (_lastTypingSentAt == null ||
+              now.difference(_lastTypingSentAt!) >=
+                  const Duration(seconds: 4)) {
+            _lastTypingSentAt = now;
+            unawaited(_controller.sendTyping(widget.conversationId));
+          }
+        }
+      }
     });
     _inputFocus.addListener(() {
       if (_inputFocus.hasFocus && _showStickers && mounted) {
@@ -141,6 +166,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _controller.identity?.pubkeyHex != _draftAccount) {
       return;
     }
+    for (final m in _controller.messagesOf(cid)) {
+      _seenIds.add(m.id);
+    }
+    _historySeeded = true;
     if (widget.initialJumpMessageId != null) {
       unawaited(_jumpToMessage(widget.initialJumpMessageId!));
     }
@@ -202,7 +231,16 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       if (_controller.isRecordingVoice) {
         unawaited(_controller.stopVoiceRecording(cancel: true));
       }
-      _pendingFile = null;
+      _voiceTimer?.cancel();
+      _recordingElapsed = '';
+      _pendingFiles = <PickedFileInfo>[];
+      _replyTo = null;
+      _editing = null;
+      _selectionMode = false;
+      _selectedIds.clear();
+      _mentionQuery = null;
+      _mentionStart = -1;
+      _lastTypingSentAt = null;
       _showStickers = false;
       _oldestId = null;
       _loadingOlder = false;
@@ -219,6 +257,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _msgKeys.clear();
       _searchCtl.clear();
       _seenIds.clear();
+      _historySeeded = false;
       _atBottom = true;
       _sentInSession = false;
       _draftGeneration++;
@@ -372,6 +411,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   void dispose() {
     _flushDraft();
     _draftTimer?.cancel();
+    _voiceTimer?.cancel();
     _searchDebounce?.cancel();
     _highlightTimer?.cancel();
     _controller.updateConversationVisibility(
@@ -443,10 +483,14 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (_loadingOlder || _noMoreOlder) return;
     setState(() => _loadingOlder = true);
     final cid = widget.conversationId;
+    final olderBefore = _controller.messagesOf(cid).map((m) => m.id).toSet();
     try {
       final hasMore = await _controller.loadOlderMessages(cid);
       if (!mounted || widget.conversationId != cid) return;
       final messages = _controller.messagesOf(cid);
+      for (final m in messages) {
+        if (!olderBefore.contains(m.id)) _seenIds.add(m.id);
+      }
       if (!hasMore && messages.isNotEmpty) _oldestId = messages.first.id;
     } finally {
       if (mounted && widget.conversationId == cid) {
@@ -479,8 +523,183 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     if (_seenIds.contains(m.id)) return false;
     _seenIds.add(m.id);
     if (_seenIds.length > 400) _seenIds.remove(_seenIds.first);
+    if (_historySeeded) return true;
     final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     return (nowSec - m.createdAt).abs() <= 8;
+  }
+
+  void _updateMentionQuery() {
+    final conv = _findConv(_controller);
+    if (conv == null || conv.kind != ConversationKind.group) {
+      if (_mentionQuery != null) {
+        setState(() {
+          _mentionQuery = null;
+          _mentionStart = -1;
+        });
+      }
+      return;
+    }
+    final sel = _input.selection;
+    final cursor = sel.isValid ? sel.baseOffset : _input.text.length;
+    if (cursor <= 0 || cursor > _input.text.length) {
+      if (_mentionQuery != null) {
+        setState(() {
+          _mentionQuery = null;
+          _mentionStart = -1;
+        });
+      }
+      return;
+    }
+    final prefix = _input.text.substring(0, cursor);
+    final atIdx = prefix.lastIndexOf('@');
+    if (atIdx < 0 ||
+        (atIdx > 0 && !RegExp(r'\s').hasMatch(prefix[atIdx - 1]))) {
+      if (_mentionQuery != null) {
+        setState(() {
+          _mentionQuery = null;
+          _mentionStart = -1;
+        });
+      }
+      return;
+    }
+    final query = prefix.substring(atIdx + 1);
+    if (query.contains(RegExp(r'\s')) || query.length > 24) {
+      if (_mentionQuery != null) {
+        setState(() {
+          _mentionQuery = null;
+          _mentionStart = -1;
+        });
+      }
+      return;
+    }
+    if (_mentionQuery != query || _mentionStart != atIdx) {
+      setState(() {
+        _mentionQuery = query;
+        _mentionStart = atIdx;
+      });
+    }
+  }
+
+  List<MentionCandidate> _mentionCandidates(
+    EchoController ctrl,
+    EchoConversation? conv,
+  ) {
+    final q = _mentionQuery;
+    if (q == null || conv == null || conv.kind != ConversationKind.group) {
+      return const <MentionCandidate>[];
+    }
+    final lowerQ = q.toLowerCase();
+    final myPk = ctrl.identity?.pubkeyHex ?? '';
+    final list = <MentionCandidate>[];
+    if ('所有人'.contains(lowerQ) || 'all'.contains(lowerQ) || lowerQ.isEmpty) {
+      list.add(
+        const MentionCandidate(
+          name: '所有人',
+          insertText: '@所有人 ',
+          subtitle: '提醒群内全部成员',
+          isAll: true,
+        ),
+      );
+    }
+    for (final member in conv.members) {
+      if (member == myPk) continue;
+      final contact = member.contains('@')
+          ? ctrl.contactForPeer(email: member)
+          : ctrl.contactForPeer(pubkeyHex: member);
+      final name = (contact?.name ?? '').trim().isNotEmpty
+          ? contact!.name.trim()
+          : (member.length > 10 ? '${member.substring(0, 8)}…' : member);
+      if (lowerQ.isEmpty || name.toLowerCase().contains(lowerQ)) {
+        list.add(
+          MentionCandidate(
+            name: name,
+            insertText: '@$name ',
+            subtitle: contact?.isBot == true ? '独立 Bot' : '',
+            avatarPath: contact?.avatarPath,
+            isBot: contact?.isBot == true,
+          ),
+        );
+      }
+    }
+    return list;
+  }
+
+  void _applyMention(MentionCandidate candidate) {
+    final text = _input.text;
+    final cursor = _input.selection.isValid
+        ? _input.selection.baseOffset.clamp(0, text.length)
+        : text.length;
+    final start = _mentionStart.clamp(0, cursor);
+    final next = text.replaceRange(start, cursor, candidate.insertText);
+    final nextOffset = start + candidate.insertText.length;
+    _input.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+    setState(() {
+      _mentionQuery = null;
+      _mentionStart = -1;
+    });
+    _inputFocus.requestFocus();
+  }
+
+  void _startReply(EchoMessage msg) {
+    if (msg.recalled) return;
+    setState(() {
+      _editing = null;
+      _replyTo = msg;
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+    _measureComposer();
+    _inputFocus.requestFocus();
+  }
+
+  void _startEdit(EchoMessage msg) {
+    if (!msg.outgoing || msg.recalled || msg.attachmentName != null) return;
+    setState(() {
+      _replyTo = null;
+      _editing = msg;
+      _pendingFiles = <PickedFileInfo>[];
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+    _restoringDraft = true;
+    _input.text = msg.body;
+    _input.selection = TextSelection.collapsed(offset: msg.body.length);
+    _restoringDraft = false;
+    _measureComposer();
+    _inputFocus.requestFocus();
+  }
+
+  void _cancelEdit() {
+    setState(() => _editing = null);
+    _restoringDraft = true;
+    _input.clear();
+    _restoringDraft = false;
+    _measureComposer();
+  }
+
+  void _toggleSelectMessage(EchoMessage msg) {
+    setState(() {
+      if (_selectedIds.contains(msg.id)) {
+        _selectedIds.remove(msg.id);
+        if (_selectedIds.isEmpty) _selectionMode = false;
+      } else {
+        _selectedIds.add(msg.id);
+        _selectionMode = true;
+      }
+    });
+    _measureComposer();
+  }
+
+  void _exitSelectionMode() {
+    if (!_selectionMode && _selectedIds.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+    _measureComposer();
   }
 
   Future<void> _send() async {
@@ -489,18 +708,57 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final cid = widget.conversationId;
     final generation = _draftGeneration;
     if (_controller.identity?.pubkeyHex != _draftAccount) return;
-    final file = _pendingFile;
-    if (text.isEmpty && file == null) return;
     final messenger = ScaffoldMessenger.of(context);
+
+    // 1. 编辑已有消息
+    final editingMsg = _editing;
+    if (editingMsg != null) {
+      if (text.isEmpty) return;
+      setState(() => _sending = true);
+      try {
+        await ref.read(echoControllerProvider).editMessage(
+              messageId: editingMsg.id,
+              newBody: text,
+            );
+        if (!mounted || cid != widget.conversationId) return;
+        _restoringDraft = true;
+        _input.clear();
+        _restoringDraft = false;
+        setState(() => _editing = null);
+      } on Object catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text('$e')));
+      } finally {
+        if (mounted) setState(() => _sending = false);
+      }
+      return;
+    }
+
+    // 2. 发送新消息（支持回复引用 + 多文件队列顺序发送）
+    final files = List<PickedFileInfo>.from(_pendingFiles);
+    if (text.isEmpty && files.isEmpty) return;
+    final replyId = _replyTo?.id;
     setState(() => _sending = true);
     try {
-      await ref.read(echoControllerProvider).sendMessage(
-            conversationId: widget.conversationId,
-            body: text,
-            attachmentPath: file?.path,
-            attachmentName: file?.name,
+      final ctrl = ref.read(echoControllerProvider);
+      if (files.isEmpty) {
+        await ctrl.sendMessage(
+          conversationId: cid,
+          body: text,
+          replyToId: replyId,
+        );
+      } else {
+        for (int i = 0; i < files.length; i++) {
+          final f = files[i];
+          await ctrl.sendMessage(
+            conversationId: cid,
+            body: i == 0 ? text : '',
+            attachmentPath: f.path,
+            attachmentName: f.name,
             sendOriginal: _sendOriginal,
+            replyToId: i == 0 ? replyId : null,
           );
+        }
+      }
       if (!mounted ||
           cid != widget.conversationId ||
           _controller.identity?.pubkeyHex != _draftAccount) {
@@ -509,8 +767,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _sentInSession = true;
       if (generation != _draftGeneration) {
         setState(() {
-          _pendingFile = null;
+          _pendingFiles = <PickedFileInfo>[];
           _sendOriginal = false;
+          _replyTo = null;
         });
         return;
       }
@@ -522,8 +781,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _restoringDraft = false;
       if (mounted) {
         setState(() {
-          _pendingFile = null;
+          _pendingFiles = <PickedFileInfo>[];
           _sendOriginal = false;
+          _replyTo = null;
+          _mentionQuery = null;
+          _mentionStart = -1;
         });
       }
       _jumpToLatest();
@@ -535,22 +797,23 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   }
 
   Future<void> _pickFile() async {
-    final info = await ref.read(echoControllerProvider).pickAttachment();
-    if (info != null && mounted) {
+    final files = await ref.read(echoControllerProvider).pickAttachments();
+    if (files.isNotEmpty && mounted) {
       setState(() {
-        _pendingFile = info;
+        _pendingFiles = <PickedFileInfo>[..._pendingFiles, ...files];
         _sendOriginal = false;
       });
+      _measureComposer();
     }
   }
 
-  bool get _pendingIsImage {
-    final name = _pendingFile?.name.toLowerCase() ?? '';
-    return name.endsWith('.jpg') ||
-        name.endsWith('.jpeg') ||
-        name.endsWith('.png') ||
-        name.endsWith('.webp');
-  }
+  bool get _pendingIsImage => _pendingFiles.any((f) {
+        final name = f.name.toLowerCase();
+        return name.endsWith('.jpg') ||
+            name.endsWith('.jpeg') ||
+            name.endsWith('.png') ||
+            name.endsWith('.webp');
+      });
 
   Future<void> _sendStickerItem(EchoStickerItem item) => _sendSticker(
         (ctrl, cid) => ctrl.sendSticker(conversationId: cid, sticker: item),
@@ -591,13 +854,37 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     try {
       if (!ctrl.isRecordingVoice) {
         await ctrl.startVoiceRecording();
+        _voiceTimer?.cancel();
+        setState(() => _recordingElapsed = '00:00');
+        _voiceTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+          if (!mounted || !ctrl.isRecordingVoice) {
+            _voiceTimer?.cancel();
+            return;
+          }
+          final started = ctrl.recordingStartedAt;
+          final secs = started == null
+              ? 0
+              : DateTime.now().difference(started).inSeconds;
+          final mm = (secs ~/ 60).toString().padLeft(2, '0');
+          final ss = (secs % 60).toString().padLeft(2, '0');
+          setState(() => _recordingElapsed = '$mm:$ss');
+        });
       } else {
+        _voiceTimer?.cancel();
         final voice = await ctrl.stopVoiceRecording();
-        if (voice != null && mounted) {
-          setState(() => _pendingFile = voice);
+        if (mounted) {
+          setState(() {
+            _recordingElapsed = '';
+            if (voice != null) {
+              _pendingFiles = <PickedFileInfo>[..._pendingFiles, voice];
+            }
+          });
+          _measureComposer();
         }
       }
     } on Object catch (e) {
+      _voiceTimer?.cancel();
+      if (mounted) setState(() => _recordingElapsed = '');
       messenger.showSnackBar(SnackBar(content: Text('$e')));
     }
   }
@@ -612,9 +899,33 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final topLeft = box.localToGlobal(Offset.zero);
     final anchor = topLeft & box.size;
     final messenger = ScaffoldMessenger.of(context);
+    final myPk = ctrl.identity?.pubkeyHex ?? '';
+    final canEdit = msg.outgoing &&
+        !msg.recalled &&
+        msg.attachmentName == null &&
+        parseBuiltinLottieBody(msg.body) == null &&
+        msg.body.trim().isNotEmpty;
+    final mySelectedReactions = <String>{
+      for (final entry in msg.reactions.entries)
+        if (myPk.isNotEmpty && entry.value.contains(myPk)) entry.key,
+    };
 
     final actions = <TgPopupAction>[
-      if (msg.body.trim().isNotEmpty)
+      if (!msg.recalled)
+        TgPopupAction(
+          icon: Icons.reply_rounded,
+          label: '回复',
+          onTap: () => _startReply(msg),
+        ),
+      if (canEdit)
+        TgPopupAction(
+          icon: Icons.edit_outlined,
+          label: '编辑',
+          onTap: () => _startEdit(msg),
+        ),
+      if (!msg.recalled &&
+          msg.body.trim().isNotEmpty &&
+          parseBuiltinLottieBody(msg.body) == null)
         TgPopupAction(
           icon: Icons.copy_rounded,
           label: '复制文字',
@@ -623,7 +934,27 @@ class _ChatPaneState extends ConsumerState<ChatPane>
             messenger.showSnackBar(const SnackBar(content: Text('已复制消息文本')));
           },
         ),
+      if (!msg.recalled)
+        TgPopupAction(
+          icon: Icons.forward_rounded,
+          label: '转发',
+          onTap: () {
+            if (!mounted) return;
+            showForwardTargetSheet(
+              context,
+              ctrl: ctrl,
+              messageIds: <String>[msg.id],
+              avatarCorners: ref.read(uiPrefsProvider).avatarCorners,
+            );
+          },
+        ),
+      TgPopupAction(
+        icon: Icons.checklist_rounded,
+        label: '多选',
+        onTap: () => _toggleSelectMessage(msg),
+      ),
       if (msg.outgoing &&
+          !msg.recalled &&
           (msg.status == MessageStatus.failed ||
               msg.status == MessageStatus.unconfirmed))
         TgPopupAction(
@@ -650,7 +981,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           showMessageInfoSheet(context, latest);
         },
       ),
-      if (msg.attachmentPath != null &&
+      if (!msg.recalled &&
+          msg.attachmentPath != null &&
           msg.attachmentPath!.isNotEmpty &&
           classifyMediaKind(msg.attachmentName) == MediaKind.image &&
           !isStickerFileName(msg.attachmentName))
@@ -668,6 +1000,34 @@ class _ChatPaneState extends ConsumerState<ChatPane>
             }
           },
         ),
+      if (msg.outgoing && !msg.recalled)
+        TgPopupAction(
+          icon: Icons.undo_rounded,
+          label: '撤回消息',
+          danger: true,
+          onTap: () async {
+            try {
+              await ctrl.recallMessage(msg.id);
+            } on Object catch (e) {
+              messenger.showSnackBar(SnackBar(content: Text('撤回失败：$e')));
+            }
+          },
+        ),
+      TgPopupAction(
+        icon: Icons.delete_outline_rounded,
+        label: '本地删除',
+        danger: true,
+        onTap: () async {
+          try {
+            await ctrl.deleteMessages(
+              conversationId: msg.conversationId,
+              messageIds: <String>[msg.id],
+            );
+          } on Object catch (e) {
+            messenger.showSnackBar(SnackBar(content: Text('删除失败：$e')));
+          }
+        },
+      ),
     ];
 
     showMessageActionPopup(
@@ -675,6 +1035,16 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       anchor: anchor,
       outgoing: msg.outgoing,
       items: actions,
+      selectedReactions: mySelectedReactions,
+      onSelectReaction: msg.recalled
+          ? null
+          : (emoji) async {
+              try {
+                await ctrl.toggleReaction(message: msg, emoji: emoji);
+              } on Object catch (e) {
+                messenger.showSnackBar(SnackBar(content: Text('$e')));
+              }
+            },
     );
   }
 
@@ -706,14 +1076,29 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final p2pConnected = p2pPeer != null && p2pPeer.connected;
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
     final isBotChat = conv != null && ctrl.isBotConversation(conv);
-    final subtitle = p2pConnected
-        ? (p2pPeer.rttMs != null ? 'P2P 直连 · ${p2pPeer.rttMs}ms' : 'P2P 直连')
-        : (isBotChat ? '机器人' : '');
+    final typingLabel = ctrl.typingLabelFor(widget.conversationId);
+    final subtitle = typingLabel != null && typingLabel.isNotEmpty
+        ? typingLabel
+        : p2pConnected
+            ? (p2pPeer.rttMs != null
+                ? 'P2P 直连 · ${p2pPeer.rttMs}ms'
+                : 'P2P 直连')
+            : (isBotChat ? '机器人' : '');
+    final mentionCandidates = _mentionCandidates(ctrl, conv);
+    final myPubkey = ctrl.identity?.pubkeyHex ?? '';
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_searching) _exitSearch();
+          if (_selectionMode) {
+            _exitSelectionMode();
+          } else if (_editing != null) {
+            _cancelEdit();
+          } else if (_replyTo != null) {
+            setState(() => _replyTo = null);
+          } else if (_searching) {
+            _exitSearch();
+          }
         },
       },
       child: ColoredBox(
@@ -747,6 +1132,17 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                       shouldAnimate: _shouldAnimate,
                       avatarPathForSender: ctrl.avatarPathForSenderId,
                       isBotSender: ctrl.isBotSender,
+                      myPubkey: myPubkey,
+                      onSwipeReply: _startReply,
+                      onTapReply: (targetId) => unawaited(_jumpToMessage(targetId)),
+                      onToggleReaction: (m, emoji) {
+                        unawaited(
+                          ctrl.toggleReaction(message: m, emoji: emoji),
+                        );
+                      },
+                      selectionMode: _selectionMode,
+                      selectedIds: _selectedIds,
+                      onToggleSelect: _toggleSelectMessage,
                       onOpenBubbleMenu: (bCtx, cur) =>
                           _openBubbleMenu(bCtx, cur, ctrl),
                     ),
@@ -856,107 +1252,265 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               },
               child: SizeChangedLayoutNotifier(
                 key: _composerKey,
-                child: _searching
-                    ? TgChatSearchBottomBar(
-                        query: _searchQuery,
-                        loading: _searchLoading,
-                        totalHits: _searchHits.length,
-                        currentIndex: _searchHitIdx,
-                        listMode: _searchListMode,
-                        onPrevOlder: _searchHits.isNotEmpty &&
-                                _searchHitIdx + 1 < _searchHits.length
-                            ? () => _jumpToHitIndex(_searchHitIdx + 1)
-                            : null,
-                        onNextNewer:
-                            _searchHits.isNotEmpty && _searchHitIdx > 0
+                child: _selectionMode
+                    ? _buildSelectionBottomBar(context, ctrl, msgs, prefs)
+                    : _searching
+                        ? TgChatSearchBottomBar(
+                            query: _searchQuery,
+                            loading: _searchLoading,
+                            totalHits: _searchHits.length,
+                            currentIndex: _searchHitIdx,
+                            listMode: _searchListMode,
+                            onPrevOlder: _searchHits.isNotEmpty &&
+                                    _searchHitIdx + 1 < _searchHits.length
+                                ? () => _jumpToHitIndex(_searchHitIdx + 1)
+                                : null,
+                            onNextNewer: _searchHits.isNotEmpty &&
+                                    _searchHitIdx > 0
                                 ? () => _jumpToHitIndex(_searchHitIdx - 1)
                                 : null,
-                        onToggleListMode: () => setState(
-                          () => _searchListMode = !_searchListMode,
-                        ),
-                      )
-                    : conv?.leftOrRemoved == true
-                    ? Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          12,
-                          0,
-                          12,
-                          10 + MediaQuery.viewPaddingOf(context).bottom,
-                        ),
-                        child: GlassSurface.capsule(
-                          radius: 22,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          child: Center(
-                            child: Text(
-                              '你已退出或被移出该群，无法继续发送消息（历史记录无法远程抹除）',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: TelegramColors.textSecondary,
-                              ),
+                            onToggleListMode: () => setState(
+                              () => _searchListMode = !_searchListMode,
                             ),
-                          ),
-                        ),
-                      )
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          TgChatInputBar(
-                            controller: _input,
-                            focusNode: _inputFocus,
-                            includeBottomInset: !_showStickers,
-                            onInputTap: () {
-                              if (_showStickers) {
-                                setState(() => _showStickers = false);
-                              }
-                            },
-                            hasText: _hasText,
-                            sending: _sending,
-                            recording: ctrl.isRecordingVoice,
-                            pendingFileName: _pendingFile?.name,
-                            pendingIsImage: _pendingIsImage,
-                            sendOriginal: _sendOriginal,
-                            onToggleSendOriginal: () =>
-                                setState(() => _sendOriginal = !_sendOriginal),
-                            onSend: () {
-                              if (_showStickers) {
-                                setState(() => _showStickers = false);
-                              }
-                              _send();
-                            },
-                            onPickAttachment: _pickFile,
-                            onToggleStickers: _toggleStickerPanel,
-                            onToggleVoice: _toggleVoiceRecord,
-                            onCancelVoice: () =>
-                                ctrl.stopVoiceRecording(cancel: true),
-                            onClearPendingFile: () => setState(() {
-                              _pendingFile = null;
-                              _sendOriginal = false;
-                            }),
-                          ),
-                          if (_showStickers)
-                            Padding(
-                              padding: EdgeInsets.fromLTRB(
-                                7,
-                                0,
-                                7,
-                                9 + MediaQuery.viewPaddingOf(context).bottom,
+                          )
+                        : conv?.leftOrRemoved == true
+                            ? Padding(
+                                padding: EdgeInsets.fromLTRB(
+                                  12,
+                                  0,
+                                  12,
+                                  10 + MediaQuery.viewPaddingOf(context).bottom,
+                                ),
+                                child: GlassSurface.capsule(
+                                  radius: 22,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 12,
+                                  ),
+                                  child: Center(
+                                    child: Text(
+                                      '你已退出或被移出该群，无法继续发送消息（历史记录无法远程抹除）',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: TelegramColors.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (mentionCandidates.isNotEmpty)
+                                    MentionPickerOverlay(
+                                      candidates: mentionCandidates,
+                                      avatarCorners: prefs.avatarCorners,
+                                      onSelect: _applyMention,
+                                    ),
+                                  TgChatInputBar(
+                                    controller: _input,
+                                    focusNode: _inputFocus,
+                                    includeBottomInset: !_showStickers,
+                                    onInputTap: () {
+                                      if (_showStickers) {
+                                        setState(() => _showStickers = false);
+                                      }
+                                    },
+                                    hasText: _hasText,
+                                    sending: _sending,
+                                    recording: ctrl.isRecordingVoice,
+                                    recordingElapsed: _recordingElapsed,
+                                    pendingFiles: _pendingFiles,
+                                    pendingIsImage: _pendingIsImage,
+                                    sendOriginal: _sendOriginal,
+                                    onToggleSendOriginal: () => setState(
+                                      () => _sendOriginal = !_sendOriginal,
+                                    ),
+                                    replyToMessage: _replyTo,
+                                    onCancelReply: () {
+                                      setState(() => _replyTo = null);
+                                      _measureComposer();
+                                    },
+                                    editingMessage: _editing,
+                                    onCancelEdit: _cancelEdit,
+                                    ctrlEnterToSend: prefs.ctrlEnterToSend,
+                                    onSend: () {
+                                      if (_showStickers) {
+                                        setState(() => _showStickers = false);
+                                      }
+                                      _send();
+                                    },
+                                    onPickAttachment: _pickFile,
+                                    onToggleStickers: _toggleStickerPanel,
+                                    onToggleVoice: _toggleVoiceRecord,
+                                    onCancelVoice: () {
+                                      _voiceTimer?.cancel();
+                                      setState(() => _recordingElapsed = '');
+                                      unawaited(
+                                        ctrl.stopVoiceRecording(cancel: true),
+                                      );
+                                    },
+                                    onRemovePendingFile: (idx) {
+                                      setState(() {
+                                        if (idx >= 0 &&
+                                            idx < _pendingFiles.length) {
+                                          _pendingFiles = List<PickedFileInfo>.from(
+                                            _pendingFiles,
+                                          )..removeAt(idx);
+                                        }
+                                      });
+                                      _measureComposer();
+                                    },
+                                    onClearPendingFile: () {
+                                      setState(() {
+                                        _pendingFiles = <PickedFileInfo>[];
+                                        _sendOriginal = false;
+                                      });
+                                      _measureComposer();
+                                    },
+                                  ),
+                                  if (_showStickers)
+                                    Padding(
+                                      padding: EdgeInsets.fromLTRB(
+                                        7,
+                                        0,
+                                        7,
+                                        9 +
+                                            MediaQuery.viewPaddingOf(context)
+                                                .bottom,
+                                      ),
+                                      child: StickerPanel(
+                                        controller: ctrl,
+                                        onSelected: _sendStickerItem,
+                                        onSelectedBuiltinLottie:
+                                            _sendBuiltinLottie,
+                                      ),
+                                    ),
+                                ],
                               ),
-                              child: StickerPanel(
-                                controller: ctrl,
-                                onSelected: _sendStickerItem,
-                                onSelectedBuiltinLottie: _sendBuiltinLottie,
-                              ),
-                            ),
-                        ],
-                      ),
               ),
             ),
           ),
         ],
       ),
+      ),
+    );
+  }
+
+  Widget _buildSelectionBottomBar(
+    BuildContext context,
+    EchoController ctrl,
+    List<EchoMessage> msgs,
+    UiPrefs prefs,
+  ) {
+    final selectedMsgs = msgs
+        .where((m) => _selectedIds.contains(m.id))
+        .toList(growable: false);
+    final messenger = ScaffoldMessenger.of(context);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        10,
+        0,
+        10,
+        10 + MediaQuery.viewPaddingOf(context).bottom,
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 740),
+          child: GlassSurface.capsule(
+            radius: 22,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              children: <Widget>[
+                IconButton(
+                  tooltip: '退出多选',
+                  icon: Icon(
+                    Icons.close_rounded,
+                    color: TelegramColors.textPrimary,
+                  ),
+                  onPressed: _exitSelectionMode,
+                ),
+                Text(
+                  '已选 ${_selectedIds.length} 条',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: TelegramColors.textPrimary,
+                  ),
+                ),
+                const Spacer(),
+                IconButton(
+                  tooltip: '复制合并文本',
+                  icon: Icon(Icons.copy_rounded, color: TelegramColors.accent),
+                  onPressed: selectedMsgs.isEmpty
+                      ? null
+                      : () {
+                          final combined = selectedMsgs
+                              .where((m) => !m.recalled && m.body.trim().isNotEmpty)
+                              .map((m) => '${m.senderName}: ${m.body}')
+                              .join('\n');
+                          if (combined.isNotEmpty) {
+                            Clipboard.setData(ClipboardData(text: combined));
+                            messenger.showSnackBar(
+                              const SnackBar(content: Text('已复制选中消息')),
+                            );
+                          }
+                          _exitSelectionMode();
+                        },
+                ),
+                IconButton(
+                  tooltip: '批量转发',
+                  icon: Icon(
+                    Icons.forward_rounded,
+                    color: TelegramColors.accent,
+                  ),
+                  onPressed: selectedMsgs.isEmpty
+                      ? null
+                      : () async {
+                          final ids = selectedMsgs
+                              .where((m) => !m.recalled)
+                              .map((m) => m.id)
+                              .toList(growable: false);
+                          final ok = await showForwardTargetSheet(
+                            context,
+                            ctrl: ctrl,
+                            messageIds: ids,
+                            avatarCorners: prefs.avatarCorners,
+                          );
+                          if (ok && mounted) _exitSelectionMode();
+                        },
+                ),
+                IconButton(
+                  tooltip: '批量本地删除',
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    color: TelegramColors.danger,
+                  ),
+                  onPressed: selectedMsgs.isEmpty
+                      ? null
+                      : () async {
+                          final ids = selectedMsgs
+                              .map((m) => m.id)
+                              .toList(growable: false);
+                          final ok = await showTgConfirmDialog(
+                            context,
+                            title: '本地删除 ${ids.length} 条消息？',
+                            content: '仅从本机移除，不影响对方设备。',
+                            confirmLabel: '删除',
+                            danger: true,
+                          );
+                          if (!ok) return;
+                          await ctrl.deleteMessages(
+                            conversationId: widget.conversationId,
+                            messageIds: ids,
+                          );
+                          if (mounted) _exitSelectionMode();
+                        },
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

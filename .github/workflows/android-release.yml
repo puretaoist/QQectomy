@@ -182,6 +182,12 @@ jobs:
           path: build/media_kit_libs_android_video/v*
           key: media-kit-android-v1-${{ hashFiles('pubspec.lock') }}
 
+      - name: Cache Android SDK CMake (for native Flutter plugins)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/cmake
+          key: android-cmake-v1-${{ hashFiles('pubspec.lock') }}
+
       - name: Check Android Gradle Warm Cache Marker (main branch)
         id: gradle-warm-marker
         if: env.IS_RELEASE != 'true'

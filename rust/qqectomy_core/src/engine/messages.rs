@@ -91,17 +91,77 @@ impl EchoEngine {
         up_to_id: Option<String>,
         rendered_ids: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let store = self.storage.guard();
-        let updated = match rendered_ids {
-            Some(ids) if ids.len() > 200 => return Err("已读窗口过大".to_owned()),
-            Some(ids) => store.mark_rendered_messages_read(&conversation_id, &ids),
-            None => store.mark_conversation_read_through(
-                &conversation_id,
-                up_to_ts,
-                up_to_id.as_deref(),
-            ),
+        let (updated, receipt_target) = {
+            let store = self.storage.guard();
+            let before_unread = store
+                .get_conversation(&conversation_id)
+                .ok()
+                .flatten()
+                .map(|c| c.unread_count)
+                .unwrap_or(0);
+            let updated = match rendered_ids {
+                Some(ids) if ids.len() > 200 => return Err("已读窗口过大".to_owned()),
+                Some(ids) => store.mark_rendered_messages_read(&conversation_id, &ids),
+                None => store.mark_conversation_read_through(
+                    &conversation_id,
+                    up_to_ts,
+                    up_to_id.as_deref(),
+                ),
+            }
+            .map_err(|e| e.to_string())?;
+            let receipt_target = if before_unread > 0
+                && updated
+                    .as_ref()
+                    .is_some_and(|c| c.unread_count < before_unread)
+                && super::interactions::read_receipts_enabled(&store)
+            {
+                updated.as_ref().and_then(|conv| {
+                    let peer_pk = conv.id.strip_prefix("dm:")?;
+                    if conv.request_state != "accepted"
+                        || !store.has_mutual_chat(peer_pk).unwrap_or(false)
+                    {
+                        return None;
+                    }
+                    let anchor_msg = up_to_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|mid| store.message_by_id(mid).ok().flatten())
+                        .filter(|m| m.conversation_id == conversation_id)
+                        .or_else(|| {
+                            if conv.unread_count == 0 {
+                                store
+                                    .list_messages(&conversation_id, None, 1)
+                                    .ok()?
+                                    .into_iter()
+                                    .last()
+                            } else {
+                                None
+                            }
+                        });
+                    match anchor_msg {
+                        Some(msg) => Some((peer_pk.to_string(), msg.created_at, msg.id)),
+                        None => up_to_ts.map(|ts| {
+                            (
+                                peer_pk.to_string(),
+                                ts,
+                                up_to_id.clone().unwrap_or_default(),
+                            )
+                        }),
+                    }
+                })
+            } else {
+                None
+            };
+            (updated, receipt_target)
+        };
+        if let Some((peer_pk, ts, mid)) = receipt_target {
+            let ctrl = crate::social::SocialControl::ReadReceipt {
+                conversation_id: conversation_id.clone(),
+                up_to_ts: ts,
+                up_to_id: mid,
+            };
+            self.send_social_control(&[peer_pk], &ctrl);
         }
-        .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(updated).unwrap())
     }
 

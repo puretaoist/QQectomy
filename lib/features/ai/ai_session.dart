@@ -22,6 +22,8 @@ abstract interface class BotManagerGateway {
   });
   Future<HostedBot> saveBot(HostedBot bot);
   Future<void> deleteBot(String botPubkey);
+  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64);
+  Future<HostedBot> clearBotAvatar(String botPubkey);
   Future<String> exportBotNsec(
     String botPubkey, {
     required bool confirm,
@@ -175,6 +177,52 @@ class BotManager extends ChangeNotifier {
       rethrow;
     } on Object catch (e) {
       throw AiFailure('删除失败：$e');
+    } finally {
+      saving = false;
+      if (_active) notifyListeners();
+    }
+  }
+
+  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+    if (!_active || saving || !ready) throw const AiFailure('账号不可用');
+    saving = true;
+    notifyListeners();
+    try {
+      final updated = await _gateway.setBotAvatar(botPubkey, dataB64);
+      if (_active) {
+        bots = List<HostedBot>.unmodifiable(<HostedBot>[
+          for (final b in bots)
+            if (b.pubkeyHex == updated.pubkeyHex) updated else b,
+        ]);
+      }
+      return updated;
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('更新 Bot 头像失败：$e');
+    } finally {
+      saving = false;
+      if (_active) notifyListeners();
+    }
+  }
+
+  Future<HostedBot> clearBotAvatar(String botPubkey) async {
+    if (!_active || saving || !ready) throw const AiFailure('账号不可用');
+    saving = true;
+    notifyListeners();
+    try {
+      final updated = await _gateway.clearBotAvatar(botPubkey);
+      if (_active) {
+        bots = List<HostedBot>.unmodifiable(<HostedBot>[
+          for (final b in bots)
+            if (b.pubkeyHex == updated.pubkeyHex) updated else b,
+        ]);
+      }
+      return updated;
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('清除 Bot 头像失败：$e');
     } finally {
       saving = false;
       if (_active) notifyListeners();

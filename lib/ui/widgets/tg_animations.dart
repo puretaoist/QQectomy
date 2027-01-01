@@ -34,20 +34,25 @@ class BubbleEntrance extends StatefulWidget {
 
 class _BubbleEntranceState extends State<BubbleEntrance>
     with SingleTickerProviderStateMixin {
+  late final bool _started = widget.animate;
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 250),
-    value: widget.animate ? 0 : 1,
+    duration: const Duration(milliseconds: 300),
+    value: _started ? 0 : 1,
   );
-  late final Animation<double> _curve = CurvedAnimation(
+  late final Animation<double> _motionCurve = CurvedAnimation(
     parent: _ctrl,
     curve: kTelegramItemCurve,
+  );
+  late final Animation<double> _fadeCurve = CurvedAnimation(
+    parent: _ctrl,
+    curve: Curves.easeOutCubic,
   );
 
   @override
   void initState() {
     super.initState();
-    if (widget.animate) _ctrl.forward();
+    if (_started) _ctrl.forward();
   }
 
   @override
@@ -58,20 +63,25 @@ class _BubbleEntranceState extends State<BubbleEntrance>
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.animate) return widget.child;
-    return FadeTransition(
-      opacity: _curve,
-      child: SlideTransition(
-        position: Tween<Offset>(
-          begin: widget.slideBegin,
-          end: Offset.zero,
-        ).animate(_curve),
-        child: ScaleTransition(
-          scale: Tween<double>(begin: widget.scaleBegin, end: 1.0).animate(
-            _curve,
+    // 动效启动后必须播完，绝不因下一帧父组件重建传入 animate=false 而中途掐断。
+    if (!_started) return widget.child;
+    return SizeTransition(
+      sizeFactor: _fadeCurve,
+      alignment: Alignment.topCenter,
+      child: FadeTransition(
+        opacity: _fadeCurve,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: widget.slideBegin,
+            end: Offset.zero,
+          ).animate(_motionCurve),
+          child: ScaleTransition(
+            scale: Tween<double>(begin: widget.scaleBegin, end: 1.0).animate(
+              _motionCurve,
+            ),
+            alignment: widget.alignment,
+            child: widget.child,
           ),
-          alignment: widget.alignment,
-          child: widget.child,
         ),
       ),
     );

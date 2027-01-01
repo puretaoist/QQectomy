@@ -15,6 +15,7 @@ import '../widgets/chat_search_bar.dart';
 import '../widgets/telegram_avatar.dart';
 import '../widgets/telegram_list_item.dart';
 import '../widgets/tg_action_bar.dart';
+import '../widgets/tg_popup_menu.dart';
 
 enum _ContactSort { status, name }
 
@@ -224,35 +225,44 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
         titleWidget: titleWidget,
         subtitle: subtitle,
         subtitleColor: p2pOnline ? TelegramColors.online : null,
-        trailing: PopupMenuButton<String>(
+        trailing: TgPopupMenuButton(
           tooltip: '联系人操作',
+          size: 36,
+          width: 196,
           icon: Icon(
             Icons.more_horiz_rounded,
             size: 19,
             color: TelegramColors.textMuted,
           ),
-          onSelected: (v) => _onContactAction(context, ctrl, c, v),
-          itemBuilder: (_) => <PopupMenuEntry<String>>[
-            const PopupMenuItem<String>(
-              value: 'alias',
-              child: Text('修改本地备注名'),
+          itemBuilder: (_) => <TgPopupMenuItem>[
+            TgPopupMenuItem(
+              icon: Icons.edit_outlined,
+              label: '修改本地备注名',
+              onTap: () => _onContactAction(context, ctrl, c, 'alias'),
             ),
-            PopupMenuItem<String>(
-              value: 'favorite',
-              child: Text(c.favorite ? '取消星标' : '设为星标联系人'),
+            TgPopupMenuItem(
+              icon: c.favorite ? Icons.star_rounded : Icons.star_border_rounded,
+              label: c.favorite ? '取消星标' : '设为星标联系人',
+              onTap: () => _onContactAction(context, ctrl, c, 'favorite'),
             ),
-            PopupMenuItem<String>(
-              value: 'mute',
-              child: Text(c.muted ? '取消静音' : '静音通知'),
+            TgPopupMenuItem(
+              icon: c.muted
+                  ? Icons.notifications_active_outlined
+                  : Icons.notifications_off_outlined,
+              label: c.muted ? '取消静音' : '静音通知',
+              onTap: () => _onContactAction(context, ctrl, c, 'mute'),
             ),
-            PopupMenuItem<String>(
-              value: 'block',
-              child: Text(c.isBlocked ? '取消拉黑' : '拉黑该联系人'),
+            TgPopupMenuItem(
+              icon: Icons.block_rounded,
+              label: c.isBlocked ? '取消拉黑' : '拉黑该联系人',
+              onTap: () => _onContactAction(context, ctrl, c, 'block'),
             ),
-            const PopupMenuDivider(),
-            const PopupMenuItem<String>(
-              value: 'delete',
-              child: Text('删除本地联系人'),
+            TgPopupMenuItem(
+              icon: Icons.delete_outline_rounded,
+              label: '删除本地联系人',
+              danger: true,
+              dividerBefore: true,
+              onTap: () => _onContactAction(context, ctrl, c, 'delete'),
             ),
           ],
         ),

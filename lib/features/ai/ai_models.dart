@@ -140,6 +140,8 @@ class HostedBot {
   final int dailyLimit;
   final int perMinuteLimit;
   final int usedToday;
+  final String? avatarSha256;
+  final String? avatarPath;
   final String base;
   final String model;
   final String key;
@@ -159,6 +161,8 @@ class HostedBot {
     this.dailyLimit = 200,
     this.perMinuteLimit = 12,
     this.usedToday = 0,
+    this.avatarSha256,
+    this.avatarPath,
     this.base = 'https://api.openai.com/v1',
     this.model = '',
     this.key = '',
@@ -236,6 +240,9 @@ class HostedBot {
     int? dailyLimit,
     int? perMinuteLimit,
     int? usedToday,
+    String? avatarSha256,
+    String? avatarPath,
+    bool clearAvatar = false,
     String? base,
     String? model,
     String? key,
@@ -253,6 +260,8 @@ class HostedBot {
     dailyLimit: dailyLimit ?? this.dailyLimit,
     perMinuteLimit: perMinuteLimit ?? this.perMinuteLimit,
     usedToday: usedToday ?? this.usedToday,
+    avatarSha256: clearAvatar ? null : (avatarSha256 ?? this.avatarSha256),
+    avatarPath: clearAvatar ? null : (avatarPath ?? this.avatarPath),
     base: base ?? this.base,
     model: model ?? this.model,
     key: key ?? this.key,
@@ -297,6 +306,8 @@ class HostedBot {
       dailyLimit: (j['daily_limit'] as num?)?.toInt() ?? 200,
       perMinuteLimit: (j['per_minute_limit'] as num?)?.toInt() ?? 12,
       usedToday: (j['used_today'] as num?)?.toInt() ?? 0,
+      avatarSha256: j['avatar_sha256'] as String?,
+      avatarPath: j['avatar_path'] as String?,
       base: (mc['base'] as String?)?.isNotEmpty == true
           ? mc['base'] as String
           : 'https://api.openai.com/v1',

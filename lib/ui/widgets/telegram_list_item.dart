@@ -486,6 +486,25 @@ List<Widget> tgDialogActions(
   ),
 ];
 
+/// 通用二次确认弹窗（统一圆角按钮与危险态高亮）。
+Future<bool> showTgConfirmDialog(
+  BuildContext context, {
+  required String title,
+  required String content,
+  String confirmLabel = '确定',
+  bool danger = false,
+}) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (dlgCtx) => AlertDialog(
+      title: Text(title),
+      content: Text(content),
+      actions: tgDialogActions(dlgCtx, confirmLabel, danger: danger),
+    ),
+  );
+  return ok == true;
+}
+
 /// 通用单输入框确认弹窗（自动管理 controller 生命周期，支持回车确认）。
 Future<String?> showTgPromptDialog(
   BuildContext context, {

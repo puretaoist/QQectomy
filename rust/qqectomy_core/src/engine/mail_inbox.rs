@@ -350,6 +350,7 @@ impl EchoEngine {
             attachment_size: att_size,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         };
         let inserted = st.insert_message(&msg).unwrap_or(false);
         if inserted {

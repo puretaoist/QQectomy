@@ -6,7 +6,7 @@
 //! - 创建者本地直通回环：与自己的 Bot 私聊/同群零延迟离线可用，绝不走 SMTP/邮箱通道。
 
 use super::{delivery, EchoEngine, EngineLock};
-use crate::crypto::EchoKeyPair;
+use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
     Contact, Conversation, ConversationKind, CoreEvent, Message, MessageStatus, TransportKind,
     GROUP_MAX_MEMBERS,
@@ -16,10 +16,13 @@ use crate::nostr::{
     NostrPool,
 };
 use crate::social::{
-    sign_bot_profile_update, valid_avatar_sha256, valid_group_state_members,
-    verify_group_state_sig_with_avatar, AvatarMeta, SocialControl, SOCIAL_CTRL_PREFIX,
+    sign_bot_profile_update_with_avatar, valid_avatar_sha256, valid_group_state_members,
+    validate_avatar_png, verify_group_state_sig_with_avatar, AvatarMeta, SocialControl,
+    AVATAR_MAX_BYTES, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX,
 };
 use crate::storage::Storage;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -193,6 +196,10 @@ pub(super) struct HostedBotRecord {
     #[serde(default)]
     pub profile_version: i64,
     #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub avatar_size: Option<u64>,
+    #[serde(default)]
     pub model_config: Value,
     #[serde(default)]
     pub created_at: i64,
@@ -203,11 +210,31 @@ impl HostedBotRecord {
         EchoKeyPair::from_secret_str(&self.secret_hex).map_err(|e| format!("Bot 私钥无效: {e}"))
     }
 
-    fn to_public_info(&self, used_today: u32) -> HostedBotInfo {
+    fn avatar_meta(&self) -> AvatarMeta {
+        match self
+            .avatar_sha256
+            .as_deref()
+            .filter(|sha| valid_avatar_sha256(sha))
+        {
+            Some(sha) => AvatarMeta {
+                sha256: Some(sha.to_owned()),
+                mime: Some(AVATAR_MIME_PNG.to_owned()),
+                size: self.avatar_size,
+            },
+            None => AvatarMeta::default(),
+        }
+    }
+
+    fn to_public_info(&self, used_today: u32, storage: &Storage) -> HostedBotInfo {
         let npub = self
             .keypair()
             .map(|kp| kp.npub())
             .unwrap_or_else(|_| self.pubkey_hex.clone());
+        let sha = self
+            .avatar_sha256
+            .clone()
+            .filter(|s| valid_avatar_sha256(s));
+        let avatar_path = storage.avatar_path(sha.as_deref());
         HostedBotInfo {
             pubkey_hex: self.pubkey_hex.clone(),
             npub,
@@ -220,6 +247,8 @@ impl HostedBotRecord {
             daily_limit: self.daily_limit,
             per_minute_limit: self.per_minute_limit,
             used_today,
+            avatar_sha256: sha,
+            avatar_path,
             model_config: self.model_config.clone(),
             created_at: self.created_at,
         }
@@ -240,6 +269,10 @@ pub(super) struct HostedBotInfo {
     pub daily_limit: u32,
     pub per_minute_limit: u32,
     pub used_today: u32,
+    #[serde(default)]
+    pub avatar_sha256: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
     pub model_config: Value,
     pub created_at: i64,
 }
@@ -693,7 +726,7 @@ fn handle_bot_social_control(
 
     match ctrl {
         SocialControl::FriendInvite { .. } => {
-            // 仅在实时消息且未命中冷却时回发 FriendAccept + ProfileUpdate，防止重连回放风暴与放大攻击
+            // 仅在实时消息且未命中冷却时回发 FriendAccept + ProfileUpdate（含 Bot 头像元数据），防止重连回放风暴与放大攻击
             if !is_live
                 || !hosted_bots
                     .guard()
@@ -701,10 +734,11 @@ fn handle_bot_social_control(
             {
                 return;
             }
+            let avatar_meta = bot.avatar_meta();
             let accept = SocialControl::FriendAccept {
                 display_name: bot.name.clone(),
                 email_claim: None,
-                avatar: AvatarMeta::default(),
+                avatar: avatar_meta.clone(),
                 avatar_data_b64: None,
                 ts: now,
             };
@@ -712,9 +746,14 @@ fn handle_bot_social_control(
                 let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
                 let _ = delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
             }
-            if let Ok(profile) =
-                sign_bot_profile_update(bot_kp, bot.profile_version.max(1), bot.name.clone(), now)
-            {
+            if let Ok(profile) = sign_bot_profile_update_with_avatar(
+                bot_kp,
+                bot.profile_version.max(1),
+                bot.name.clone(),
+                avatar_meta,
+                None,
+                now,
+            ) {
                 if let Ok(js) = serde_json::to_string(&profile) {
                     let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
                     let _ =
@@ -730,10 +769,98 @@ fn handle_bot_social_control(
             {
                 return;
             }
-            if let Ok(profile) =
-                sign_bot_profile_update(bot_kp, bot.profile_version.max(1), bot.name.clone(), now)
-            {
+            if let Ok(profile) = sign_bot_profile_update_with_avatar(
+                bot_kp,
+                bot.profile_version.max(1),
+                bot.name.clone(),
+                bot.avatar_meta(),
+                None,
+                now,
+            ) {
                 if let Ok(js) = serde_json::to_string(&profile) {
+                    let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
+                    let _ =
+                        delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
+                }
+            }
+        }
+        SocialControl::AvatarRequest {
+            sha256,
+            group_id: None,
+            ts,
+        } => {
+            if !is_live
+                || (bot.access_mode == "owner_only" && sender_pk != owner_pk)
+                || !valid_avatar_sha256(&sha256)
+                || !(now.saturating_sub(86_400)..=now.saturating_add(300)).contains(&ts)
+                || !hosted_bots
+                    .guard()
+                    .allow_social_reply(&bot.pubkey_hex, sender_pk, now)
+            {
+                return;
+            }
+            if bot.avatar_sha256.as_deref() != Some(sha256.as_str()) {
+                // 对端持有旧头像哈希：回发最新签名 Bot 资料供其校准；若头像已清空，必须发送 Some("") 通知对端清除
+                let meta = if bot.avatar_sha256.is_none() {
+                    AvatarMeta {
+                        sha256: Some(String::new()),
+                        ..AvatarMeta::default()
+                    }
+                } else {
+                    bot.avatar_meta()
+                };
+                if let Ok(profile) = sign_bot_profile_update_with_avatar(
+                    bot_kp,
+                    bot.profile_version.max(1),
+                    bot.name.clone(),
+                    meta,
+                    None,
+                    now,
+                ) {
+                    if let Ok(js) = serde_json::to_string(&profile) {
+                        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
+                        let _ = delivery::publish_control(
+                            pool,
+                            bot_kp,
+                            &[sender_pk.to_owned()],
+                            &content,
+                        );
+                    }
+                }
+                return;
+            }
+            let avatar_path = {
+                let st = storage.guard();
+                if st.media_dir() != expected_media {
+                    return;
+                }
+                st.find_media_by_sha256(&sha256).ok().flatten()
+            };
+            let Some(path) = avatar_path else {
+                return;
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return;
+            };
+            if meta.len() > AVATAR_MAX_BYTES as u64 {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                return;
+            };
+            if validate_avatar_png(&bytes).is_err() || sha256_hex(&bytes) != sha256 {
+                return;
+            }
+            // 按 3072B 分片回传 Bot 头像，复用对端现有 avatar::Inbox 重组与验签链路
+            for (index, part) in bytes.chunks(3072).enumerate() {
+                let chunk = SocialControl::AvatarChunk {
+                    sha256: sha256.clone(),
+                    group_id: None,
+                    size: bytes.len(),
+                    index,
+                    data: B64.encode(part),
+                };
+                if let Ok(js) = serde_json::to_string(&chunk) {
                     let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
                     let _ =
                         delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
@@ -796,10 +923,12 @@ fn handle_bot_social_control(
                 is_live && state.allow_social_reply(&bot.pubkey_hex, sender_pk, now)
             };
             if can_reply_profile {
-                if let Ok(profile) = sign_bot_profile_update(
+                if let Ok(profile) = sign_bot_profile_update_with_avatar(
                     bot_kp,
                     bot.profile_version.max(1),
                     bot.name.clone(),
+                    bot.avatar_meta(),
+                    None,
                     now,
                 ) {
                     if let Ok(js) = serde_json::to_string(&profile) {
@@ -973,6 +1102,11 @@ impl EchoEngine {
             let existing = st
                 .find_contact_by_pubkey(&bot.pubkey_hex)
                 .map_err(|e| e.to_string())?;
+            let avatar_sha256 = bot
+                .avatar_sha256
+                .clone()
+                .filter(|sha| valid_avatar_sha256(sha));
+            let avatar_path = st.avatar_path(avatar_sha256.as_deref());
             let contact = Contact {
                 id: existing
                     .as_ref()
@@ -992,8 +1126,8 @@ impl EchoEngine {
                 favorite: existing.as_ref().is_some_and(|c| c.favorite),
                 muted: existing.as_ref().is_some_and(|c| c.muted),
                 profile_version: bot.profile_version,
-                avatar_sha256: existing.as_ref().and_then(|c| c.avatar_sha256.clone()),
-                avatar_path: existing.as_ref().and_then(|c| c.avatar_path.clone()),
+                avatar_sha256: avatar_sha256.clone(),
+                avatar_path: avatar_path.clone(),
                 is_bot: true,
                 updated_at: now,
             };
@@ -1017,6 +1151,8 @@ impl EchoEngine {
             } else {
                 contact.local_alias.clone()
             };
+            conv.avatar_sha256 = avatar_sha256;
+            conv.avatar_path = avatar_path;
             conv.request_state = "accepted".to_owned();
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
             (contact, conv)
@@ -1024,6 +1160,43 @@ impl EchoEngine {
         Self::push_event(&self.events, CoreEvent::ContactUpdated { contact });
         Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation: conv });
         Ok(())
+    }
+
+    fn broadcast_bot_profile_update(&self, bot: &HostedBotRecord, avatar_meta: AvatarMeta, now: i64) {
+        if !bot.enabled || bot.access_mode == "owner_only" {
+            return;
+        }
+        let Ok(bot_kp) = bot.keypair() else {
+            return;
+        };
+        let Ok(profile) = sign_bot_profile_update_with_avatar(
+            &bot_kp,
+            bot.profile_version.max(1),
+            bot.name.clone(),
+            avatar_meta,
+            None,
+            now,
+        ) else {
+            return;
+        };
+        let Ok(js) = serde_json::to_string(&profile) else {
+            return;
+        };
+        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
+        let peers: Vec<String> = self
+            .storage
+            .guard()
+            .list_contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !c.is_bot && c.trust_state != "blocked")
+            .filter_map(|c| c.pubkey_hex)
+            .filter(|pk| pk != &bot.pubkey_hex)
+            .take(32)
+            .collect();
+        if !peers.is_empty() {
+            let _ = delivery::publish_control(&self.nostr_pool, &bot_kp, &peers, &content);
+        }
     }
 
     pub(super) fn cmd_list_bots(&self, account: String) -> Result<Value, String> {
@@ -1035,9 +1208,10 @@ impl EchoEngine {
         } else {
             state.bots = bots.clone();
         }
+        let st = self.storage.guard();
         let infos: Vec<HostedBotInfo> = bots
             .iter()
-            .map(|b| b.to_public_info(state.used_today(&b.pubkey_hex, now)))
+            .map(|b| b.to_public_info(state.used_today(&b.pubkey_hex, now), &st))
             .collect();
         Ok(serde_json::to_value(infos).unwrap())
     }
@@ -1083,6 +1257,8 @@ impl EchoEngine {
             daily_limit: DEFAULT_DAILY_LIMIT,
             per_minute_limit: DEFAULT_PER_MINUTE_LIMIT,
             profile_version: 1,
+            avatar_sha256: None,
+            avatar_size: None,
             model_config: model_cfg,
             created_at: now,
         };
@@ -1098,7 +1274,11 @@ impl EchoEngine {
         }
         self.upsert_local_bot_contact_and_dm(&record)?;
         self.sync_bot_subscriptions();
-        Ok(serde_json::to_value(record.to_public_info(0)).unwrap())
+        let info = {
+            let st = self.storage.guard();
+            record.to_public_info(0, &st)
+        };
+        Ok(serde_json::to_value(info).unwrap())
     }
 
     pub(super) fn cmd_save_bot(
@@ -1185,42 +1365,115 @@ impl EchoEngine {
         self.upsert_local_bot_contact_and_dm(&updated)?;
         self.sync_bot_subscriptions();
 
-        // 若改名，向已知联系人广播一次 Bot 签名资料更新，让远端好友同步新昵称与 BOT 标识
+        // 若改名，向已知联系人广播一次 Bot 签名资料更新，让远端好友同步新昵称、头像元数据与 BOT 标识
         if updated.name != old_name {
-            if let Ok(bot_kp) = updated.keypair() {
-                if let Ok(profile) = sign_bot_profile_update(
-                    &bot_kp,
-                    updated.profile_version,
-                    updated.name.clone(),
-                    now,
-                ) {
-                    if let Ok(js) = serde_json::to_string(&profile) {
-                        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                        let peers: Vec<String> = self
-                            .storage
-                            .guard()
-                            .list_contacts()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|c| !c.is_bot && c.trust_state != "blocked")
-                            .filter_map(|c| c.pubkey_hex)
-                            .filter(|pk| pk != &updated.pubkey_hex)
-                            .take(32)
-                            .collect();
-                        if !peers.is_empty() {
-                            let _ = delivery::publish_control(
-                                &self.nostr_pool,
-                                &bot_kp,
-                                &peers,
-                                &content,
-                            );
-                        }
-                    }
-                }
-            }
+            self.broadcast_bot_profile_update(&updated, updated.avatar_meta(), now);
         }
 
-        Ok(serde_json::to_value(updated.to_public_info(used_today)).unwrap())
+        let info = {
+            let st = self.storage.guard();
+            updated.to_public_info(used_today, &st)
+        };
+        Ok(serde_json::to_value(info).unwrap())
+    }
+
+    pub(super) fn cmd_set_bot_avatar(
+        &self,
+        account: String,
+        bot_pubkey: String,
+        data_b64: String,
+    ) -> Result<Value, String> {
+        let bytes = B64
+            .decode(data_b64.trim())
+            .map_err(|_| "Bot 头像数据不是有效 Base64".to_owned())?;
+        let _ = validate_avatar_png(&bytes)?;
+        let sha = sha256_hex(&bytes);
+        let mut bots = self.load_bots_from_vault(&account)?;
+        let Some(idx) = bots.iter().position(|b| b.pubkey_hex == bot_pubkey) else {
+            return Err("目标 Bot 不存在".into());
+        };
+        let now = now_unix_secs();
+        let old_sha = bots[idx].avatar_sha256.clone();
+        {
+            let st = self.storage.guard();
+            st.store_media_blob("avatar.png", &bytes, now)
+                .map_err(|e| e.to_string())?;
+            st.set_media_pinned(&sha, true, now)
+                .map_err(|e| e.to_string())?;
+            let _ = st.prune_media_to_quota();
+        }
+        let mut updated = bots[idx].clone();
+        updated.avatar_sha256 = Some(sha.clone());
+        updated.avatar_size = Some(bytes.len() as u64);
+        updated.profile_version = updated.profile_version.saturating_add(1).max(1);
+        bots[idx] = updated.clone();
+        self.save_bots_to_vault(&account, &bots)?;
+        let used_today = {
+            let mut state = self.hosted_bots.guard();
+            if state.owner_pk != account {
+                state.reset_for_account(account, bots);
+            } else {
+                state.bots = bots;
+            }
+            state.used_today(&updated.pubkey_hex, now)
+        };
+        self.upsert_local_bot_contact_and_dm(&updated)?;
+        if let Some(old) = old_sha.as_deref().filter(|o| *o != sha) {
+            let st = self.storage.guard();
+            Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
+        }
+        self.broadcast_bot_profile_update(&updated, updated.avatar_meta(), now);
+        let info = {
+            let st = self.storage.guard();
+            updated.to_public_info(used_today, &st)
+        };
+        Ok(serde_json::to_value(info).unwrap())
+    }
+
+    pub(super) fn cmd_clear_bot_avatar(
+        &self,
+        account: String,
+        bot_pubkey: String,
+    ) -> Result<Value, String> {
+        let mut bots = self.load_bots_from_vault(&account)?;
+        let Some(idx) = bots.iter().position(|b| b.pubkey_hex == bot_pubkey) else {
+            return Err("目标 Bot 不存在".into());
+        };
+        let now = now_unix_secs();
+        let old_sha = bots[idx].avatar_sha256.clone();
+        let mut updated = bots[idx].clone();
+        updated.avatar_sha256 = None;
+        updated.avatar_size = None;
+        updated.profile_version = updated.profile_version.saturating_add(1).max(1);
+        bots[idx] = updated.clone();
+        self.save_bots_to_vault(&account, &bots)?;
+        let used_today = {
+            let mut state = self.hosted_bots.guard();
+            if state.owner_pk != account {
+                state.reset_for_account(account, bots);
+            } else {
+                state.bots = bots;
+            }
+            state.used_today(&updated.pubkey_hex, now)
+        };
+        self.upsert_local_bot_contact_and_dm(&updated)?;
+        if let Some(old) = old_sha.as_deref() {
+            let st = self.storage.guard();
+            Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
+        }
+        self.broadcast_bot_profile_update(
+            &updated,
+            AvatarMeta {
+                sha256: Some(String::new()),
+                ..AvatarMeta::default()
+            },
+            now,
+        );
+        let info = {
+            let st = self.storage.guard();
+            updated.to_public_info(used_today, &st)
+        };
+        Ok(serde_json::to_value(info).unwrap())
     }
 
     pub(super) fn cmd_delete_bot(
@@ -1229,6 +1482,10 @@ impl EchoEngine {
         bot_pubkey: String,
     ) -> Result<Value, String> {
         let mut bots = self.load_bots_from_vault(&account)?;
+        let old_sha = bots
+            .iter()
+            .find(|b| b.pubkey_hex == bot_pubkey)
+            .and_then(|b| b.avatar_sha256.clone());
         let before = bots.len();
         bots.retain(|b| b.pubkey_hex != bot_pubkey);
         if bots.len() == before {
@@ -1239,6 +1496,10 @@ impl EchoEngine {
             let mut state = self.hosted_bots.guard();
             state.bots = bots;
             state.groups.retain(|(bpk, _), _| bpk != &bot_pubkey);
+        }
+        if let Some(old) = old_sha.as_deref() {
+            let st = self.storage.guard();
+            Self::release_avatar_pin_if_unused(&st, Some(old), None, now_unix_secs());
         }
         self.sync_bot_subscriptions();
         Ok(Value::Null)
@@ -1296,6 +1557,7 @@ impl EchoEngine {
         &self,
         conversation_id: &str,
         body: &str,
+        reply_to_id: Option<&str>,
     ) -> Option<Result<Value, String>> {
         let bot_pk = conversation_id.strip_prefix("dm:")?;
         let owner_pk = self.keys.guard().pubkey_hex();
@@ -1327,6 +1589,26 @@ impl EchoEngine {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| "我".to_owned());
+            let (r_id, r_sender, r_snippet) = reply_to_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|rid| st.message_by_id(rid).ok().flatten())
+                .filter(|target| target.conversation_id == conversation_id && !target.recalled)
+                .map(|target| {
+                    let snippet = if !target.body.trim().is_empty() {
+                        target.body.trim().chars().take(100).collect::<String>()
+                    } else if let Some(ref att) = target.attachment_name {
+                        format!("[附件] {att}")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        Some(target.id),
+                        Some(target.sender_name.chars().take(64).collect()),
+                        Some(snippet),
+                    )
+                })
+                .unwrap_or((None, None, None));
             let msg = Message {
                 id: msg_id.clone(),
                 conversation_id: conversation_id.to_owned(),
@@ -1347,6 +1629,10 @@ impl EchoEngine {
                 } else {
                     "Bot 当前已暂停".to_owned()
                 }),
+                reply_to_id: r_id,
+                reply_to_sender: r_sender,
+                reply_to_snippet: r_snippet,
+                ..Message::default()
             };
             if let Err(e) = st.insert_message(&msg) {
                 return Some(Err(e.to_string()));
@@ -1605,6 +1891,7 @@ impl EchoEngine {
                 attachment_size: 0,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             };
             let conv_after = {
                 let st = self.storage.guard();
@@ -1709,6 +1996,30 @@ mod tests {
         assert!(contact.is_bot);
         assert_eq!(contact.trust_state, "mutual");
 
+        // 设置与清除独立 Bot 头像，同步更新联系人与私聊头像并校验 PNG 合法性
+        assert!(engine
+            .cmd_set_bot_avatar(owner.clone(), bot_pk.clone(), B64.encode(b"not-a-png"))
+            .is_err());
+        let valid_png = crate::social::test_avatar_png(64, 64);
+        let with_avatar = engine
+            .cmd_set_bot_avatar(owner.clone(), bot_pk.clone(), B64.encode(&valid_png))
+            .unwrap();
+        let expected_sha = sha256_hex(&valid_png);
+        assert_eq!(with_avatar["avatar_sha256"].as_str(), Some(expected_sha.as_str()));
+        assert!(with_avatar["avatar_path"].as_str().is_some());
+        let c_after = engine
+            .storage
+            .guard()
+            .find_contact_by_pubkey(&bot_pk)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_after.avatar_sha256.as_deref(), Some(expected_sha.as_str()));
+        let cleared = engine
+            .cmd_clear_bot_avatar(owner.clone(), bot_pk.clone())
+            .unwrap();
+        assert!(cleared["avatar_sha256"].is_null());
+        assert!(cleared["avatar_path"].is_null());
+
         // 启用 Bot（顺带验证 1<<32 不会截断回绕为 0 绕过额度）并验证导出 nsec 需要二次确认
         let clamped = engine
             .cmd_save_bot(
@@ -1737,7 +2048,7 @@ mod tests {
         let _ = engine.poll_events();
         let dm_cid = format!("dm:{bot_pk}");
         let sent = engine
-            .send_message(dm_cid.clone(), "帮我写首诗".into(), None, None, None, false)
+            .send_message(dm_cid.clone(), "帮我写首诗".into(), None, None, None, false, None)
             .unwrap();
         let trigger_mid = sent["id"].as_str().unwrap().to_owned();
         let evs = engine.poll_events();

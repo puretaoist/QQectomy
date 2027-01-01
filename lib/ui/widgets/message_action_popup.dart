@@ -1,11 +1,10 @@
-/// Telegram 气泡旁毛玻璃浮层菜单（单击气泡弹出，200dp 宽、12dp 圆角、200ms 弹性展开）。
+/// Telegram 消息气泡旁毛玻璃浮层菜单（委托统一 `tg_popup_menu.dart`，支持顶部快捷表情条）。
 library;
-
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
-import '../theme/telegram_theme.dart';
+import 'reaction_bar.dart';
+import 'tg_popup_menu.dart';
 
 class TgPopupAction {
   const TgPopupAction({
@@ -26,179 +25,31 @@ Future<void> showMessageActionPopup(
   required Rect anchor,
   required bool outgoing,
   required List<TgPopupAction> items,
-}) {
-  final screenSize = MediaQuery.sizeOf(context);
-  return Navigator.of(context, rootNavigator: true).push<void>(
-    PageRouteBuilder<void>(
-      opaque: false,
-      barrierDismissible: false,
-      transitionDuration: Duration.zero,
-      reverseTransitionDuration: Duration.zero,
-      pageBuilder: (routeCtx, _, _) => _MessageActionPopup(
-        anchor: anchor,
-        outgoing: outgoing,
-        items: items,
-        screenSize: screenSize,
-        onClosed: () {
-          if (Navigator.of(routeCtx).canPop()) {
-            Navigator.of(routeCtx).pop();
-          }
-        },
-      ),
-    ),
-  );
-}
-
-class _MessageActionPopup extends StatefulWidget {
-  const _MessageActionPopup({
-    required this.anchor,
-    required this.outgoing,
-    required this.items,
-    required this.screenSize,
-    required this.onClosed,
-  });
-
-  final Rect anchor;
-  final bool outgoing;
-  final List<TgPopupAction> items;
-  final Size screenSize;
-  final VoidCallback onClosed;
-
-  @override
-  State<_MessageActionPopup> createState() => _MessageActionPopupState();
-}
-
-class _MessageActionPopupState extends State<_MessageActionPopup>
-    with SingleTickerProviderStateMixin {
-  static const double _width = 204;
-  static const double _itemH = 46;
-  static const double _radius = 12;
-
-  late final AnimationController _ctrl = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 190),
-  )..forward();
-
-  bool _closing = false;
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _close([VoidCallback? then]) {
-    if (_closing || !mounted) return;
-    _closing = true;
-    _ctrl.reverse().whenComplete(() {
-      if (!mounted) return;
-      widget.onClosed();
-      then?.call();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final screen = widget.screenSize;
-    final menuH = widget.items.length * _itemH + 8;
-    final rawLeft =
-        widget.outgoing ? widget.anchor.right - _width : widget.anchor.left;
-    final left = rawLeft.clamp(
-        10.0, (screen.width - _width - 10).clamp(10.0, double.infinity));
-    final preferBelow = widget.anchor.bottom + 8 + menuH < screen.height - 16;
-    final rawTop =
-        preferBelow ? widget.anchor.bottom + 6 : widget.anchor.top - menuH - 6;
-    final top = rawTop.clamp(
-        16.0, (screen.height - menuH - 16).clamp(16.0, double.infinity));
-
-    final curve = CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic);
-
-    return Stack(
-      children: <Widget>[
-        Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _close,
-            child: FadeTransition(
-              opacity: _ctrl,
-              child: ColoredBox(color: Colors.black.withValues(alpha: 0.20)),
+  ValueChanged<String>? onSelectReaction,
+  Set<String> selectedReactions = const <String>{},
+}) =>
+    showTgPopupMenu(
+      context,
+      anchor: anchor,
+      alignRight: outgoing,
+      width: 204,
+      barrierAlpha: 0.20,
+      header: onSelectReaction == null
+          ? null
+          : QuickReactionStrip(
+              selectedEmojis: selectedReactions,
+              onSelect: (emoji) {
+                Navigator.of(context, rootNavigator: true).pop();
+                onSelectReaction(emoji);
+              },
             ),
+      items: <TgPopupMenuItem>[
+        for (final a in items)
+          TgPopupMenuItem(
+            icon: a.icon,
+            label: a.label,
+            onTap: a.onTap,
+            danger: a.danger,
           ),
-        ),
-        Positioned(
-          left: left,
-          top: top,
-          width: _width,
-          child: FadeTransition(
-            opacity: curve,
-            child: ScaleTransition(
-              scale: Tween<double>(begin: 0.88, end: 1.0).animate(curve),
-              alignment: widget.outgoing
-                  ? (preferBelow ? Alignment.topRight : Alignment.bottomRight)
-                  : (preferBelow ? Alignment.topLeft : Alignment.bottomLeft),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(_radius),
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                  child: Material(
-                    color: TelegramColors.bgSidebar.withValues(alpha: 0.92),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          for (int i = 0;
-                              i < widget.items.length;
-                              i++) ...<Widget>[
-                            if (i > 0 && widget.items[i].danger)
-                              const Divider(),
-                            InkWell(
-                              onTap: () => _close(widget.items[i].onTap),
-                              child: SizedBox(
-                                height: _itemH,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                  ),
-                                  child: Row(
-                                    children: <Widget>[
-                                      Icon(
-                                        widget.items[i].icon,
-                                        size: 20,
-                                        color: widget.items[i].danger
-                                            ? TelegramColors.danger
-                                            : TelegramColors.textSecondary,
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Text(
-                                          widget.items[i].label,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 15,
-                                            color: widget.items[i].danger
-                                                ? TelegramColors.danger
-                                                : TelegramColors.textPrimary,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
       ],
     );
-  }
-}

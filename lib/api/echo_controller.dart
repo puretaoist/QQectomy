@@ -44,11 +44,16 @@ List<EchoMessage> mergeMessages(
   }
   for (final m in overlay) {
     final existing = byId[m.id];
-    byId[m.id] = existing != null &&
-            existing.status == MessageStatus.delivered &&
-            m.status != MessageStatus.delivered
-        ? existing
-        : m;
+    final keepExisting = existing != null &&
+        existing.editedAt == m.editedAt &&
+        existing.recalled == m.recalled &&
+        existing.reactions.length == m.reactions.length &&
+        ((existing.status == MessageStatus.read &&
+                m.status != MessageStatus.read) ||
+            (existing.status == MessageStatus.delivered &&
+                m.status != MessageStatus.delivered &&
+                m.status != MessageStatus.read));
+    byId[m.id] = keepExisting ? existing : m;
   }
   final list = byId.values.toList(growable: false)..sort(compareMessages);
   return List<EchoMessage>.from(list);
@@ -115,6 +120,10 @@ abstract class _EchoState extends ChangeNotifier {
   bool emailConnected = false;
   String emailNote = '未启用';
   EchoStorageStats storageStats = const EchoStorageStats();
+  bool readReceiptsEnabled = true;
+  final Map<String, ({String peerPubkey, DateTime expiresAt})> _typingPeers =
+      <String, ({String peerPubkey, DateTime expiresAt})>{};
+  Timer? _typingExpiryTimer;
 
   final Map<String, List<EchoMessage>> _messages =
       <String, List<EchoMessage>>{};
@@ -143,6 +152,7 @@ abstract class _EchoState extends ChangeNotifier {
   AudioRecorder? _recorder;
   String? _recordingPath;
   bool isRecordingVoice = false;
+  DateTime? recordingStartedAt;
   bool _startingVoiceRecording = false;
 
   int get accountGeneration => _accountGeneration;
@@ -168,8 +178,30 @@ abstract class _EchoState extends ChangeNotifier {
   List<EchoConversation> get acceptedConversations =>
       conversations.where((c) => !c.isPendingRequest).toList(growable: false);
 
+  List<EchoConversation> get activeConversations => conversations
+      .where((c) => !c.isPendingRequest && !c.archived)
+      .toList(growable: false);
+
+  List<EchoConversation> get archivedConversations => conversations
+      .where((c) => !c.isPendingRequest && c.archived)
+      .toList(growable: false);
+
   List<EchoConversation> get pendingRequests =>
       conversations.where((c) => c.isPendingRequest).toList(growable: false);
+
+  String? typingLabelFor(String conversationId) {
+    final entry = _typingPeers[conversationId];
+    if (entry == null) return null;
+    if (DateTime.now().isAfter(entry.expiresAt)) {
+      _typingPeers.remove(conversationId);
+      return null;
+    }
+    if (conversationId.startsWith('grp:')) {
+      final name = contactForPeer(pubkeyHex: entry.peerPubkey)?.name;
+      return name != null && name.isNotEmpty ? '$name 正在输入…' : '有人正在输入…';
+    }
+    return '正在输入…';
+  }
 
   List<EchoMessage> messagesOf(String conversationId) =>
       _messages[conversationId] ?? const <EchoMessage>[];
@@ -539,6 +571,7 @@ class EchoController extends _EchoState
     String? attachmentName,
     RoutePreference? routeOverride,
     bool sendOriginal = false,
+    String? replyToId,
   }) async {
     final generation = _accountGeneration;
     final raw = await client.command(Cmd.sendMessage, <String, dynamic>{
@@ -548,11 +581,167 @@ class EchoController extends _EchoState
       'attachment_name': attachmentName,
       'route_override': routeOverride?.wire,
       if (sendOriginal) 'send_original': true,
+      if (replyToId != null && replyToId.isNotEmpty) 'reply_to_id': replyToId,
     });
     return recordOutgoing(
       EchoMessage.fromJson(raw as CoreArgs),
       generation: generation,
     );
+  }
+
+  Future<EchoMessage> editMessage({
+    required String messageId,
+    required String newBody,
+  }) async {
+    final raw = await client.command(Cmd.editMessage, <String, dynamic>{
+      'message_id': messageId,
+      'new_body': newBody,
+    });
+    final msg = EchoMessage.fromJson(raw as CoreArgs);
+    _upsertMessageInMemory(msg);
+    notifyListeners();
+    return msg;
+  }
+
+  Future<EchoMessage> recallMessage(String messageId) async {
+    final raw = await client.command(Cmd.recallMessage, <String, dynamic>{
+      'message_id': messageId,
+    });
+    final msg = EchoMessage.fromJson(raw as CoreArgs);
+    _upsertMessageInMemory(msg);
+    unawaited(_refreshConversations().then((_) {
+      if (!_disposed) notifyListeners();
+    }));
+    notifyListeners();
+    return msg;
+  }
+
+  Future<EchoMessage> reactMessage({
+    required String messageId,
+    required String emoji,
+    bool remove = false,
+  }) async {
+    final raw = await client.command(Cmd.reactMessage, <String, dynamic>{
+      'message_id': messageId,
+      'emoji': emoji,
+      'remove': remove,
+    });
+    final msg = EchoMessage.fromJson(raw as CoreArgs);
+    _upsertMessageInMemory(msg);
+    notifyListeners();
+    return msg;
+  }
+
+  Future<EchoMessage> toggleReaction({
+    required EchoMessage message,
+    required String emoji,
+  }) {
+    final myPk = identity?.pubkeyHex ?? '';
+    final reacted = message.reactions[emoji]?.contains(myPk) == true;
+    return reactMessage(messageId: message.id, emoji: emoji, remove: reacted);
+  }
+
+  Future<List<String>> deleteMessages({
+    required String conversationId,
+    required List<String> messageIds,
+  }) async {
+    final raw = await client.command(Cmd.deleteMessages, <String, dynamic>{
+      'conversation_id': conversationId,
+      'message_ids': messageIds,
+    }) as CoreArgs;
+    final deleted = ((raw['deleted'] as List<dynamic>?) ?? const <dynamic>[])
+        .map((e) => e.toString())
+        .toList(growable: false);
+    if (deleted.isNotEmpty) {
+      final delSet = deleted.toSet();
+      final list = _messages[conversationId];
+      if (list != null) {
+        _messages[conversationId] =
+            list.where((m) => !delSet.contains(m.id)).toList(growable: false);
+      }
+      await _refreshConversations();
+      if (!_disposed) notifyListeners();
+    }
+    return deleted;
+  }
+
+  Future<void> clearConversation(String conversationId) async {
+    await client.command(Cmd.clearConversation, <String, dynamic>{
+      'conversation_id': conversationId,
+    });
+    _messages[conversationId] = const <EchoMessage>[];
+    _tailDropped.remove(conversationId);
+    _markedThrough.remove(conversationId);
+    _renderedIds.remove(conversationId);
+    await _refreshConversations();
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> forwardMessages({
+    required List<String> messageIds,
+    required String targetConversationId,
+  }) async {
+    final raw = await client.command(Cmd.forwardMessages, <String, dynamic>{
+      'message_ids': messageIds,
+      'target_conversation_id': targetConversationId,
+    }) as CoreArgs;
+    final list = (raw['forwarded'] as List<dynamic>?) ?? const <dynamic>[];
+    for (final item in list.whereType<Map<String, dynamic>>()) {
+      final msg = EchoMessage.fromJson(item);
+      _insertMessageInMemory(msg);
+      _applyPreviews(<EchoMessage>[msg]);
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> setConversationFlags({
+    required String conversationId,
+    bool? pinned,
+    bool? archived,
+  }) async {
+    final raw = await client.command(Cmd.setConversationFlags, <String, dynamic>{
+      'conversation_id': conversationId,
+      'pinned': ?pinned,
+      'archived': ?archived,
+    });
+    if (raw is Map<String, dynamic>) {
+      _upsertConversationInMemory(EchoConversation.fromJson(raw));
+    } else {
+      await _refreshConversations();
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> sendTyping(String conversationId) async {
+    if (_disposed || !initialized) return;
+    try {
+      await client.command(Cmd.sendTyping, <String, dynamic>{
+        'conversation_id': conversationId,
+      });
+    } on Object {
+      // 正在输入为瞬时提示，静默忽略网络异常。
+    }
+  }
+
+  Future<void> setReadReceiptsEnabled(bool enabled) async {
+    readReceiptsEnabled = enabled;
+    notifyListeners();
+    await client.command(Cmd.setReadReceiptsEnabled, <String, dynamic>{
+      'enabled': enabled,
+    });
+  }
+
+  Future<List<EchoMessage>> listConversationMedia({
+    required String conversationId,
+    required String category,
+    int limit = 100,
+  }) async {
+    final raw = (await client.command(Cmd.listConversationMedia, <String, dynamic>{
+      'conversation_id': conversationId,
+      'category': category,
+      'limit': limit,
+    })) as List<dynamic>;
+    return _decodeRows(raw, EchoMessage.fromJson);
   }
 
   EchoMessage recordOutgoing(EchoMessage msg, {required int generation}) {
@@ -770,6 +959,7 @@ class EchoController extends _EchoState
     _stickerRefresh?.cancel();
     _avatarRetry?.cancel();
     _pollTimer?.cancel();
+    _typingExpiryTimer?.cancel();
     _incoming.close();
     _botRequests.close();
     _recorder?.dispose();

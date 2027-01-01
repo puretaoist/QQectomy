@@ -29,6 +29,13 @@ class ChatMessageList extends StatelessWidget {
     required this.avatarPathForSender,
     this.isBotSender,
     required this.onOpenBubbleMenu,
+    this.myPubkey = '',
+    this.onSwipeReply,
+    this.onTapReply,
+    this.onToggleReaction,
+    this.selectionMode = false,
+    this.selectedIds = const <String>{},
+    this.onToggleSelect,
   });
 
   final String conversationId;
@@ -47,6 +54,13 @@ class ChatMessageList extends StatelessWidget {
   final bool Function(String senderId)? isBotSender;
   final void Function(BuildContext bubbleCtx, EchoMessage message)
       onOpenBubbleMenu;
+  final String myPubkey;
+  final ValueChanged<EchoMessage>? onSwipeReply;
+  final ValueChanged<String>? onTapReply;
+  final void Function(EchoMessage message, String emoji)? onToggleReaction;
+  final bool selectionMode;
+  final Set<String> selectedIds;
+  final ValueChanged<EchoMessage>? onToggleSelect;
 
   @override
   Widget build(BuildContext context) => ChatWallpaperBackground(
@@ -133,12 +147,17 @@ class ChatMessageList extends StatelessWidget {
                           scale: 0.985,
                           child: GestureDetector(
                             behavior: HitTestBehavior.translucent,
-                            onTap: () => onOpenBubbleMenu(bCtx, cur),
+                            onTap: selectionMode
+                                ? () => onToggleSelect?.call(cur)
+                                : () => onOpenBubbleMenu(bCtx, cur),
                             child: MessageBubble(
                               message: cur,
-                              onLongPress: () => onOpenBubbleMenu(bCtx, cur),
+                              onLongPress: selectionMode
+                                  ? () => onToggleSelect?.call(cur)
+                                  : () => onOpenBubbleMenu(bCtx, cur),
                               showSender: isGroup,
-                              senderIsBot: isBotSender?.call(cur.senderId) ?? false,
+                              senderIsBot:
+                                  isBotSender?.call(cur.senderId) ?? false,
                               isFirst: isFirst,
                               isLast: isLast,
                               bubbleRadius: prefs.bubbleRadius,
@@ -148,22 +167,62 @@ class ChatMessageList extends StatelessWidget {
                               avatarPath: avatarPathForSender(cur.senderId),
                               highlightQuery: highlightQuery,
                               highlighted: highlightMessageId == cur.id,
+                              myPubkey: myPubkey,
+                              onTapReply: onTapReply,
+                              onToggleReaction: onToggleReaction == null
+                                  ? null
+                                  : (emoji) => onToggleReaction!(cur, emoji),
+                              selectionMode: selectionMode,
+                              selected: selectedIds.contains(cur.id),
                             ),
                           ),
                         ),
                       ),
                     );
 
+                    if (!selectionMode &&
+                        !cur.recalled &&
+                        onSwipeReply != null) {
+                      bubble = Dismissible(
+                        key: ValueKey<String>('swipe-${cur.id}'),
+                        direction: DismissDirection.endToStart,
+                        dismissThresholds: const <DismissDirection, double>{
+                          DismissDirection.endToStart: 0.16,
+                        },
+                        confirmDismiss: (_) async {
+                          onSwipeReply!(cur);
+                          return false;
+                        },
+                        background: Align(
+                          alignment: Alignment.centerRight,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 18),
+                            child: CircleAvatar(
+                              radius: 16,
+                              backgroundColor: Colors.black
+                                  .withValues(alpha: 0.25),
+                              child: const Icon(
+                                Icons.reply_rounded,
+                                size: 18,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                        child: bubble,
+                      );
+                    }
+
                     bubble = BubbleEntrance(
                       key: ValueKey<String>('be-${cur.id}'),
                       animate: animate,
                       alignment: cur.outgoing
                           ? Alignment.bottomRight
-                          : Alignment.centerLeft,
+                          : Alignment.bottomLeft,
                       slideBegin: cur.outgoing
-                          ? const Offset(0, 0.16)
-                          : const Offset(0, 0.06),
-                      scaleBegin: cur.outgoing ? 0.78 : 0.9,
+                          ? const Offset(0.06, 0.32)
+                          : const Offset(-0.05, 0.22),
+                      scaleBegin: cur.outgoing ? 0.72 : 0.86,
                       child: bubble,
                     );
 

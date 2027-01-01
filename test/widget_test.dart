@@ -17,6 +17,7 @@ import 'package:qqectomy/ui/prefs/ui_prefs.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/chat_search_bar.dart';
 import 'package:qqectomy/ui/widgets/conversation_row.dart';
+import 'package:qqectomy/ui/widgets/glass_surface.dart';
 import 'package:qqectomy/ui/widgets/main_tab_bar.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
 import 'package:qqectomy/ui/widgets/message_requests_banner.dart';
@@ -471,16 +472,19 @@ void main() {
     final routeItem = find.text('通道：${RoutePreference.forceNostr.label}');
     expect(infoItem, findsOneWidget);
     expect(routeItem, findsOneWidget);
-    // 菜单宽度应按内容自然展开，而非被 46×46 按钮尺寸锁死
-    expect(tester.getSize(find.byType(PopupMenuItem<String>).first).width,
-        greaterThan(120));
-
-    await tester.tap(
-      find.ancestor(
-        of: routeItem,
-        matching: find.byType(CheckedPopupMenuItem<String>),
-      ),
+    // 浮窗调用统一毛玻璃模糊且按自然宽度展开，不被 46×46 按钮锁死
+    final menuGlass = find.ancestor(
+      of: infoItem,
+      matching: find.byType(GlassSurface),
     );
+    expect(menuGlass, findsOneWidget);
+    expect(
+      find.descendant(of: menuGlass, matching: find.byType(BackdropFilter)),
+      findsOneWidget,
+    );
+    expect(tester.getSize(menuGlass).width, greaterThan(160));
+
+    await tester.tap(routeItem);
     await tester.pumpAndSettle();
     expect(picked, RoutePreference.forceNostr);
   });
@@ -693,8 +697,12 @@ void main() {
     expect(container.read(uiPrefsProvider).wallpaperId, 'midnight');
     expect(TelegramColors.bgApp, const Color(0xFF000000));
 
-    await tester.tap(find.text('星空'));
+    await tester.tap(find.text('星际'));
     await tester.pumpAndSettle();
-    expect(container.read(uiPrefsProvider).wallpaperPattern, 'stars');
+    expect(container.read(uiPrefsProvider).wallpaperPattern, 'space');
+
+    await tester.tap(find.text('森系'));
+    await tester.pumpAndSettle();
+    expect(container.read(uiPrefsProvider).wallpaperPattern, 'botanical');
   });
 }

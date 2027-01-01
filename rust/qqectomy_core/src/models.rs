@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 传输通道类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +195,12 @@ pub struct Conversation {
     pub avatar_sha256: Option<String>,
     #[serde(default)]
     pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub unread_mentions: i64,
 }
 
 impl Conversation {
@@ -222,6 +229,9 @@ impl Conversation {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         }
     }
 }
@@ -233,6 +243,7 @@ pub enum MessageStatus {
     Sending,
     RelayAccepted,
     Delivered,
+    Read,
     Unconfirmed,
     Sent,
     Failed,
@@ -257,6 +268,46 @@ pub struct Message {
     pub error: Option<String>,
     #[serde(default)]
     pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_sender: Option<String>,
+    #[serde(default)]
+    pub reply_to_snippet: Option<String>,
+    #[serde(default)]
+    pub edited_at: Option<i64>,
+    #[serde(default)]
+    pub recalled: bool,
+    #[serde(default)]
+    pub reactions: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for Message {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            conversation_id: String::new(),
+            sender_id: String::new(),
+            sender_name: String::new(),
+            body: String::new(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 0,
+            attachment_name: None,
+            attachment_path: None,
+            attachment_size: 0,
+            error: None,
+            fallback_reason: None,
+            reply_to_id: None,
+            reply_to_sender: None,
+            reply_to_snippet: None,
+            edited_at: None,
+            recalled: false,
+            reactions: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,6 +529,15 @@ pub enum CoreEvent {
     AccountSwitched {
         pubkey_hex: String,
         account_dir: String,
+    },
+    PeerTyping {
+        conversation_id: String,
+        peer_pubkey: String,
+        ts: i64,
+    },
+    MessagesDeleted {
+        conversation_id: String,
+        message_ids: Vec<String>,
     },
     BotRequest {
         bot_pubkey: String,

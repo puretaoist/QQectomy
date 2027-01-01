@@ -313,6 +313,41 @@ pub enum SocialControl {
         member_pubkey: String,
         ts: i64,
     },
+    MessageEdit {
+        conversation_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        message_id: String,
+        new_body: String,
+        edited_at: i64,
+    },
+    MessageRecall {
+        conversation_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        message_id: String,
+        recalled_at: i64,
+    },
+    MessageReaction {
+        conversation_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        message_id: String,
+        emoji: String,
+        remove: bool,
+        ts: i64,
+    },
+    ReadReceipt {
+        conversation_id: String,
+        up_to_ts: i64,
+        up_to_id: String,
+    },
+    Typing {
+        conversation_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        ts: i64,
+    },
 }
 
 /// 生成不可预测的 128 位随机群 ID（绝不由群名/时间/成员哈希推导）。
@@ -398,13 +433,30 @@ pub fn sign_bot_profile_update(
     display_name: String,
     ts: i64,
 ) -> Result<SocialControl, String> {
-    let digest = profile_update_digest(&kp.pubkey_hex(), version, &display_name, None, ts);
+    sign_bot_profile_update_with_avatar(kp, version, display_name, AvatarMeta::default(), None, ts)
+}
+
+pub fn sign_bot_profile_update_with_avatar(
+    kp: &EchoKeyPair,
+    version: i64,
+    display_name: String,
+    avatar: AvatarMeta,
+    avatar_data_b64: Option<String>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let digest = profile_update_digest(
+        &kp.pubkey_hex(),
+        version,
+        &display_name,
+        avatar.sha256.as_deref(),
+        ts,
+    );
     let sig_hex = kp.sign_schnorr(&digest).map_err(|e| e.to_string())?;
     Ok(SocialControl::ProfileUpdate {
         version,
         display_name,
-        avatar: AvatarMeta::default(),
-        avatar_data_b64: None,
+        avatar,
+        avatar_data_b64,
         is_bot: true,
         ts,
         sig_hex,

@@ -2,6 +2,8 @@ part of 'echo_controller.dart';
 
 mixin _EchoEvents on _EchoAccounts {
   int _compareConversations(EchoConversation a, EchoConversation b) {
+    if (a.archived != b.archived) return a.archived ? 1 : -1;
+    if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
     final time = b.lastTime.compareTo(a.lastTime);
     return time != 0 ? time : a.id.compareTo(b.id);
   }
@@ -90,6 +92,14 @@ mixin _EchoEvents on _EchoAccounts {
     final statsRaw = await client.command(Cmd.getStorageStats);
     if (stale()) return;
     storageStats = EchoStorageStats.fromJson(statsRaw as Map<String, dynamic>);
+    try {
+      final rrRaw = await client.command(Cmd.getReadReceiptsEnabled);
+      if (!stale() && rrRaw is Map<String, dynamic> && rrRaw['enabled'] is bool) {
+        readReceiptsEnabled = rrRaw['enabled'] as bool;
+      }
+    } on Object {
+      // 兼容测试桩未实现该命令的场景。
+    }
     _scheduleStickerRefresh();
     unawaited(_requestMissingAvatars());
   }
@@ -202,6 +212,29 @@ mixin _EchoEvents on _EchoAccounts {
                 if (!appLocked) {
                   _botRequests.add(EchoBotRequest.fromJson(ev));
                 }
+              case 'peer_typing':
+                final cid = (ev['conversation_id'] ?? '').toString();
+                final pk = (ev['peer_pubkey'] ?? '').toString();
+                if (cid.isNotEmpty && pk.isNotEmpty) {
+                  _typingPeers[cid] = (
+                    peerPubkey: pk,
+                    expiresAt: DateTime.now().add(const Duration(seconds: 6)),
+                  );
+                  _scheduleTypingExpiry();
+                  dirty = true;
+                }
+              case 'messages_deleted':
+                final cid = (ev['conversation_id'] ?? '').toString();
+                final ids = ((ev['message_ids'] as List<dynamic>?) ?? const <dynamic>[])
+                    .map((e) => e.toString())
+                    .toSet();
+                final list = _messages[cid];
+                if (list != null && ids.isNotEmpty) {
+                  _messages[cid] = list
+                      .where((m) => !ids.contains(m.id))
+                      .toList(growable: false);
+                  dirty = true;
+                }
               case 'queue_overflow':
                 reloadAll = true;
                 dirty = true;
@@ -296,14 +329,35 @@ mixin _EchoEvents on _EchoAccounts {
     return true;
   }
 
+  void _scheduleTypingExpiry() {
+    _typingExpiryTimer?.cancel();
+    if (_typingPeers.isEmpty || _disposed) return;
+    _typingExpiryTimer = Timer(const Duration(seconds: 2), () {
+      if (_disposed) return;
+      final now = DateTime.now();
+      final before = _typingPeers.length;
+      _typingPeers.removeWhere((_, v) => now.isAfter(v.expiresAt));
+      if (_typingPeers.length != before) notifyListeners();
+      if (_typingPeers.isNotEmpty) _scheduleTypingExpiry();
+    });
+  }
+
   void _upsertMessageInMemory(EchoMessage msg) {
     final list = List<EchoMessage>.from(
       _messages[msg.conversationId] ?? const <EchoMessage>[],
     );
     final idx = list.indexWhere((m) => m.id == msg.id);
     if (idx >= 0) {
-      if (list[idx].status == MessageStatus.delivered &&
-          msg.status != MessageStatus.delivered) {
+      final cur = list[idx];
+      final statusDowngrade = cur.editedAt == msg.editedAt &&
+          cur.recalled == msg.recalled &&
+          cur.reactions.length == msg.reactions.length &&
+          ((cur.status == MessageStatus.read &&
+                  msg.status != MessageStatus.read) ||
+              (cur.status == MessageStatus.delivered &&
+                  msg.status != MessageStatus.delivered &&
+                  msg.status != MessageStatus.read));
+      if (statusDowngrade) {
         return;
       }
       list[idx] = msg;

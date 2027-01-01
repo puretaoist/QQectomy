@@ -1,11 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
   <title id="title">QQectomy</title>
-  <desc id="desc">纯色蓝底上的极简企鹅剪影与医疗十字，表达给 QQ 做切除手术</desc>
-  <rect width="1024" height="1024" rx="224" fill="#0FA9E6"/>
-  <rect x="302" y="170" width="420" height="680" rx="210" fill="#101827"/>
-  <circle cx="446" cy="345" r="28" fill="#FFFFFF"/>
-  <circle cx="578" cy="345" r="28" fill="#FFFFFF"/>
-  <path d="M478 392 L546 392 L512 462 Z" fill="#FF9A1F"/>
-  <rect x="784" y="166" width="44" height="148" rx="22" fill="#FF4D5E"/>
-  <rect x="732" y="218" width="148" height="44" rx="22" fill="#FF4D5E"/>
+  <desc id="desc">柔和蓝底上的白色 Q，沿 45 度斜线切开，两个半环沿切线略微错开。</desc>
+  <rect width="1024" height="1024" rx="224" fill="#5998E2"/>
+  <g fill="#FFFFFF">
+    <path d="M256 738 A310 310 0 0 1 696 298 L616 378 A197 197 0 0 0 336 658 Z"/>
+    <path d="M746 286 A310 310 0 0 1 306 726 L386 646 A197 197 0 0 0 666 366 Z"/>
+    <path d="M558 637 L636 559 L850 773 L772 851 Z"/>
+  </g>
 </svg>

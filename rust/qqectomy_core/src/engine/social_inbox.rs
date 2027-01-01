@@ -431,6 +431,9 @@ pub(super) fn handle_social_control(
                 muted: existing.as_ref().map(|c| c.muted).unwrap_or(false),
                 avatar_sha256: existing.as_ref().and_then(|c| c.avatar_sha256.clone()),
                 avatar_path: existing.as_ref().and_then(|c| c.avatar_path.clone()),
+                pinned: existing.as_ref().map(|c| c.pinned).unwrap_or(false),
+                archived: existing.as_ref().map(|c| c.archived).unwrap_or(false),
+                unread_mentions: existing.as_ref().map(|c| c.unread_mentions).unwrap_or(0),
             };
             let old_avatar = EchoEngine::apply_group_avatar(
                 &st,
@@ -584,6 +587,165 @@ pub(super) fn handle_social_control(
                     CoreEvent::ConversationUpdated { conversation: conv },
                 );
             }
+        }
+        SocialControl::MessageEdit {
+            group_id,
+            message_id,
+            new_body,
+            edited_at,
+            ..
+        } => {
+            let conv_id = match group_id.as_deref() {
+                Some(gid) if !gid.is_empty() => format!("grp:{gid}"),
+                _ => format!("dm:{sender_pk}"),
+            };
+            let allowed = st
+                .get_conversation(&conv_id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.request_state == "accepted"
+                        && !c.left_or_removed
+                        && (c.kind == ConversationKind::Direct
+                            || c.members.iter().any(|m| m == sender_pk))
+                });
+            if !allowed {
+                return;
+            }
+            if let Ok(Some(msg)) = st.message_by_id(&message_id) {
+                if msg.conversation_id != conv_id {
+                    return;
+                }
+            } else {
+                return;
+            }
+            if let Ok(Some(message)) = st.edit_message(&message_id, sender_pk, &new_body, edited_at)
+            {
+                EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
+                if let Ok(Some(conversation)) = st.get_conversation(&conv_id) {
+                    EchoEngine::push_event(
+                        events,
+                        CoreEvent::ConversationUpdated { conversation },
+                    );
+                }
+            }
+        }
+        SocialControl::MessageRecall {
+            group_id,
+            message_id,
+            ..
+        } => {
+            let conv_id = match group_id.as_deref() {
+                Some(gid) if !gid.is_empty() => format!("grp:{gid}"),
+                _ => format!("dm:{sender_pk}"),
+            };
+            let allowed = st
+                .get_conversation(&conv_id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.request_state == "accepted"
+                        && !c.left_or_removed
+                        && (c.kind == ConversationKind::Direct
+                            || c.members.iter().any(|m| m == sender_pk))
+                });
+            if !allowed {
+                return;
+            }
+            if let Ok(Some(msg)) = st.message_by_id(&message_id) {
+                if msg.conversation_id != conv_id {
+                    return;
+                }
+            } else {
+                return;
+            }
+            if let Ok(Some(message)) = st.recall_message(&message_id, sender_pk) {
+                EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
+                if let Ok(Some(conversation)) = st.get_conversation(&conv_id) {
+                    EchoEngine::push_event(
+                        events,
+                        CoreEvent::ConversationUpdated { conversation },
+                    );
+                }
+            }
+        }
+        SocialControl::MessageReaction {
+            group_id,
+            message_id,
+            emoji,
+            remove,
+            ..
+        } => {
+            let conv_id = match group_id.as_deref() {
+                Some(gid) if !gid.is_empty() => format!("grp:{gid}"),
+                _ => format!("dm:{sender_pk}"),
+            };
+            let allowed = st
+                .get_conversation(&conv_id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.request_state == "accepted"
+                        && !c.left_or_removed
+                        && (c.kind == ConversationKind::Direct
+                            || c.members.iter().any(|m| m == sender_pk))
+                });
+            if !allowed {
+                return;
+            }
+            if let Ok(Some(message)) =
+                st.toggle_message_reaction(&message_id, &conv_id, sender_pk, &emoji, remove)
+            {
+                EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
+            }
+        }
+        SocialControl::ReadReceipt {
+            up_to_ts,
+            up_to_id,
+            ..
+        } => {
+            if sender_pk == my_pk || !st.has_mutual_chat(sender_pk).unwrap_or(false) {
+                return;
+            }
+            let conv_id = format!("dm:{sender_pk}");
+            if let Ok(updated_list) =
+                st.mark_peer_read_up_to(&conv_id, my_pk, up_to_ts, &up_to_id)
+            {
+                for message in updated_list {
+                    EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
+                }
+            }
+        }
+        SocialControl::Typing { group_id, ts, .. } => {
+            // 仅处理 ±120s 内的实时输入态，避免历史回溯触发幽灵"正在输入"
+            if ts < now.saturating_sub(120) || ts > now.saturating_add(120) {
+                return;
+            }
+            let conv_id = match group_id.as_deref() {
+                Some(gid) if !gid.is_empty() => format!("grp:{gid}"),
+                _ => format!("dm:{sender_pk}"),
+            };
+            let allowed = st
+                .get_conversation(&conv_id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| {
+                    c.request_state == "accepted"
+                        && !c.left_or_removed
+                        && (c.kind == ConversationKind::Direct
+                            || c.members.iter().any(|m| m == sender_pk))
+                });
+            if !allowed {
+                return;
+            }
+            EchoEngine::push_event(
+                events,
+                CoreEvent::PeerTyping {
+                    conversation_id: conv_id,
+                    peer_pubkey: sender_pk.to_string(),
+                    ts,
+                },
+            );
         }
     }
 }

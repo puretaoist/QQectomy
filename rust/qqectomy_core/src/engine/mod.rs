@@ -35,6 +35,7 @@ mod contacts;
 mod delivery;
 mod groups;
 mod inbound;
+mod interactions;
 mod mail_inbox;
 mod media;
 mod messages;
@@ -82,6 +83,7 @@ pub struct EchoEngine {
     outbox_wakeup: Arc<Notify>,
     p2p_prewarm_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
     p2p_fail_cooldown: Arc<Mutex<HashMap<String, connections::P2pFailureRecord>>>,
+    typing_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl EchoEngine {
@@ -281,6 +283,7 @@ impl EchoEngine {
             outbox_wakeup: Arc::new(Notify::new()),
             p2p_prewarm_cooldown: Arc::new(Mutex::new(HashMap::new())),
             p2p_fail_cooldown: Arc::new(Mutex::new(HashMap::new())),
+            typing_cooldown: Arc::new(Mutex::new(HashMap::new())),
         };
 
         engine.reload_hosted_bots();
@@ -351,6 +354,7 @@ impl EchoEngine {
         }
 
         self.p2p_fail_cooldown.guard().clear();
+        self.typing_cooldown.guard().clear();
         self.reload_hosted_bots();
         self.restart_nostr_pool();
         self.restart_p2p_node();

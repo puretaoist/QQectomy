@@ -20,6 +20,7 @@ import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/contact_group_dialogs.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/in_app_notification_banner.dart';
 import '../widgets/main_tab_bar.dart';
 import '../widgets/tg_action_bar.dart';
 import 'chat_pane.dart';
@@ -350,35 +351,48 @@ class _HomeShellState extends ConsumerState<HomeShell>
           },
           child: Scaffold(
             backgroundColor: TelegramColors.bgApp,
-            body: Row(
+            body: Stack(
               children: <Widget>[
-                SizedBox(
-                  width: sidebarWidth,
-                  child: Stack(
-                    children: <Widget>[
-                      Positioned.fill(child: pager),
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: bottomInset,
-                        child:
-                            _animatedTabBar(Center(child: bar), show: showBar),
+                Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: sidebarWidth,
+                      child: Stack(
+                        children: <Widget>[
+                          Positioned.fill(child: pager),
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: bottomInset,
+                            child: _animatedTabBar(
+                              Center(child: bar),
+                              show: showBar,
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                    const VerticalDivider(),
+                    Expanded(
+                      child: activeConversationId == null
+                          ? _WideChatPlaceholder(
+                              onAdd: () => _showNewChatSheet(context, ctrl),
+                            )
+                          : ChatPane(
+                              key: ValueKey<String>(activeConversationId),
+                              conversationId: activeConversationId,
+                              initialJumpMessageId: _jumpMessageId,
+                              jumpNonce: _jumpNonce,
+                            ),
+                    ),
+                  ],
                 ),
-                const VerticalDivider(),
-                Expanded(
-                  child: activeConversationId == null
-                      ? _WideChatPlaceholder(
-                          onAdd: () => _showNewChatSheet(context, ctrl),
-                        )
-                      : ChatPane(
-                          key: ValueKey<String>(activeConversationId),
-                          conversationId: activeConversationId,
-                          initialJumpMessageId: _jumpMessageId,
-                          jumpNonce: _jumpNonce,
-                        ),
+                InAppNotificationBanner(
+                  ctrl: ctrl,
+                  enabled: prefs.inAppNotifications,
+                  activeConversationId: activeConversationId,
+                  avatarCorners: prefs.avatarCorners,
+                  onOpenConversation: _openConversation,
                 ),
               ],
             ),
@@ -450,6 +464,13 @@ class _HomeShellState extends ConsumerState<HomeShell>
                         )
                       : const SizedBox.shrink(),
                 ),
+              ),
+              InAppNotificationBanner(
+                ctrl: ctrl,
+                enabled: prefs.inAppNotifications,
+                activeConversationId: inChat ? activeConversationId : null,
+                avatarCorners: prefs.avatarCorners,
+                onOpenConversation: _openConversation,
               ),
             ],
           ),

@@ -5,7 +5,6 @@ library;
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -16,6 +15,8 @@ import '../theme/telegram_theme.dart';
 import 'bubble_text_layout.dart';
 import 'chat_search_bar.dart';
 import 'media_viewers.dart';
+import 'reaction_bar.dart';
+import 'rich_message_text.dart';
 import 'telegram_avatar.dart';
 import 'telegram_list_item.dart';
 import 'tg_bubble_shape.dart';
@@ -35,6 +36,11 @@ class MessageBubble extends StatelessWidget {
   final VoidCallback? onLongPress;
   final String? highlightQuery;
   final bool highlighted;
+  final String myPubkey;
+  final ValueChanged<String>? onTapReply;
+  final ValueChanged<String>? onToggleReaction;
+  final bool selectionMode;
+  final bool selected;
 
   const MessageBubble({
     super.key,
@@ -51,9 +57,12 @@ class MessageBubble extends StatelessWidget {
     this.onLongPress,
     this.highlightQuery,
     this.highlighted = false,
+    this.myPubkey = '',
+    this.onTapReply,
+    this.onToggleReaction,
+    this.selectionMode = false,
+    this.selected = false,
   });
-
-  static final RegExp _urlRegex = RegExp(r'https?://[^\s<>]+');
 
   @override
   Widget build(BuildContext context) {
@@ -129,6 +138,17 @@ class MessageBubble extends StatelessWidget {
               color: message.encrypted ? color : Colors.orangeAccent,
             ),
             SizedBox(width: timeGap),
+            if (message.isEdited) ...<Widget>[
+              Text(
+                '已编辑',
+                style: TextStyle(
+                  fontSize: timeSize - 0.5,
+                  color: color.withValues(alpha: 0.9),
+                  height: timeHeight,
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
             Text(
               timeStr,
               style: TextStyle(fontSize: timeSize, color: color, height: timeHeight),
@@ -138,13 +158,17 @@ class MessageBubble extends StatelessWidget {
               Icon(
                 switch (message.status) {
                   MessageStatus.sending => Icons.schedule,
-                  MessageStatus.delivered => Icons.done_all,
+                  MessageStatus.delivered || MessageStatus.read => Icons.done_all,
                   MessageStatus.unconfirmed => Icons.help_outline,
                   _ => Icons.done,
                 },
                 semanticLabel: message.deliveryStatusLabel,
                 size: statusSize,
-                color: color,
+                color: message.status == MessageStatus.read
+                    ? (TelegramColors.isDark
+                        ? const Color(0xFF64D2FF)
+                        : const Color(0xFF007AFF))
+                    : color,
               ),
             ],
           ],
@@ -259,9 +283,12 @@ class MessageBubble extends StatelessWidget {
       timeHeight: 1.0,
     );
 
-    final metaWidth =
-        (timeWithSeconds ? 76.0 : 58.0) + (showStatus ? 18.0 : 0.0) + 26.0;
-    final hasUrls = _urlRegex.hasMatch(message.body);
+    final metaWidth = (timeWithSeconds ? 76.0 : 58.0) +
+        (showStatus ? 18.0 : 0.0) +
+        (message.isEdited ? 38.0 : 0.0) +
+        26.0;
+    final hasRich = !message.recalled && hasRichFormatting(message.body);
+    final hasCodeFence = !message.recalled && message.body.contains('```');
     final bodyStyle = TextStyle(
       fontSize: TelegramMetrics.fontBody,
       height: 1.32,
@@ -304,39 +331,75 @@ class MessageBubble extends StatelessWidget {
                 ],
               ),
             ),
-          if (message.attachmentName != null) _buildAttachment(context, fg),
-          if (message.body.isNotEmpty)
-            BubbleTextLayout(
-              text: message.body,
-              style: bodyStyle,
-              metadata: metaWidget,
-              metadataWidth: metaWidth,
-              textWidget: (highlightQuery != null &&
-                      highlightQuery!.trim().isNotEmpty)
-                  ? Text.rich(
-                      TextSpan(
-                        children: buildHighlightSpans(
-                          text: message.body,
-                          query: highlightQuery!,
-                          baseStyle: bodyStyle,
-                          highlightBg: TelegramColors.isDark
-                              ? const Color(0x88FFD54F)
-                              : const Color(0x99FFEB3B),
-                          highlightFg: fg,
-                        ),
-                      ),
-                      textWidthBasis: TextWidthBasis.longestLine,
-                    )
-                  : hasUrls
-                      ? _buildRichText(context, bodyStyle)
-                      : Text(
-                          message.body,
-                          style: bodyStyle,
-                          textWidthBasis: TextWidthBasis.longestLine,
-                        ),
+          if (message.recalled)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  Icons.block_rounded,
+                  size: 14,
+                  color: fg.withValues(alpha: 0.65),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  '此消息已撤回',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontStyle: FontStyle.italic,
+                    color: fg.withValues(alpha: 0.7),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                metaWidget,
+              ],
             )
-          else
-            Align(alignment: Alignment.centerRight, child: metaWidget),
+          else ...<Widget>[
+            if (message.hasReply) _buildReplyQuote(fg),
+            if (message.attachmentName != null) _buildAttachment(context, fg),
+            if (message.body.isNotEmpty)
+              hasCodeFence &&
+                      (highlightQuery == null || highlightQuery!.trim().isEmpty)
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        _buildRichText(context, bodyStyle),
+                        const SizedBox(height: 4),
+                        Align(alignment: Alignment.centerRight, child: metaWidget),
+                      ],
+                    )
+                  : BubbleTextLayout(
+                      text: message.body,
+                      style: bodyStyle,
+                      metadata: metaWidget,
+                      metadataWidth: metaWidth,
+                      textWidget: (highlightQuery != null &&
+                              highlightQuery!.trim().isNotEmpty)
+                          ? Text.rich(
+                              TextSpan(
+                                children: buildHighlightSpans(
+                                  text: message.body,
+                                  query: highlightQuery!,
+                                  baseStyle: bodyStyle,
+                                  highlightBg: TelegramColors.isDark
+                                      ? const Color(0x88FFD54F)
+                                      : const Color(0x99FFEB3B),
+                                  highlightFg: fg,
+                                ),
+                              ),
+                              textWidthBasis: TextWidthBasis.longestLine,
+                            )
+                          : hasRich
+                              ? _buildRichText(context, bodyStyle)
+                              : Text(
+                                  message.body,
+                                  style: bodyStyle,
+                                  textWidthBasis: TextWidthBasis.longestLine,
+                                ),
+                    )
+            else
+              Align(alignment: Alignment.centerRight, child: metaWidget),
+          ],
           if (onLongPress == null &&
               message.error != null &&
               message.error!.isNotEmpty)
@@ -402,14 +465,17 @@ class MessageBubble extends StatelessWidget {
       duration: const Duration(milliseconds: 280),
       curve: Curves.easeOutCubic,
       decoration: BoxDecoration(
-        color: highlighted
+        color: selected
             ? TelegramColors.accent
-                .withValues(alpha: TelegramColors.isDark ? 0.24 : 0.16)
-            : Colors.transparent,
+                .withValues(alpha: TelegramColors.isDark ? 0.22 : 0.14)
+            : highlighted
+                ? TelegramColors.accent
+                    .withValues(alpha: TelegramColors.isDark ? 0.24 : 0.16)
+                : Colors.transparent,
         borderRadius: BorderRadius.circular(14),
       ),
       padding: EdgeInsets.only(
-        left: outgoing ? 44 : 6,
+        left: selectionMode ? 8 : (outgoing ? 44 : 6),
         right: outgoing ? 6 : 44,
         top: isFirst ? 3 : 0.5,
         bottom: isLast ? 3 : 0.5,
@@ -419,6 +485,19 @@ class MessageBubble extends StatelessWidget {
             outgoing ? MainAxisAlignment.end : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: <Widget>[
+          if (selectionMode)
+            Padding(
+              padding: const EdgeInsets.only(right: 8, bottom: 8),
+              child: Icon(
+                selected
+                    ? Icons.check_circle_rounded
+                    : Icons.radio_button_unchecked_rounded,
+                size: 22,
+                color: selected
+                    ? TelegramColors.accent
+                    : TelegramColors.textMuted,
+              ),
+            ),
           if (showSender && !outgoing)
             SizedBox(
               width: 38,
@@ -434,8 +513,73 @@ class MessageBubble extends StatelessWidget {
                     )
                   : const SizedBox.shrink(),
             ),
-          Flexible(child: bubble),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: outgoing
+                  ? CrossAxisAlignment.end
+                  : CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                bubble,
+                if (message.hasReactions && onToggleReaction != null)
+                  MessageReactionChips(
+                    reactions: message.reactions,
+                    myPubkey: myPubkey,
+                    outgoing: outgoing,
+                    onToggle: onToggleReaction!,
+                  ),
+              ],
+            ),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildReplyQuote(Color fg) {
+    final sender = (message.replyToSender ?? '').trim();
+    final snippet = (message.replyToSnippet ?? '').trim();
+    final accent = message.outgoing
+        ? (TelegramColors.isDark ? Colors.white : TelegramColors.accent)
+        : TelegramColors.accent;
+    return GestureDetector(
+      onTap: message.replyToId == null || onTapReply == null
+          ? null
+          : () => onTapReply!(message.replyToId!),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: TelegramColors.isDark ? 0.16 : 0.10),
+          borderRadius: BorderRadius.circular(7),
+          border: Border(left: BorderSide(color: accent, width: 2.5)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(
+              sender.isEmpty ? '回复消息' : sender,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: accent,
+              ),
+            ),
+            if (snippet.isNotEmpty)
+              Text(
+                snippet,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: fg.withValues(alpha: 0.78),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -499,7 +643,7 @@ class MessageBubble extends StatelessWidget {
                 right: 8,
                 bottom: 6,
                 child: Text(
-                  '$name (${_fmtBytes(message.attachmentSize)})',
+                  '$name (${formatByteSize(message.attachmentSize)})',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: Colors.white70, fontSize: 11.5),
@@ -542,7 +686,7 @@ class MessageBubble extends StatelessWidget {
             const SizedBox(width: 6),
             Flexible(
               child: Text(
-                '$name (${_fmtBytes(message.attachmentSize)})',
+                '$name (${formatByteSize(message.attachmentSize)})',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 13.5, color: fg),
@@ -554,15 +698,15 @@ class MessageBubble extends StatelessWidget {
     );
   }
 
-  Widget _buildRichText(BuildContext context, TextStyle style) {
-    return _LinkifiedText(
-      text: message.body,
-      style: style,
-      linkColor: message.outgoing
-          ? TelegramColors.bubbleLinkOut
-          : TelegramColors.bubbleLinkIn,
-    );
-  }
+  Widget _buildRichText(BuildContext context, TextStyle style) =>
+      RichMessageText(
+        text: message.body,
+        style: style,
+        outgoing: message.outgoing,
+        linkColor: message.outgoing
+            ? TelegramColors.bubbleLinkOut
+            : TelegramColors.bubbleLinkIn,
+      );
 
   static String _fmtTime(int unixSecs, {bool withSeconds = false}) {
     if (unixSecs <= 0) return '';
@@ -572,76 +716,5 @@ class MessageBubble extends StatelessWidget {
     if (!withSeconds) return '$hh:$mm';
     final ss = dt.second.toString().padLeft(2, '0');
     return '$hh:$mm:$ss';
-  }
-
-  static String _fmtBytes(int bytes) {
-    if (bytes < 1024) return '${bytes}B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
-  }
-}
-
-class _LinkifiedText extends StatefulWidget {
-  const _LinkifiedText({
-    required this.text,
-    required this.style,
-    required this.linkColor,
-  });
-
-  final String text;
-  final TextStyle style;
-  final Color linkColor;
-
-  @override
-  State<_LinkifiedText> createState() => _LinkifiedTextState();
-}
-
-class _LinkifiedTextState extends State<_LinkifiedText> {
-  final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
-
-  void _clearRecognizers() {
-    for (final r in _recognizers) {
-      r.dispose();
-    }
-    _recognizers.clear();
-  }
-
-  @override
-  void dispose() {
-    _clearRecognizers();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    _clearRecognizers();
-    final text = widget.text;
-    final matches = MessageBubble._urlRegex.allMatches(text).toList();
-    final spans = <InlineSpan>[];
-    var cursor = 0;
-    for (final m in matches) {
-      if (m.start > cursor) {
-        spans.add(TextSpan(text: text.substring(cursor, m.start)));
-      }
-      final url = m.group(0)!;
-      final rec = TapGestureRecognizer()
-        ..onTap = () => openExternalUrl(context, url);
-      _recognizers.add(rec);
-      spans.add(
-        TextSpan(
-          text: url,
-          style: TextStyle(
-            color: widget.linkColor,
-            decoration: TextDecoration.underline,
-          ),
-          recognizer: rec,
-        ),
-      );
-      cursor = m.end;
-    }
-    if (cursor < text.length) {
-      spans.add(TextSpan(text: text.substring(cursor)));
-    }
-    return Text.rich(TextSpan(style: widget.style, children: spans));
   }
 }

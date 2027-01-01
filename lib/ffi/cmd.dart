@@ -4,6 +4,8 @@ abstract final class Cmd {
   static const createBot = 'create_bot';
   static const saveBot = 'save_bot';
   static const deleteBot = 'delete_bot';
+  static const setBotAvatar = 'set_bot_avatar';
+  static const clearBotAvatar = 'clear_bot_avatar';
   static const exportBotNsec = 'export_bot_nsec';
   static const resetBots = 'reset_bots';
   static const botReply = 'bot_reply';
@@ -44,6 +46,17 @@ abstract final class Cmd {
   static const searchMessages = 'search_messages';
   static const markRead = 'mark_read';
   static const sendMessage = 'send_message';
+  static const editMessage = 'edit_message';
+  static const recallMessage = 'recall_message';
+  static const reactMessage = 'react_message';
+  static const deleteMessages = 'delete_messages';
+  static const clearConversation = 'clear_conversation';
+  static const forwardMessages = 'forward_messages';
+  static const setConversationFlags = 'set_conversation_flags';
+  static const sendTyping = 'send_typing';
+  static const getReadReceiptsEnabled = 'get_read_receipts_enabled';
+  static const setReadReceiptsEnabled = 'set_read_receipts_enabled';
+  static const listConversationMedia = 'list_conversation_media';
   static const retryMessage = 'retry_message';
   static const getDraft = 'get_draft';
   static const setDraft = 'set_draft';

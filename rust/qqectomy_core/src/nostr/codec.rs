@@ -56,6 +56,17 @@ pub struct DecryptedNostrMessage {
     pub created_at: i64,
     /// 发送方是否通过 `["echo-bot", "1"]` 标记为独立 Bot 消息（硬防环核心依据）。
     pub is_bot: bool,
+    pub reply_to_id: Option<String>,
+    pub reply_to_sender: Option<String>,
+    pub reply_to_snippet: Option<String>,
+}
+
+/// 可选回复引用元数据（经 NIP-17 Rumor 标签向后兼容传输）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReplyTags<'a> {
+    pub id: Option<&'a str>,
+    pub sender: Option<&'a str>,
+    pub snippet: Option<&'a str>,
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -193,6 +204,33 @@ pub(crate) fn build_nip17_gift_wraps_with_bot_tag(
     created_at: i64,
     is_bot: bool,
 ) -> Result<(String, Vec<NostrEvent>), NostrError> {
+    build_nip17_gift_wraps_full(
+        sender,
+        recipients_hex,
+        content,
+        group_id,
+        group_title,
+        message_id,
+        include_self,
+        created_at,
+        is_bot,
+        ReplyTags::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_nip17_gift_wraps_full(
+    sender: &EchoKeyPair,
+    recipients_hex: &[String],
+    content: &str,
+    group_id: Option<&str>,
+    group_title: Option<&str>,
+    message_id: Option<&str>,
+    include_self: bool,
+    created_at: i64,
+    is_bot: bool,
+    reply: ReplyTags<'_>,
+) -> Result<(String, Vec<NostrEvent>), NostrError> {
     let now = now_unix_secs();
     let mut tags: Vec<Vec<String>> = recipients_hex
         .iter()
@@ -209,6 +247,15 @@ pub(crate) fn build_nip17_gift_wraps_with_bot_tag(
     }
     if is_bot {
         tags.push(vec!["echo-bot".to_string(), "1".to_string()]);
+    }
+    if let Some(rid) = reply.id.filter(|s| !s.is_empty()) {
+        tags.push(vec!["echo-reply".to_string(), rid.to_string()]);
+        if let Some(rs) = reply.sender.filter(|s| !s.is_empty()) {
+            tags.push(vec!["echo-reply-sender".to_string(), rs.to_string()]);
+        }
+        if let Some(rt) = reply.snippet.filter(|s| !s.is_empty()) {
+            tags.push(vec!["echo-reply-text".to_string(), rt.to_string()]);
+        }
     }
     let sender_pk = sender.pubkey_hex();
     let rumor_id_bytes = compute_event_id(&sender_pk, created_at, 14, &tags, content)?;
@@ -310,6 +357,9 @@ pub fn unwrap_nip17_gift_wrap(
     let mut group_title = None;
     let mut message_id = None;
     let mut is_bot = false;
+    let mut reply_to_id = None;
+    let mut reply_to_sender = None;
+    let mut reply_to_snippet = None;
     for tag in &rumor.tags {
         if tag.len() >= 2 {
             match tag[0].as_str() {
@@ -321,6 +371,15 @@ pub fn unwrap_nip17_gift_wrap(
                     if tag[1] == "1" {
                         is_bot = true;
                     }
+                }
+                "echo-reply" if !tag[1].is_empty() => {
+                    reply_to_id = Some(tag[1].chars().take(128).collect());
+                }
+                "echo-reply-sender" if !tag[1].is_empty() => {
+                    reply_to_sender = Some(tag[1].chars().take(64).collect());
+                }
+                "echo-reply-text" if !tag[1].is_empty() => {
+                    reply_to_snippet = Some(tag[1].chars().take(120).collect());
                 }
                 _ => {}
             }
@@ -337,5 +396,8 @@ pub fn unwrap_nip17_gift_wrap(
         content: rumor.content,
         created_at: rumor.created_at,
         is_bot,
+        reply_to_id,
+        reply_to_sender,
+        reply_to_snippet,
     })
 }

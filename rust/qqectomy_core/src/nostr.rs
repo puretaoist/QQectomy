@@ -10,7 +10,10 @@ mod tests;
 
 pub use self::batches::{PublishError, RelayFailure, RelayFailureKind};
 use self::batches::{aggregate_failures, classify_sdk_send_error, clean_relay_reason, Completion};
-pub(crate) use self::codec::{build_nip17_gift_wraps_at, build_nip17_gift_wraps_with_bot_tag};
+pub(crate) use self::codec::{
+    build_nip17_gift_wraps_at, build_nip17_gift_wraps_full, build_nip17_gift_wraps_with_bot_tag,
+    ReplyTags,
+};
 pub use self::codec::{
     build_nip17_gift_wraps, build_nip17_gift_wraps_ext, compute_event_id, now_unix_secs,
     sign_event, unwrap_nip17_gift_wrap, verify_event, DecryptedNostrMessage, NostrError,

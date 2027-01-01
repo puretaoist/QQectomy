@@ -1,9 +1,9 @@
 use super::*;
 
-const CONV_COLS: &str = "id, kind, title, peer_pubkey, peer_email, members_json, \
+pub(super) const CONV_COLS: &str = "id, kind, title, peer_pubkey, peer_email, members_json, \
     last_message, last_time, unread_count, preferred_route, \
     request_state, group_owner, group_version, left_or_removed, muted, \
-    avatar_sha256";
+    avatar_sha256, pinned, archived, unread_mentions";
 
 impl Storage {
     /// 事务合并重复会话（例如旧 `mail:<email>` 与新绑定 `dm:<pubkey>` 合并，不丢消息/线程/未读）。
@@ -79,7 +79,7 @@ impl Storage {
         self.conn.execute(
             &format!(
                 "INSERT INTO conversations({CONV_COLS}) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(id) DO UPDATE SET
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
                     peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
@@ -120,6 +120,9 @@ impl Storage {
                 if c.left_or_removed { 1 } else { 0 },
                 if c.muted { 1 } else { 0 },
                 c.avatar_sha256,
+                if c.pinned { 1 } else { 0 },
+                if c.archived { 1 } else { 0 },
+                c.unread_mentions,
             ],
         )?;
         Ok(())
@@ -145,7 +148,7 @@ impl Storage {
             "SELECT {CONV_COLS}
              FROM conversations
              WHERE request_state != 'rejected'
-             ORDER BY last_time DESC, id ASC"
+             ORDER BY archived ASC, pinned DESC, last_time DESC, id ASC"
         ))?;
         let rows = stmt.query_map([], row_to_conversation)?;
         let mut out = Vec::new();
@@ -173,6 +176,7 @@ impl Storage {
         self.conn.execute(
             "UPDATE conversations
              SET unread_count = 0,
+                 unread_mentions = 0,
                  read_seq = MAX(read_seq, COALESCE((SELECT MAX(rowid) FROM messages WHERE conversation_id = ?1), 0))
              WHERE id = ?1",
             params![id],
@@ -237,14 +241,22 @@ impl Storage {
         Ok(())
     }
 
-    fn recount_unread(&self, conversation_id: &str) -> Result<(), StorageError> {
+    pub(super) fn recount_unread(&self, conversation_id: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE conversations
              SET unread_count = (
                  SELECT COUNT(*) FROM messages
                  WHERE conversation_id = ?1 AND outgoing = 0
                    AND rowid > read_seq
-             )
+             ),
+             unread_mentions = CASE
+                 WHEN (
+                     SELECT COUNT(*) FROM messages
+                     WHERE conversation_id = ?1 AND outgoing = 0
+                       AND rowid > read_seq
+                 ) = 0 THEN 0
+                 ELSE unread_mentions
+             END
              WHERE id = ?1",
             params![conversation_id],
         )?;
@@ -296,7 +308,7 @@ fn str_to_route(s: &str) -> RoutePreference {
     }
 }
 
-fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+pub(super) fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     let kind_s: String = r.get(1)?;
     let members_raw: String = r.get(5)?;
     let route_s: String = r.get(9)?;
@@ -322,5 +334,8 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> 
         muted: r.get::<_, i64>(14)? != 0,
         avatar_sha256: r.get(15)?,
         avatar_path: None,
+        pinned: r.get::<_, i64>(16).unwrap_or(0) != 0,
+        archived: r.get::<_, i64>(17).unwrap_or(0) != 0,
+        unread_mentions: r.get::<_, i64>(18).unwrap_or(0),
     })
 }

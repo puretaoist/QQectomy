@@ -14,6 +14,7 @@ use thiserror::Error;
 mod contacts;
 mod conversations;
 mod email_threads;
+mod interactions;
 mod kv_relays;
 mod media;
 mod messages;
@@ -267,6 +268,12 @@ impl Storage {
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
         self.ensure_column("messages", "fallback_reason", "TEXT")?;
+        self.ensure_column("messages", "reply_to_id", "TEXT")?;
+        self.ensure_column("messages", "reply_to_sender", "TEXT")?;
+        self.ensure_column("messages", "reply_to_snippet", "TEXT")?;
+        self.ensure_column("messages", "edited_at", "INTEGER")?;
+        self.ensure_column("messages", "recalled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "reactions_json", "TEXT NOT NULL DEFAULT '{}'")?;
         self.ensure_column("messages", "bot_source_id", "TEXT")?;
         // 旧库的 bot_source_id 继续作为唯一回复索引；通道限制单独存储。
         self.ensure_column("messages", "no_email", "INTEGER")?;
@@ -308,6 +315,9 @@ impl Storage {
         )?;
         self.ensure_column("conversations", "muted", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "avatar_sha256", "TEXT")?;
+        self.ensure_column("conversations", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("conversations", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("conversations", "unread_mentions", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "read_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "read_id", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("conversations", "read_seq", "INTEGER NOT NULL DEFAULT 0")?;
@@ -511,6 +521,7 @@ mod tests {
                 attachment_size: bytes.len() as i64,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             })
             .unwrap();
         storage
@@ -556,6 +567,9 @@ mod tests {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         };
         s.upsert_conversation(&conv).unwrap();
 
@@ -576,6 +590,7 @@ mod tests {
                 attachment_size: 0,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             };
             assert!(s.insert_message(&m).unwrap());
             // 重复写入幂等去重
@@ -623,6 +638,7 @@ mod tests {
             attachment_size: 128,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         };
         assert!(s.insert_message(&file_msg).unwrap());
         let file_hits = s.search_messages("季度 pdf", Some(&conv.id), 10).unwrap();
@@ -658,6 +674,7 @@ mod tests {
             attachment_size: 0,
             error: None,
             fallback_reason: Some("P2P 降级测试".to_string()),
+            ..Message::default()
         };
         assert!(s.insert_message(&p2p_msg).unwrap());
         let dup_email = Message {
@@ -695,6 +712,9 @@ mod tests {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         })
         .unwrap();
         for i in 0..121 {
@@ -714,6 +734,7 @@ mod tests {
                 attachment_size: 0,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             };
             assert!(s.insert_message(&msg).unwrap());
         }
@@ -761,6 +782,7 @@ mod tests {
             attachment_size: 0,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         };
         assert!(s.insert_message(&late).unwrap());
         assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
@@ -808,6 +830,9 @@ mod tests {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         })
         .unwrap();
         let bytes = b"verified attachment bytes".to_vec();
@@ -830,6 +855,7 @@ mod tests {
             attachment_size: bytes.len() as i64,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         };
         assert!(s.insert_message(&placeholder).unwrap());
         let saved = s.store_media_blob("a.bin", &bytes, 11).unwrap();
@@ -897,6 +923,9 @@ mod tests {
             muted: false,
             avatar_sha256: None,
             avatar_path: None,
+            pinned: false,
+            archived: false,
+            unread_mentions: 0,
         })
         .unwrap();
         let payload = b"late manifest payload".to_vec();
@@ -919,6 +948,7 @@ mod tests {
             attachment_size: payload.len() as i64,
             error: None,
             fallback_reason: None,
+            ..Message::default()
         })
         .unwrap();
         assert_eq!(s.get_conversation(&cid).unwrap().unwrap().unread_count, 1);
@@ -1021,6 +1051,7 @@ mod tests {
             attachment_size: 0,
             error: Some("部分接收者的中继投递未确认：中继拒收 — blocked: spam".to_string()),
             fallback_reason: None,
+            ..Message::default()
         };
         s.conn
             .execute(
@@ -1139,6 +1170,7 @@ mod tests {
                 attachment_size: 4096,
                 error: None,
                 fallback_reason: None,
+                ..Message::default()
             })
             .unwrap();
         }
