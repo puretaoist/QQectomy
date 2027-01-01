@@ -206,8 +206,22 @@ pub struct AvatarMeta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePacket {
+    pub id: String,
+    pub roster: String,
+    pub group: Option<String>,
+    pub action: String,
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SocialControl {
+    Voice {
+        packet: VoicePacket,
+    },
     FriendInvite {
         display_name: String,
         email_claim: Option<String>,
@@ -542,10 +556,27 @@ fn sign_group_ctrl(
     };
     Ok(match disbanded {
         None => SocialControl::GroupInvite {
-            group_id, title, owner_pubkey, members, version, avatar, avatar_data_b64, ts, sig_hex,
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            avatar,
+            avatar_data_b64,
+            ts,
+            sig_hex,
         },
         Some(disbanded) => SocialControl::GroupUpdate {
-            group_id, title, owner_pubkey, members, version, disbanded, avatar, avatar_data_b64, ts, sig_hex,
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            disbanded,
+            avatar,
+            avatar_data_b64,
+            ts,
+            sig_hex,
         },
     })
 }
@@ -577,8 +608,17 @@ pub fn sign_group_invite_with_avatar(
     ts: i64,
 ) -> Result<SocialControl, String> {
     sign_group_ctrl(
-        owner, group_id, title, members, version, None,
-        avatar_sha256, avatar_mime, avatar_size, avatar_data_b64, ts,
+        owner,
+        group_id,
+        title,
+        members,
+        version,
+        None,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        ts,
     )
 }
 
@@ -611,8 +651,17 @@ pub fn sign_group_update_with_avatar(
     ts: i64,
 ) -> Result<SocialControl, String> {
     sign_group_ctrl(
-        owner, group_id, title, members, version, Some(disbanded),
-        avatar_sha256, avatar_mime, avatar_size, avatar_data_b64, ts,
+        owner,
+        group_id,
+        title,
+        members,
+        version,
+        Some(disbanded),
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        ts,
     )
 }
 
@@ -672,11 +721,7 @@ pub fn verify_group_state_sig_with_avatar(
 }
 
 /// 校验签名群状态本身是否满足统一不变式，防止恶意群主或伪造消息写入异常成员表。
-pub fn valid_group_state_members(
-    owner_pubkey: &str,
-    members: &[String],
-    disbanded: bool,
-) -> bool {
+pub fn valid_group_state_members(owner_pubkey: &str, members: &[String], disbanded: bool) -> bool {
     if disbanded {
         return members.is_empty();
     }
@@ -856,7 +901,11 @@ mod tests {
             &[owner_pk.clone(), peer.clone()],
             false
         ));
-        assert!(!valid_group_state_members(&owner_pk, &[peer.clone()], false));
+        assert!(!valid_group_state_members(
+            &owner_pk,
+            &[peer.clone()],
+            false
+        ));
         assert!(!valid_group_state_members(
             &owner_pk,
             &[owner_pk.clone(), owner_pk.clone()],
@@ -957,11 +1006,12 @@ mod tests {
             SocialControl::ProfileUpdate {
                 version,
                 display_name,
-                avatar: AvatarMeta {
-                    sha256: avatar_sha256,
-                    mime: avatar_mime,
-                    size: avatar_size,
-                },
+                avatar:
+                    AvatarMeta {
+                        sha256: avatar_sha256,
+                        mime: avatar_mime,
+                        size: avatar_size,
+                    },
                 avatar_data_b64,
                 is_bot: _,
                 ts,

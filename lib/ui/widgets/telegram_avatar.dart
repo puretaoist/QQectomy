@@ -23,6 +23,18 @@ Color _avatarColorFor(String name) {
   return palette[hash % palette.length];
 }
 
+class AvatarRepairScope extends InheritedWidget {
+  const AvatarRepairScope({
+    super.key,
+    required this.onRepair,
+    required super.child,
+  });
+  final VoidCallback onRepair;
+
+  @override
+  bool updateShouldNotify(AvatarRepairScope oldWidget) => false;
+}
+
 class TelegramAvatar extends StatelessWidget {
   const TelegramAvatar({
     super.key,
@@ -85,7 +97,17 @@ class TelegramAvatar extends StatelessWidget {
         cacheHeight: cacheExtent,
         frameBuilder: (_, child, frame, wasSynchronouslyLoaded) =>
             frame == null && !wasSynchronouslyLoaded ? box : child,
-        errorBuilder: (_, _, _) => box,
+        errorBuilder: (ctx, _, _) {
+          final repair = ctx
+              .getInheritedWidgetOfExactType<AvatarRepairScope>()
+              ?.onRepair;
+          if (repair != null) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted) repair();
+            });
+          }
+          return box;
+        },
       );
     }
     return radius >= size / 2

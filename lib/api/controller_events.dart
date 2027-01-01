@@ -208,9 +208,17 @@ mixin _EchoEvents on _EchoAccounts {
                   _transfers.remove(prog.transferId);
                 }
                 dirty = true;
+              case 'voice_signal':
+                if (!appLocked && ev['account'] == identity?.pubkeyHex) {
+                  _voiceSignals.add(ev);
+                }
               case 'bot_request':
                 if (!appLocked) {
                   _botRequests.add(EchoBotRequest.fromJson(ev));
+                }
+              case 'bot_reply_result':
+                if (ev['account'] == identity?.pubkeyHex) {
+                  _botReplyResults.add(ev);
                 }
               case 'peer_typing':
                 final cid = (ev['conversation_id'] ?? '').toString();

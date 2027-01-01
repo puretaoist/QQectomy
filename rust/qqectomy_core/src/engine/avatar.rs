@@ -638,24 +638,7 @@ impl EchoEngine {
         let Some(sha) = sha256.filter(|sha| valid_avatar_sha256(sha)) else {
             return;
         };
-        let own_refs = storage
-            .get_meta("avatar_sha256")
-            .ok()
-            .flatten()
-            .is_some_and(|own| own == sha);
-        let contact_refs = storage
-            .list_contacts()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|c| c.trust_state == "mutual" && c.avatar_sha256.as_deref() == Some(sha));
-        let group_refs = storage
-            .has_active_group_avatar(sha, exclude_conversation_id)
-            .unwrap_or(true);
-        let sticker_refs = storage.sticker_exists(sha);
-        if !own_refs && !contact_refs && !group_refs && !sticker_refs {
-            let _ = storage.set_media_pinned(sha, false, now);
-            let _ = storage.prune_media_to_quota();
-        }
+        let _ = storage.release_media_pin(sha, exclude_conversation_id, now);
     }
 
     /// 仅向双向联系人或同群成员返回请求方已知哈希对应的当前头像，避免枚举和放大滥用。

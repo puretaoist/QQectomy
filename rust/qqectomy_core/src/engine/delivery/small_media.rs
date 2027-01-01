@@ -74,7 +74,7 @@ pub(in crate::engine) async fn fulfill_media_fetch(
         let Some(msg) = st.message_by_id(&message_id).ok().flatten() else {
             return;
         };
-        if !msg.outgoing {
+        if !msg.outgoing || msg.recalled {
             return;
         }
         // 鉴权：仅允许原消息私聊对象或有效同群成员拉取该消息附件
@@ -181,7 +181,12 @@ pub(in crate::engine) async fn fulfill_media_fetch(
                     descriptor: desc.clone(),
                 };
                 if node
-                    .send_file(requester_pk.clone(), offer, cas_path, Duration::from_secs(6))
+                    .send_file(
+                        requester_pk.clone(),
+                        offer,
+                        cas_path,
+                        Duration::from_secs(6),
+                    )
                     .await
                     .is_ok()
                 {

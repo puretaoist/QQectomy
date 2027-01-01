@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+mod bot_requests;
 mod contacts;
 mod conversations;
 mod email_threads;
@@ -135,6 +136,13 @@ impl Storage {
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS bot_invocations (
+                source TEXT PRIMARY KEY,
+                bot TEXT NOT NULL,
+                started INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bot_invocations ON bot_invocations(bot, started);
 
             CREATE TABLE IF NOT EXISTS contacts (
                 id TEXT PRIMARY KEY,
@@ -317,7 +325,11 @@ impl Storage {
         self.ensure_column("conversations", "avatar_sha256", "TEXT")?;
         self.ensure_column("conversations", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "archived", "INTEGER NOT NULL DEFAULT 0")?;
-        self.ensure_column("conversations", "unread_mentions", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column(
+            "conversations",
+            "unread_mentions",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         self.ensure_column("conversations", "read_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "read_id", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("conversations", "read_seq", "INTEGER NOT NULL DEFAULT 0")?;
@@ -342,6 +354,7 @@ impl Storage {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         self.ensure_column("media_blobs", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        self.init_media_references()?;
         self.clear_missing_attachment_paths()?;
         Ok(())
     }
@@ -895,6 +908,19 @@ mod tests {
             .is_none());
         let repaired = s.store_media_blob("a.bin", &bytes, 12).unwrap();
         assert_eq!(fs::read(&repaired).unwrap(), bytes);
+        assert!(s.complete_from_manifest("msg:one").unwrap().is_some());
+        s.clear_media_cache().unwrap();
+        assert!(!repaired.exists());
+        s.schedule_media_ref("msg:one", 13).unwrap();
+        let queued = s.pending_media_fetches("me", 14).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].2, sha);
+        s.conn
+            .execute("UPDATE messages SET recalled=1 WHERE id='msg:one'", [])
+            .unwrap();
+        assert!(s.pending_media_fetches("me", 15).unwrap().is_empty());
+        s.store_media_blob("a.bin", &bytes, 16).unwrap();
+        assert!(s.complete_from_manifest("msg:one").unwrap().is_none());
         drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1117,14 +1143,20 @@ mod tests {
             status: MessageStatus::Sending,
             ..msg
         };
-        let peers = vec!["peer".to_owned()];
+        let peers = vec!["peer".to_owned(), "second".to_owned()];
         let mail = vec!["other@example.org".to_owned()];
         assert!(s.insert_group_message(&group, &peers, &mail).unwrap());
         assert!(!s
             .insert_group_message(&group, &["new".into()], &[])
             .unwrap());
-        assert_eq!(s.pending_recipients(&group.id).unwrap().len(), 2);
-        s.accept_recipient_channel(&group.id, false).unwrap();
+        assert_eq!(s.pending_recipients(&group.id).unwrap().len(), 3);
+        s.accept_recipient(&group.id, "peer").unwrap();
+        s.accept_recipient(&group.id, "peer").unwrap();
+        let pending = s.pending_recipients(&group.id).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.contains(&peers[1]));
+        assert!(pending.contains(&mail[0]));
+        s.accept_recipient(&group.id, "second").unwrap();
         assert_eq!(s.pending_recipients(&group.id).unwrap(), mail);
         s.update_message_status(
             &group.id,
@@ -1135,7 +1167,7 @@ mod tests {
         )
         .unwrap();
         assert!(s.claim_due_outbox(i64::MAX, 4).unwrap().is_empty());
-        s.accept_recipient_channel(&group.id, true).unwrap();
+        s.accept_recipient(&group.id, &mail[0]).unwrap();
         assert!(s.pending_recipients(&group.id).unwrap().is_empty());
         drop(s);
         let _ = fs::remove_dir_all(&dir);

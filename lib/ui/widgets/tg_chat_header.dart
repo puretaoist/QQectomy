@@ -30,6 +30,7 @@ class TgChatHeader extends StatelessWidget {
     this.onBack,
     this.onSelectRoute,
     this.onStartSearch,
+    this.onVoice,
     this.onExitSearch,
     this.onShowInfo,
     this.searching = false,
@@ -56,6 +57,7 @@ class TgChatHeader extends StatelessWidget {
   final VoidCallback? onBack;
   final ValueChanged<RoutePreference>? onSelectRoute;
   final VoidCallback? onStartSearch;
+  final VoidCallback? onVoice;
   final VoidCallback? onExitSearch;
   final VoidCallback? onShowInfo;
   final bool searching;
@@ -366,6 +368,12 @@ class TgChatHeader extends StatelessWidget {
                                     size: 22,
                                   ),
                                   itemBuilder: (_) => <TgPopupMenuItem>[
+                                    if (onVoice != null)
+                                      TgPopupMenuItem(
+                                        icon: Icons.call_outlined,
+                                        label: '语音通话',
+                                        onTap: onVoice!,
+                                      ),
                                     if (onStartSearch != null)
                                       TgPopupMenuItem(
                                         icon: Icons.search_rounded,

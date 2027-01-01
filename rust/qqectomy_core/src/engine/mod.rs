@@ -36,9 +36,9 @@ mod delivery;
 mod groups;
 mod inbound;
 mod interactions;
-mod mentions;
 mod mail_inbox;
 mod media;
+pub(crate) mod mentions;
 mod messages;
 mod network;
 mod outbox;
@@ -48,6 +48,7 @@ mod social_inbox;
 mod stickers;
 #[cfg(test)]
 mod tests;
+mod voice;
 
 pub use routing::{classify_content_kind, decide_transport, plan_route, RoutePlan};
 
@@ -71,6 +72,7 @@ pub struct EchoEngine {
     keys: Arc<Mutex<EchoKeyPair>>,
     secrets: Arc<Mutex<AccountSecrets>>,
     hosted_bots: Arc<Mutex<ai::HostedBotsState>>,
+    voice: Arc<Mutex<voice::Calls>>,
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
@@ -271,6 +273,7 @@ impl EchoEngine {
             keys,
             secrets,
             hosted_bots: Arc::new(Mutex::new(ai::HostedBotsState::default())),
+            voice: Arc::default(),
             events,
             nostr_pool,
             p2p_node,
@@ -339,6 +342,7 @@ impl EchoEngine {
             *self.keys.guard() = new_kp.clone();
             *self.secrets.guard() = new_sec;
             *self.active_account_dir.guard() = target_dir.clone();
+            *self.voice.guard() = voice::Calls::default();
         }
 
         {
@@ -420,10 +424,12 @@ impl EchoEngine {
             let target_len = if has_overflow { 511 } else { 510 };
             while q.len() > target_len {
                 // 尽量保留 AccountSwitched 等状态切换锚点
-                if let Some(pos) = q
-                    .iter()
-                    .position(|e| !matches!(e, CoreEvent::AccountSwitched { .. } | CoreEvent::QueueOverflow))
-                {
+                if let Some(pos) = q.iter().position(|e| {
+                    !matches!(
+                        e,
+                        CoreEvent::AccountSwitched { .. } | CoreEvent::QueueOverflow
+                    )
+                }) {
                     q.remove(pos);
                 } else {
                     q.pop_front();

@@ -14,6 +14,9 @@ import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../../api/lottie_catalog.dart';
 import '../../api/mentions.dart';
+import '../../api/mention_document.dart';
+import '../../features/voice/voice_bar.dart';
+import '../../features/voice/voice_session.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
@@ -79,6 +82,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   final Set<String> _selectedIds = <String>{};
   String? _mentionQuery;
   int _mentionStart = -1;
+  final _mentions = MentionDocument();
   DateTime? _lastTypingSentAt;
   Timer? _voiceTimer;
   String _recordingElapsed = '';
@@ -129,6 +133,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     WidgetsBinding.instance.addObserver(this);
     _measureComposer();
     _input.addListener(() {
+      _mentions.update(_input.text);
       final nonEmpty = _input.text.trim().isNotEmpty;
       if (nonEmpty != _hasText) {
         setState(() => _hasText = nonEmpty);
@@ -185,8 +190,8 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
     if (draft.isNotEmpty) {
       _restoringDraft = true;
-      _input.text = draft;
-      _input.selection = TextSelection.collapsed(offset: draft.length);
+      _input.text = cid.startsWith('grp:') ? _mentions.restore(draft) : draft;
+      _input.selection = TextSelection.collapsed(offset: _input.text.length);
       _restoringDraft = false;
     }
   }
@@ -195,7 +200,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     _draftGeneration++;
     _draftTimer?.cancel();
     final cid = widget.conversationId;
-    final text = _input.text;
+    final text = _mentions.encode();
     _draftTimer = Timer(const Duration(milliseconds: 400), () {
       if (!mounted || widget.conversationId != cid) return;
       unawaited(
@@ -206,7 +211,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   void _flushDraft([String? cid]) {
     if (_draftTimer?.isActive != true) return;
     _draftTimer?.cancel();
-    unawaited(_controller.setDraft(cid ?? widget.conversationId, _input.text,
+    unawaited(_controller.setDraft(cid ?? widget.conversationId, _mentions.encode(),
         expectedAccount: _draftAccount));
   }
 
@@ -558,10 +563,12 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final lowerQ = q.toLowerCase();
     final myPk = ctrl.identity?.pubkeyHex ?? '';
     final list = <MentionCandidate>[];
-    if ('所有人'.contains(lowerQ) || 'all'.contains(lowerQ) || lowerQ.isEmpty) {
+    if (conv.groupOwner == myPk &&
+        ('所有人'.contains(lowerQ) || 'all'.contains(lowerQ) || lowerQ.isEmpty)) {
       list.add(
         const MentionCandidate(
           name: '所有人',
+          target: 'all',
           insertText: '@所有人 ',
           subtitle: '提醒群内全部成员',
           isAll: true,
@@ -570,19 +577,22 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     }
     final targets = mentionTargets({
       for (final member in conv.members)
-        if (member != myPk) member: ctrl.contactForSenderId(member),
+        if (member != myPk && RegExp(r'^[0-9a-f]{64}$').hasMatch(member))
+          member: ctrl.contactForSenderId(member),
     }, q);
     for (final target in targets) {
       final contact = target.contact;
       list.add(
         MentionCandidate(
           name: target.name,
-          insertText: '@${target.address} ',
+          target: target.key,
+          insertText:
+              '@${target.address == target.key ? '${target.key.substring(0, 8)}…' : target.address} ',
           subtitle: target.name != target.address
               ? '@${target.address}'
               : contact?.isBot == true
-                  ? '独立 Bot'
-                  : '',
+              ? '独立 Bot'
+              : '',
           avatarPath: contact?.avatarPath,
           isBot: contact?.isBot == true,
         ),
@@ -599,6 +609,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final start = _mentionStart.clamp(0, cursor);
     final next = text.replaceRange(start, cursor, candidate.insertText);
     final nextOffset = start + candidate.insertText.length;
+    _mentions.update(next);
+    if (candidate.target != null) {
+      _mentions.bind(start, nextOffset - 1, candidate.target!);
+    }
     _input.value = TextEditingValue(
       text: next,
       selection: TextSelection.collapsed(offset: nextOffset),
@@ -632,7 +646,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _selectedIds.clear();
     });
     _restoringDraft = true;
-    _input.text = msg.body;
+    _input.text = _mentions.restore(msg.mentionSource ?? msg.body);
     _input.selection = TextSelection.collapsed(offset: msg.body.length);
     _restoringDraft = false;
     _measureComposer();
@@ -671,7 +685,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
 
   Future<void> _send() async {
     if (_sending) return;
-    final text = _input.text.trim();
+    final text = _mentions.encode().trim();
     final cid = widget.conversationId;
     final generation = _draftGeneration;
     if (_controller.identity?.pubkeyHex != _draftAccount) return;
@@ -1154,6 +1168,15 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                   conv == null ? null : ctrl.avatarPathForConversation(conv),
               avatarCorners: prefs.avatarCorners,
               currentRoute: conv?.preferredRoute ?? RoutePreference.auto,
+              onVoice: conv == null || isBotChat || conv.isSavedMessages ||
+                      conv.requestState != 'accepted' || conv.leftOrRemoved ||
+                      conv.preferredRoute == RoutePreference.forceEmail ||
+                      (conv.kind == ConversationKind.direct && conv.peerPubkey == null)
+                  ? null
+                  : () {
+                      final session = ref.read(voiceProvider);
+                      if (session != null) dialVoice(context, session, conv.id);
+                    },
               onBack: widget.onBack,
               onSelectRoute: conv == null
                   ? null

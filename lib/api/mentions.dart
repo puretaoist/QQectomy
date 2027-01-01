@@ -17,7 +17,12 @@ import 'echo_models.dart';
   return (start: start, query: query);
 }
 
-typedef MentionTarget = ({String name, String address, EchoContact? contact});
+typedef MentionTarget = ({
+  String key,
+  String name,
+  String address,
+  EchoContact? contact,
+});
 
 // 备注只在本机展示和搜索。公开名缺失或重名时使用完整公钥，避免误点名。
 Iterable<MentionTarget> mentionTargets(
@@ -54,9 +59,12 @@ Iterable<MentionTarget> mentionTargets(
         counts[lower] != 1 ||
         const {'我', '所有人', 'all'}.contains(lower) ||
         public.contains('@') ||
+        public.contains(RegExp(r'[{}|\r\n]')) ||
+        public.runes.length > 64 ||
         public.endsWith('…');
     final short = member.length > 10 ? '${member.substring(0, 8)}…' : member;
     yield (
+      key: member,
       name: label.isEmpty ? short : label,
       address: useKey ? member : public,
       contact: contact,

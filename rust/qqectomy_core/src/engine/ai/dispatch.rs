@@ -1,5 +1,6 @@
 //! 同一条群消息可经创建者的 P2P、Nostr 或 Bot 独立订阅到达，只派发一次。
 use super::*;
+use crate::engine::mentions;
 
 pub(in crate::engine) struct Trigger<'a> {
     pub owner: &'a str,
@@ -35,16 +36,34 @@ impl Trigger<'_> {
         {
             return;
         }
+        let bound = self.group.is_some() && self.body.contains("@{");
         let candidates: Vec<_> = state
             .bots
             .iter()
-            .filter(|bot| bot.enabled && self.target_bot.is_none_or(|pk| pk == bot.pubkey_hex))
+            .filter(|bot| bot.enabled)
             .filter_map(|bot| {
-                bot.prompt(self.body, self.group.is_some())
-                    .map(|prompt| (bot.clone(), prompt))
+                let prompt = if bound {
+                    let items = mentions::entities(self.body).ok()?;
+                    let item = items.iter().find(|m| m.key == bot.pubkey_hex)?;
+                    let text = item.tail.trim_start_matches(|c: char| {
+                        c.is_whitespace() || ",，:：、。！？!?；;".contains(c)
+                    });
+                    if text.is_empty() {
+                        return None;
+                    }
+                    mentions::plain(text)
+                } else {
+                    if self.group.is_none()
+                        && self.target_bot.is_some_and(|pk| pk != bot.pubkey_hex)
+                    {
+                        return None;
+                    }
+                    bot.prompt(self.body, self.group.is_some())?
+                };
+                Some((bot.clone(), prompt))
             })
             .collect();
-        if candidates.is_empty() {
+        if candidates.is_empty() || (self.group.is_some() && !bound && candidates.len() != 1) {
             return;
         }
         let st = storage.guard();
@@ -83,7 +102,11 @@ impl Trigger<'_> {
             None
         };
         for (bot, prompt) in candidates {
-            let (conversation_id, group_title, recipients) = if let Some(gid) = self.group {
+            if self.target_bot.is_some_and(|pk| pk != bot.pubkey_hex) {
+                continue;
+            }
+            let (conversation_id, group_title, recipients, snapshot) = if let Some(gid) = self.group
+            {
                 if local
                     .as_ref()
                     .is_some_and(|group| !group.members.contains(&bot.pubkey_hex))
@@ -93,7 +116,15 @@ impl Trigger<'_> {
                 let Some(group) = resolve_group_state(&state, &st, &bot.pubkey_hex, gid) else {
                     continue;
                 };
-                if !group.members.iter().any(|m| m == self.sender) {
+                if !group.members.iter().any(|m| m == self.sender)
+                    || mentions::validate(
+                        self.body,
+                        self.sender,
+                        &group.members,
+                        Some(&group.owner),
+                    )
+                    .is_err()
+                {
                     continue;
                 }
                 let peers: Vec<_> = group
@@ -101,12 +132,18 @@ impl Trigger<'_> {
                     .into_iter()
                     .filter(|pk| valid_avatar_sha256(pk) && pk != &bot.pubkey_hex)
                     .collect();
-                (format!("grp:{gid}"), Some(group.title), peers)
+                (
+                    format!("grp:{gid}"),
+                    Some(group.title),
+                    peers,
+                    Some((group.owner, group.version)),
+                )
             } else {
                 (
                     format!("dm:{}", self.sender),
                     None,
                     vec![self.sender.to_owned()],
+                    None,
                 )
             };
             let key = (bot.pubkey_hex.clone(), self.message_id.to_owned());
@@ -121,7 +158,15 @@ impl Trigger<'_> {
                     self.group.map(|_| recipients.as_slice()),
                 )
                 || state.check_quota(&bot, self.sender, now).is_err()
-                || !state.mark_triggered(key)
+                || !state.remember_request(
+                    key,
+                    self.sender,
+                    &conversation_id,
+                    &recipients,
+                    snapshot,
+                    &prompt,
+                    now,
+                )
             {
                 continue;
             }

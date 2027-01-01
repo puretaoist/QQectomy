@@ -191,14 +191,24 @@ fn publish_tracked(
     wraps: Result<Vec<NostrEvent>, String>,
     on_result: Completion,
 ) {
+    publish_with_progress(pool, wraps, None, on_result);
+}
+
+pub(super) fn publish_with_progress(
+    pool: &Mutex<Option<NostrPool>>,
+    wraps: Result<Vec<NostrEvent>, String>,
+    accepted: Option<crate::nostr::RecipientAccepted>,
+    on_result: Completion,
+) {
     let callback = Arc::new(Mutex::new(Some(on_result)));
     let pending = callback.clone();
     let result = wraps.map_err(failed).and_then(|wraps| {
         pool.guard()
             .as_ref()
             .ok_or(PublishError::NoConnectedRelay)?
-            .publish_message_events(
+            .publish_with_progress(
                 &wraps,
+                accepted,
                 Box::new(move |result| {
                     let done = pending.guard().take();
                     if let Some(done) = done {
@@ -457,14 +467,20 @@ impl SendContext {
                     orig.reply_to_sender.clone(),
                     orig.reply_to_snippet.clone(),
                 )
-            } else if let Some(rid) = reply_to_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            } else if let Some(rid) = reply_to_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 if let Some(target) = st.message_by_id(rid).map_err(|e| e.to_string())? {
                     if target.conversation_id == conv.id && !target.recalled {
                         let snippet = if target.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:") {
                             "[动态表情]".to_string()
                         } else if !target.body.trim().is_empty() {
-                            target.body.trim().chars().take(100).collect::<String>()
+                            super::mentions::plain(target.body.trim())
+                                .chars()
+                                .take(100)
+                                .collect::<String>()
                         } else if let Some(ref att) = target.attachment_name {
                             if crate::models::is_sticker_attachment_name(att) {
                                 "[表情]".to_string()
@@ -489,6 +505,14 @@ impl SendContext {
                 (None, None, None)
             };
             let keys = self.keys.guard().clone();
+            if conv.kind == ConversationKind::Group {
+                super::mentions::validate(
+                    &trimmed,
+                    &keys.pubkey_hex(),
+                    &conv.members,
+                    conv.group_owner.as_deref(),
+                )?;
+            }
             (
                 conv,
                 cfg,

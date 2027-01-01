@@ -35,6 +35,7 @@ impl EchoEngine {
     ) {
         let storage = self.storage.clone();
         let hosted_bots = self.hosted_bots.clone();
+        let voice = self.voice.clone();
         let pool = self.nostr_pool.clone();
         let events = self.events.clone();
         let keys = self.keys.clone();
@@ -66,7 +67,16 @@ impl EchoEngine {
                         if let Some(raw_ctrl) = pm.body.strip_prefix(SOCIAL_CTRL_PREFIX) {
                             if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
                                 if storage.guard().media_dir() == expected_media.as_path() {
-                                    if let SocialControl::MediaFetch {
+                                    if let SocialControl::Voice { packet } = ctrl {
+                                        crate::engine::voice::receive(
+                                            &voice,
+                                            &storage,
+                                            &events,
+                                            &event_account,
+                                            &peer_pubkey,
+                                            packet,
+                                        );
+                                    } else if let SocialControl::MediaFetch {
                                         message_id,
                                         sha256,
                                         missing_chunks,
@@ -209,23 +219,31 @@ impl EchoEngine {
                     }
 
                     let (att_name, att_path, att_size) =
-                        if let Some((desc, final_path, stored_file_name)) = attachment {
-                            let _ = st.mark_peer_has_media(
-                                &peer_pubkey,
-                                &desc.sha256,
-                                now_unix_secs(),
-                            );
+                        if let Some((desc, _final_path, stored_file_name)) = attachment {
+                            if !st
+                                .record_attachment_manifest(
+                                    &msg_id,
+                                    &conv_id,
+                                    &peer_pubkey,
+                                    &desc.sha256,
+                                    desc.size,
+                                )
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            let _ =
+                                st.mark_peer_has_media(&peer_pubkey, &desc.sha256, now_unix_secs());
                             let _ = st.register_verified_media_file(
                                 &desc.sha256,
                                 &stored_file_name,
                                 desc.size,
                                 created_at,
                             );
-                            let path = st
-                                .find_media_by_sha256(&desc.sha256)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(final_path);
+                            let Some(path) = st.find_media_by_sha256(&desc.sha256).ok().flatten()
+                            else {
+                                continue;
+                            };
                             (
                                 Some(desc.file_name),
                                 Some(path.to_string_lossy().into_owned()),
@@ -276,15 +294,11 @@ impl EchoEngine {
                     let res = ReceivedMessage::persist(&st, m, false);
                     if let Some(mut received) = res {
                         if !received.updated && conv_kind == ConversationKind::Group {
-                            let my_dn = st
-                                .get_meta("display_name")
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default();
-                            if crate::engine::mentions::mentions_user(
+                            if crate::engine::mentions::addressed(
                                 &received.message.body,
-                                &my_dn,
+                                &received.message.sender_id,
                                 &event_account,
+                                received.conversation.as_ref(),
                             ) {
                                 let _ = st.increment_unread_mentions(&conv_id);
                                 received.conversation =

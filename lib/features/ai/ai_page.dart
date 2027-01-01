@@ -541,6 +541,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
 
   late Set<String> _chats;
   late bool _enabled;
+  late bool _contextEnabled;
   late BotAccessMode _accessMode;
   late bool _showAdvanced;
   bool _forget = false;
@@ -573,6 +574,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
     );
     _chats = <String>{...initial.allowedChats};
     _enabled = initial.enabled;
+    _contextEnabled = initial.contextEnabled;
     _accessMode = initial.accessMode;
     _showAdvanced = initial.proxy.isNotEmpty || initial.seconds != 90;
   }
@@ -631,6 +633,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
         bio: _bio.text.trim(),
         role: _role.text.trim(),
         enabled: _enabled,
+        contextEnabled: _contextEnabled,
         accessMode: _accessMode,
         allowedChats: Set<String>.unmodifiable(_chats),
         dailyLimit: int.tryParse(_dailyLimit.text.trim()) ?? -1,
@@ -660,6 +663,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                   : '访问权限：${next.accessMode.label}。'
                       '收到授权用户的私聊或群内「@${next.name} 问题」时，本机将通过 $target 生成回答，'
                       '并以该 Bot 的独立 npub 身份端到端加密回发（自动防 Bot 互触发）。'
+                      '${next.contextEnabled ? '最近 30 分钟内最多 6 轮问答也会发给 $target，同群成员共享该群的 Bot 问答。' : ''}'
                       '提交给模型的内容超出聊天端到端加密范围。',
             ),
             actions: tgDialogActions(ctx, test ? '发送测试' : '保存并启用'),
@@ -684,6 +688,23 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
           SnackBar(content: Text(next.enabled ? 'Bot 已启用' : 'Bot 配置已保存')),
         );
       }
+    } on AiFailure catch (e) {
+      if (mounted) _setNotice(e.message, _NoticeTone.error);
+    }
+  }
+
+  Future<void> _clearContext() async {
+    final ok = await showTgConfirmDialog(
+      context,
+      title: '清空此 Bot 的对话记忆？',
+      content: '将停止生成并清空该 Bot 在所有私聊和群聊中的临时记忆。聊天记录和已提交给模型的内容不受影响。',
+      confirmLabel: '清空',
+      danger: true,
+    );
+    if (!mounted || !ok) return;
+    try {
+      await manager.clearContext(widget.botPubkey);
+      if (mounted) _setNotice('对话记忆已清空', _NoticeTone.success);
     } on AiFailure catch (e) {
       if (mounted) _setNotice(e.message, _NoticeTone.error);
     }
@@ -1397,6 +1418,32 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                               value: _accessMode.label,
                               onTap: _pickAccessMode,
                             ),
+                            TgSettingRow(
+                              icon: Icons.forum_outlined,
+                              iconGradient: TgIconGradients.blue,
+                              title: '多轮对话',
+                              subtitle: '私聊按人记忆，同群共享对 Bot 的问答',
+                              trailing: Switch(
+                                value: _contextEnabled,
+                                onChanged: manager.saving
+                                    ? null
+                                    : (v) =>
+                                          setState(() => _contextEnabled = v),
+                              ),
+                              onTap: manager.saving
+                                  ? null
+                                  : () => setState(
+                                      () => _contextEnabled = !_contextEnabled,
+                                    ),
+                            ),
+                            if (saved.contextEnabled)
+                              TgSettingRow(
+                                icon: Icons.history_toggle_off_rounded,
+                                iconGradient: TgIconGradients.gray,
+                                title: '清空对话记忆',
+                                subtitle: '仅保留最近 30 分钟内最多 6 轮，保存配置后清空',
+                                onTap: manager.saving ? null : _clearContext,
+                              ),
                           ],
                         ),
                         const SizedBox(height: 10),
@@ -1406,7 +1453,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                               Expanded(
                                 child: _field(
                                   _dailyLimit,
-                                  '每日额度（0 不限）',
+                                  '每日模型调用额度（0 不限）',
                                   keyboardType: TextInputType.number,
                                 ),
                               ),

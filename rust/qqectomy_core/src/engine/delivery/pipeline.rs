@@ -2,7 +2,7 @@
 
 use super::{
     calc_rumor_overhead_bytes, connections, encode_small_media_payloads_with_overhead, enqueue,
-    failed, publish_tracked, split_completion, Completion, Delivery, EchoEngine, EngineLock,
+    failed, publish_with_progress, split_completion, Completion, Delivery, EchoEngine, EngineLock,
 };
 use crate::email::{send_email, OutgoingEmail};
 use crate::models::{ConversationKind, CoreEvent, Message, MessageStatus, TransportKind};
@@ -300,9 +300,8 @@ impl Delivery {
         let reply_sender = self.reply_to_sender.clone();
         let reply_snippet = self.reply_to_snippet.clone();
         tokio::task::spawn_blocking(move || {
-            let mut all_wraps = Vec::with_capacity(
-                payloads.len() * (recipients.len() + usize::from(include_self)),
-            );
+            let mut all_wraps =
+                Vec::with_capacity(payloads.len() * (recipients.len() + usize::from(include_self)));
             for payload in payloads {
                 let (_, wraps) = crate::nostr::build_nip17_gift_wraps_full(
                     &keys,
@@ -364,35 +363,30 @@ impl Delivery {
         if self.storage.guard().media_dir() != self.account_media.as_path() {
             return;
         }
-        publish_tracked(&self.nostr_pool, wraps, completion);
+        let progress =
+            (self.conversation.kind == ConversationKind::Group).then(|| self.recipient_progress());
+        publish_with_progress(&self.nostr_pool, wraps, progress, completion);
     }
 
     fn finish(&self, transport: TransportKind, result: Result<(), String>, reason: Option<&str>) {
         self.completion(transport, reason)(result.map_err(failed));
     }
 
-    fn track_channel(&self, email: bool, done: Completion) -> Completion {
+    fn recipient_progress(&self) -> crate::nostr::RecipientAccepted {
         let storage = self.storage.clone();
         let media = self.account_media.clone();
         let id = self.message_id.clone();
-        Box::new(move |result| {
-            let result = result.and_then(|_| {
-                let store = storage.guard();
-                if store.media_dir() != media.as_path() {
-                    return Err(failed("账号已切换".into()));
-                }
-                store
-                    .accept_recipient_channel(&id, email)
-                    .map_err(|e| failed(e.to_string()))
-            });
-            done(result);
+        Box::new(move |peer| {
+            let store = storage.guard();
+            if store.media_dir() != media.as_path() {
+                return Err("账号已切换".into());
+            }
+            store.accept_recipient(&id, peer).map_err(|e| e.to_string())
         })
     }
 
     async fn send_mixed(mut self, node: Option<Arc<P2pNode>>, reason: Option<String>) {
         let (peers, mail) = split_completion(self.completion(self.plan.primary, reason.as_deref()));
-        let peers = self.track_channel(false, peers);
-        let mail = self.track_channel(true, mail);
         if self.plan.primary == TransportKind::P2p {
             let result = match node {
                 Some(node) => self.send_to_peers(&node).await,
@@ -434,11 +428,7 @@ impl Delivery {
                 };
                 let res = if let Some((descriptor, _, path)) = &this.attachment {
                     let offer = P2pFileOffer {
-                        transfer_id: format!(
-                            "{}:{}",
-                            this.message_id,
-                            &peer[..8.min(peer.len())]
-                        ),
+                        transfer_id: format!("{}:{}", this.message_id, &peer[..8.min(peer.len())]),
                         message_id: this.message_id.clone(),
                         conversation_id: this.conversation.id.clone(),
                         group_id: this.group_id().map(str::to_owned),
@@ -480,10 +470,17 @@ impl Delivery {
                 match &res {
                     Ok(()) => {
                         connections::clear_p2p_failure(&this.p2p_fail_cooldown, &peer);
+                        if this.conversation.kind == ConversationKind::Group {
+                            let st = this.storage.guard();
+                            if st.media_dir() == this.account_media.as_path() {
+                                let _ = st.accept_recipient(&this.message_id, &peer);
+                            }
+                        }
                         if let Some((desc, _, _)) = &this.attachment {
                             let st = this.storage.guard();
                             if st.media_dir() == this.account_media.as_path() {
-                                let _ = st.mark_peer_has_media(&peer, &desc.sha256, now_unix_secs());
+                                let _ =
+                                    st.mark_peer_has_media(&peer, &desc.sha256, now_unix_secs());
                             }
                         }
                     }
@@ -602,7 +599,7 @@ impl Delivery {
         let body = &self.body;
         let last_smtp = &self.last_smtp;
         let unified_mid = &self.message_id;
-        let email_recipients = std::mem::take(&mut self.email_recipients);
+        let email_recipients = self.email_recipients.clone();
         let att = self
             .attachment
             .take()
@@ -692,6 +689,11 @@ impl Delivery {
                 let store = self.storage.guard();
                 if store.media_dir() == self.account_media.as_path() {
                     let _ = store.record_email_thread(&mid, &conv.id, self.now);
+                    if conv.kind == ConversationKind::Group {
+                        for peer in &self.email_recipients {
+                            let _ = store.accept_recipient(unified_mid, peer);
+                        }
+                    }
                 }
                 Ok(())
             }

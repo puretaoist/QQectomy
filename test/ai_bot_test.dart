@@ -8,6 +8,7 @@ import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/features/ai/ai_binding.dart';
 import 'package:qqectomy/features/ai/ai_client.dart';
+import 'package:qqectomy/features/ai/ai_context.dart';
 import 'package:qqectomy/features/ai/ai_models.dart';
 import 'package:qqectomy/features/ai/ai_page.dart';
 import 'package:qqectomy/features/ai/ai_provider.dart';
@@ -64,6 +65,8 @@ class _MemoryBotGateway implements BotManagerGateway {
   final List<HostedBot> stored;
   final List<(EchoBotRequest, String)> replies = <(EchoBotRequest, String)>[];
   bool failLoad = false;
+  Completer<void>? saveBarrier;
+  bool denyBegin = false;
 
   _MemoryBotGateway([List<HostedBot>? initial])
     : stored = List<HostedBot>.from(initial ?? <HostedBot>[_botA]);
@@ -105,6 +108,7 @@ class _MemoryBotGateway implements BotManagerGateway {
 
   @override
   Future<HostedBot> saveBot(HostedBot bot) async {
+    await saveBarrier?.future;
     final idx = stored.indexWhere((b) => b.pubkeyHex == bot.pubkeyHex);
     if (idx >= 0) {
       stored[idx] = bot;
@@ -155,19 +159,40 @@ class _MemoryBotGateway implements BotManagerGateway {
   }
 
   @override
-  Future<void> reply(EchoBotRequest req, String body) async {
+  Future<void> clearContext(String botPubkey) async {
+    cleared.add(botPubkey);
+  }
+
+  final cleared = <String>[];
+  AiContext history = const AiContext();
+
+  @override
+  Future<BotInvocation> begin(EchoBotRequest req) async {
+    if (denyBegin) throw const AiFailure('请求已撤权');
+    return BotInvocation('request:${req.messageId}', history);
+  }
+
+  @override
+  Future<bool> reply(EchoBotRequest req, String requestId, String body) async {
     replies.add((req, body));
+    return true;
   }
 }
 
 class _FakeModel implements AiRequest {
+  final contexts = <AiContext>[];
   final prompts = <String>[];
   final models = <String>[];
   final streamController = StreamController<String>();
   bool closed = false;
 
   @override
-  Stream<String> stream(AiConfig config, String prompt) {
+  Stream<String> stream(
+    AiConfig config,
+    String prompt, {
+    AiContext context = const AiContext(),
+  }) {
+    contexts.add(context);
     prompts.add(prompt);
     models.add(config.model);
     return streamController.stream;
@@ -326,6 +351,85 @@ void main() {
     await failure;
   });
 
+  test('记忆按 Bot 开启，重建和手动清空仅影响对应 Bot', () async {
+    final gateway = _MemoryBotGateway([
+      _botA.copyWith(contextEnabled: true),
+      _botB,
+    ]);
+    gateway.history = AiContext.fromCore({
+      'speaker': 2,
+      'turns': [
+        {'speaker': 1, 'question': '问题', 'answer': '回复'},
+      ],
+    });
+    final models = <String, _FakeModel>{};
+    final manager = BotManager(
+      gateway,
+      createRequest: () {
+        final model = _FakeModel();
+        models[models.isEmpty ? 'a' : 'b'] = model;
+        return model;
+      },
+    );
+    addTearDown(() async {
+      manager.dispose();
+      await gateway.controller.close();
+    });
+    await manager.loaded;
+    expect(gateway.cleared, [_botA.pubkeyHex]);
+    gateway.controller.add(_botRequest('one'));
+    await Future<void>.delayed(Duration.zero);
+    gateway.controller.add(_botRequest('two', botPubkey: _botB.pubkeyHex));
+    await Future<void>.delayed(Duration.zero);
+    expect(models['a']!.contexts.single.messages('继续'), hasLength(3));
+    expect(models['b']!.contexts.single.messages('继续'), hasLength(1));
+    await manager.clearContext(_botA.pubkeyHex);
+    expect(gateway.cleared, [_botA.pubkeyHex, _botA.pubkeyHex]);
+    expect(models['a']!.closed, isTrue);
+    expect(models['b']!.closed, isFalse);
+    expect(gateway.replies, isEmpty);
+  });
+
+  test('保存中的 Bot 排队，另一个 Bot 继续运行，撤权后不再调用模型', () async {
+    final gateway = _MemoryBotGateway([_botA, _botB]);
+    final models = <_FakeModel>[];
+    final manager = BotManager(
+      gateway,
+      createRequest: () {
+        final model = _FakeModel();
+        models.add(model);
+        return model;
+      },
+    );
+    addTearDown(() async {
+      manager.dispose();
+      await gateway.controller.close();
+    });
+    await manager.loaded;
+    gateway.saveBarrier = Completer<void>();
+    final saving = manager.saveBot(_botA);
+    gateway.controller.add(_botRequest('a'));
+    gateway.controller.add(_botRequest('b', botPubkey: _botB.pubkeyHex));
+    await Future<void>.delayed(Duration.zero);
+    expect(models.single.models, ['coder']);
+    gateway.saveBarrier!.complete();
+    await saving;
+    await Future<void>.delayed(Duration.zero);
+    expect(models, hasLength(2));
+    expect(models.last.models, ['test']);
+    for (final model in models) {
+      model.streamController.add('ok');
+      await model.streamController.close();
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(gateway.replies, hasLength(2));
+    gateway.denyBegin = true;
+    gateway.controller.add(_botRequest('revoked'));
+    await Future<void>.delayed(Duration.zero);
+    expect(models, hasLength(2));
+    expect(manager.errorOf(_botA.pubkeyHex), '请求已撤权');
+  });
+
   test('多独立 Bot 按 botPubkey 精准路由、防重复且账号失效后丢弃迟到回复', () async {
     final gateway = _MemoryBotGateway(<HostedBot>[_botA, _botB]);
     final createdModels = <_FakeModel>[];
@@ -437,6 +541,48 @@ void main() {
     expect(gateway.stored.single.model, 'old-model');
   });
 
+  testWidgets('远端 Bot 回复等待对应请求的中继结果，不把入队当成功', (tester) async {
+    final client = ChatFixture();
+    final ctrl = EchoController(client);
+    await ctrl.bootstrap('/tmp/bot-receipts');
+    final account = ctrl.identity!.pubkeyHex;
+    final gateway = EchoBotManagerGateway(ctrl, account);
+    final request = _botRequest('source');
+    client.handlers[Cmd.botReply] = (args) => {
+      'message_id': args['request_id'],
+      'pending': true,
+    };
+    void receipt(String id, [String? error]) {
+      client.events.add({
+        'type': 'bot_reply_result',
+        'account': account,
+        'bot_pubkey': request.botPubkey,
+        'request_id': id,
+        'error': error,
+      });
+    }
+
+    bool? accepted;
+    final pending = gateway
+        .reply(request, 'first', '答复')
+        .then((v) => accepted = v);
+    await tester.pump();
+    receipt('unrelated');
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(accepted, isNull);
+    receipt('first');
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(await pending, isTrue);
+    final failure = expectLater(
+      gateway.reply(request, 'second', '答复'),
+      throwsA(isA<AiFailure>()),
+    );
+    receipt('second', '中继拒收');
+    await tester.pump(const Duration(milliseconds: 500));
+    await failure;
+    ctrl.dispose();
+  });
+
   testWidgets('EchoBotManagerGateway 端到端桥接创建、保存、回复、删除与保险箱损坏重置', (
     tester,
   ) async {
@@ -479,6 +625,7 @@ void main() {
       stored[idx] = <String, dynamic>{...stored[idx], ...cfg};
       return stored[idx];
     };
+    client.handlers[Cmd.beginBotRequest] = (_) => 'msg:bot:1';
     client.handlers[Cmd.botReply] = (args) {
       replies.add(args);
       return <String, dynamic>{'message_id': 'msg:bot:1', 'transport': 'nostr'};
@@ -551,6 +698,8 @@ void main() {
     expect(replies, hasLength(1));
     expect(replies.single['bot_pubkey'], created.pubkeyHex);
     expect(replies.single['reply'], '你好呀！');
+    expect(replies.single['request_id'], 'msg:bot:1');
+    expect(replies.single.containsKey('recipients'), isFalse);
 
     final withAvatar = await manager.setBotAvatar(created.pubkeyHex, 'ZmFrZQ==');
     expect(withAvatar.avatarSha256, '11' * 32);

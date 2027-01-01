@@ -1,6 +1,38 @@
 part of 'echo_controller.dart';
 
 mixin _EchoMedia on _EchoState {
+  DateTime? _lastAvatarCheck;
+
+  Future<void> repairAvatar() async {
+    final now = DateTime.now();
+    if (_disposed ||
+        appLocked ||
+        !initialized ||
+        (_lastAvatarCheck != null &&
+            now.difference(_lastAvatarCheck!).inSeconds < 15)) {
+      return;
+    }
+    _lastAvatarCheck = now;
+    try {
+      // Rust 读取资料时会校验内容并隔离损坏文件，再走现有头像补拉队列。
+      await _reloadCoreState();
+      if (!_disposed) notifyListeners();
+    } on Object {
+      // 下次资料同步会继续检查。
+    }
+  }
+
+  Future<bool> fetchMedia(EchoMessage message) async {
+    final account = identity?.pubkeyHex;
+    if (account == null || appLocked) throw StateError('账号不可用');
+    final result = await client.command(Cmd.fetchMedia, {
+      'account': account,
+      'conversation_id': message.conversationId,
+      'message_id': message.id,
+    });
+    return result is Map && result['cached'] == true;
+  }
+
   static const MethodChannel _fileChannel = MethodChannel(
     'com.qqectomy.app/file_picker',
   );

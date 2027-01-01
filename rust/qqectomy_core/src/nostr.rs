@@ -8,16 +8,16 @@ mod proxy_ws;
 #[cfg(test)]
 mod tests;
 
-pub use self::batches::{PublishError, RelayFailure, RelayFailureKind};
 use self::batches::{aggregate_failures, classify_sdk_send_error, clean_relay_reason, Completion};
-pub(crate) use self::codec::{
-    build_nip17_gift_wraps_at, build_nip17_gift_wraps_full, build_nip17_gift_wraps_with_bot_tag,
-    ReplyTags,
-};
+pub use self::batches::{PublishError, RelayFailure, RelayFailureKind};
 pub use self::codec::{
     build_nip17_gift_wraps, build_nip17_gift_wraps_ext, compute_event_id, now_unix_secs,
     sign_event, unwrap_nip17_gift_wrap, verify_event, DecryptedNostrMessage, NostrError,
     NostrEvent, NostrRumor,
+};
+pub(crate) use self::codec::{
+    build_nip17_gift_wraps_at, build_nip17_gift_wraps_full, build_nip17_gift_wraps_with_bot_tag,
+    ReplyTags,
 };
 use self::proxy_ws::{resolve_effective_proxy, ProxyTarget, ProxyWsTransport};
 use crate::crypto::EchoKeyPair;
@@ -215,7 +215,11 @@ impl PeerInboxCache {
     }
 
     fn begin_lookup(&mut self, peer_hex: &str, now: Instant) -> bool {
-        if self.entries.get(peer_hex).is_some_and(|e| now < e.expires_at) {
+        if self
+            .entries
+            .get(peer_hex)
+            .is_some_and(|e| now < e.expires_at)
+        {
             return false;
         }
         self.in_flight.insert(peer_hex.to_owned())
@@ -344,10 +348,8 @@ impl NostrPool {
             Arc::new(Mutex::new(Vec::new()));
         let bot_inbox_sent: Arc<Mutex<HashSet<(RelayUrl, SdkPublicKey)>>> =
             Arc::new(Mutex::new(HashSet::new()));
-        let live_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> =
-            Arc::new(Mutex::new(HashSet::new()));
-        let bot_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> =
-            Arc::new(Mutex::new(HashSet::new()));
+        let live_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> = Arc::new(Mutex::new(HashSet::new()));
+        let bot_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> = Arc::new(Mutex::new(HashSet::new()));
         let seen_wrap_items: Arc<Mutex<HashMap<EventId, Timestamp>>> =
             Arc::new(Mutex::new(HashMap::with_capacity(256)));
 
@@ -863,6 +865,15 @@ impl NostrPool {
         events: &[NostrEvent],
         completion: Completion,
     ) -> Result<(), NostrError> {
+        self.publish_with_progress(events, None, completion)
+    }
+
+    pub(crate) fn publish_with_progress(
+        &self,
+        events: &[NostrEvent],
+        accepted: Option<RecipientAccepted>,
+        completion: Completion,
+    ) -> Result<(), NostrError> {
         let bulk = is_bulk(events);
         let base_targets = self.connected_relay_urls(bulk);
         if base_targets.is_empty() {
@@ -911,7 +922,11 @@ impl NostrPool {
             let send_tracked = async {
                 let sem = Arc::new(Semaphore::new(concurrency));
                 let mut futs = FuturesUnordered::new();
+                let mut progress = RecipientProgress::default();
                 for (sdk_ev, peer_pk) in tracked_events {
+                    if let (Some(_), Some(peer)) = (&accepted, &peer_pk) {
+                        progress.add(peer);
+                    }
                     let sem = sem.clone();
                     let client = client.clone();
                     let base = base_targets.clone();
@@ -919,11 +934,14 @@ impl NostrPool {
                     let my_pk = my_pubkey.clone();
                     futs.push(async move {
                         let Ok(_permit) = sem.acquire_owned().await else {
-                            return Err(vec![RelayFailure {
-                                relay: "pool".to_owned(),
-                                kind: RelayFailureKind::Ambiguous,
-                                message: "发送队列已关闭".to_owned(),
-                            }]);
+                            return (
+                                peer_pk,
+                                Err(vec![RelayFailure {
+                                    relay: "pool".to_owned(),
+                                    kind: RelayFailureKind::Ambiguous,
+                                    message: "发送队列已关闭".to_owned(),
+                                }]),
+                            );
                         };
                         let targets = resolve_targets_with_peer_inbox(
                             &client,
@@ -933,13 +951,36 @@ impl NostrPool {
                             &peer_inboxes,
                         )
                         .await;
-                        send_event_first_ok(&client, &targets, &sdk_ev, per_relay_timeout).await
+                        let result =
+                            send_event_first_ok(&client, &targets, &sdk_ev, per_relay_timeout)
+                                .await;
+                        (peer_pk, result)
                     });
                 }
-                while let Some(res) = futs.next().await {
-                    if let Err(failures) = res {
-                        return Err(aggregate_failures(failures));
+                let mut failed: Option<Vec<RelayFailure>> = None;
+                let mut write_error = None;
+                while let Some((peer, result)) = futs.next().await {
+                    if let Err(errors) = result {
+                        if accepted.is_none() {
+                            return Err(aggregate_failures(errors));
+                        }
+                        failed.get_or_insert_with(Vec::new).extend(errors);
+                    } else if let (Some(peer), Some(record)) = (peer, accepted.as_ref()) {
+                        if progress.complete(&peer) {
+                            if let Err(err) = record(&peer) {
+                                write_error = Some(err);
+                            }
+                        }
                     }
+                }
+                if let Some(message) = write_error {
+                    return Err(PublishError::Unconfirmed {
+                        message,
+                        details: failed.unwrap_or_default(),
+                    });
+                }
+                if let Some(failed) = failed {
+                    return Err(aggregate_failures(failed));
                 }
                 Ok(())
             };
@@ -962,8 +1003,9 @@ impl NostrPool {
 
             // 主投递完成后，后台异步投递多端自同步副本（不影响主结果与延迟）
             for (sdk_ev, _) in self_events {
-                let _ = send_event_first_ok(&client, &base_targets, &sdk_ev, Duration::from_secs(8))
-                    .await;
+                let _ =
+                    send_event_first_ok(&client, &base_targets, &sdk_ev, Duration::from_secs(8))
+                        .await;
             }
         });
         Ok(())
@@ -975,6 +1017,30 @@ impl NostrPool {
         self.runtime.spawn(async move {
             client.shutdown().await;
         });
+    }
+}
+
+pub(crate) type RecipientAccepted = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+// 每个收件人的全部分片都获中继确认后才记为成功。单片失败不影响其他成员。
+#[derive(Default)]
+struct RecipientProgress(HashMap<String, usize>);
+
+impl RecipientProgress {
+    fn add(&mut self, peer: &str) {
+        *self.0.entry(peer.to_owned()).or_default() += 1;
+    }
+
+    fn complete(&mut self, peer: &str) -> bool {
+        let Some(remaining) = self.0.get_mut(peer) else {
+            return false;
+        };
+        *remaining -= 1;
+        if *remaining != 0 {
+            return false;
+        }
+        self.0.remove(peer);
+        true
     }
 }
 
@@ -1048,10 +1114,7 @@ async fn fetch_peer_inbox_relays(client: &Client, peer_hex: &str) -> Vec<RelayUr
     let Ok(pk) = SdkPublicKey::from_hex(peer_hex) else {
         return Vec::new();
     };
-    let filter = Filter::new()
-        .author(pk)
-        .kind(Kind::InboxRelays)
-        .limit(1);
+    let filter = Filter::new().author(pk).kind(Kind::InboxRelays).limit(1);
     let Ok(events) = client
         .fetch_events(filter)
         .timeout(Duration::from_secs(5))
@@ -1211,9 +1274,7 @@ fn update_relay_rtt(
         let Some(entry) = map.get_mut(url) else {
             return;
         };
-        let changed = entry
-            .rtt_ms
-            .is_none_or(|old| old.abs_diff(rtt_ms) >= 15);
+        let changed = entry.rtt_ms.is_none_or(|old| old.abs_diff(rtt_ms) >= 15);
         entry.rtt_ms = Some(rtt_ms);
         if !changed {
             return;

@@ -501,6 +501,12 @@ pub struct StorageStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreEvent {
+    VoiceSignal {
+        account: String,
+        peer: String,
+        conversation_id: String,
+        packet: crate::social::VoicePacket,
+    },
     NewMessage {
         message: Message,
     },
@@ -550,6 +556,12 @@ pub enum CoreEvent {
         prompt: String,
         recipients: Vec<String>,
         created_at: i64,
+    },
+    BotReplyResult {
+        account: String,
+        bot_pubkey: String,
+        request_id: String,
+        error: Option<String>,
     },
     QueueOverflow,
 }

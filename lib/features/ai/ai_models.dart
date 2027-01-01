@@ -135,6 +135,7 @@ class HostedBot {
   final String bio;
   final String role;
   final bool enabled;
+  final bool contextEnabled;
   final BotAccessMode accessMode;
   final Set<String> allowedChats;
   final int dailyLimit;
@@ -156,6 +157,7 @@ class HostedBot {
     this.bio = '',
     this.role = '',
     this.enabled = false,
+    this.contextEnabled = false,
     this.accessMode = BotAccessMode.ownerOnly,
     this.allowedChats = const {},
     this.dailyLimit = 200,
@@ -235,6 +237,7 @@ class HostedBot {
     String? bio,
     String? role,
     bool? enabled,
+    bool? contextEnabled,
     BotAccessMode? accessMode,
     Set<String>? allowedChats,
     int? dailyLimit,
@@ -255,6 +258,7 @@ class HostedBot {
     bio: bio ?? this.bio,
     role: role ?? this.role,
     enabled: enabled ?? this.enabled,
+    contextEnabled: contextEnabled ?? this.contextEnabled,
     accessMode: accessMode ?? this.accessMode,
     allowedChats: allowedChats ?? this.allowedChats,
     dailyLimit: dailyLimit ?? this.dailyLimit,
@@ -280,6 +284,7 @@ class HostedBot {
     'daily_limit': dailyLimit,
     'per_minute_limit': perMinuteLimit,
     'model_config': <String, dynamic>{
+      'context_enabled': contextEnabled,
       'base': base,
       'model': model,
       'key': key,
@@ -299,6 +304,7 @@ class HostedBot {
       bio: (j['bio'] ?? '') as String,
       role: (j['role'] ?? '') as String,
       enabled: (j['enabled'] as bool?) ?? false,
+      contextEnabled: mc['context_enabled'] == true,
       accessMode: BotAccessMode.fromWire(j['access_mode'] as String?),
       allowedChats: ((j['allowed_chats'] as List?) ?? const [])
           .map((e) => e.toString())

@@ -1,5 +1,6 @@
 abstract final class Cmd {
   static const getIdentity = 'get_identity';
+  static const voiceAction = 'voice_action';
   static const listBots = 'list_bots';
   static const createBot = 'create_bot';
   static const saveBot = 'save_bot';
@@ -8,6 +9,8 @@ abstract final class Cmd {
   static const clearBotAvatar = 'clear_bot_avatar';
   static const exportBotNsec = 'export_bot_nsec';
   static const resetBots = 'reset_bots';
+  static const clearBotContext = 'clear_bot_context';
+  static const beginBotRequest = 'begin_bot_request';
   static const botReply = 'bot_reply';
   static const exportNsec = 'export_nsec';
   static const listAccounts = 'list_accounts';
@@ -79,6 +82,7 @@ abstract final class Cmd {
   static const getStorageStats = 'get_storage_stats';
   static const setMediaQuotaMb = 'set_media_quota_mb';
   static const clearMediaCache = 'clear_media_cache';
+  static const fetchMedia = 'fetch_media';
   static const listStickers = 'list_stickers';
   static const saveSticker = 'save_sticker';
   static const deleteSticker = 'delete_sticker';

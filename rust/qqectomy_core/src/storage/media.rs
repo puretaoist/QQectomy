@@ -156,9 +156,21 @@ impl Storage {
     }
 
     pub(crate) fn schedule_media_ref(&self, id: &str, now: i64) -> Result<(), StorageError> {
+        if let Some(msg) = self.message_by_id(id)? {
+            if !msg.outgoing
+                && !msg.recalled
+                && msg
+                    .attachment_path
+                    .as_deref()
+                    .is_some_and(|p| !Path::new(p).is_file())
+            {
+                self.conn
+                    .execute("UPDATE messages SET attachment_path=NULL WHERE id=?1", [id])?;
+            }
+        }
         self.conn.execute(
             "UPDATE attachment_manifests SET fetch_until = ?2 WHERE message_id = ?1
-             AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND outgoing = 0 AND attachment_path IS NULL)",
+             AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND outgoing = 0 AND recalled=0 AND attachment_path IS NULL)",
             params![id, now + NOSTR_MEDIA_CHUNK_TTL_SECS],
         )?;
         Ok(())
@@ -175,14 +187,15 @@ impl Storage {
              FROM nostr_media_chunks c
              WHERE c.sender_pubkey <> ?1 AND c.updated_at >= ?2
                AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = c.message_id
-                   AND (m.outgoing = 1 OR m.attachment_path IS NOT NULL))
+                   AND (m.outgoing = 1 OR m.recalled = 1 OR m.attachment_path IS NOT NULL))
              GROUP BY c.sender_pubkey, c.message_id HAVING MAX(c.updated_at) <= ?3
              UNION ALL
              SELECT a.sender_pubkey, a.message_id, a.sha256, 0
              FROM attachment_manifests a JOIN messages m ON a.message_id = m.id
              JOIN conversations v ON v.id = m.conversation_id
              WHERE a.fetch_until > 0 AND a.fetch_until >= ?4 AND a.sender_pubkey <> ?1
-               AND m.outgoing = 0 AND m.attachment_path IS NULL AND v.request_state = 'accepted'
+               AND m.outgoing = 0 AND m.recalled=0 AND m.attachment_path IS NULL AND v.request_state = 'accepted'
+               AND m.conversation_id=a.conversation_id AND m.sender_id=a.sender_pubkey
                AND v.left_or_removed = 0 AND NOT EXISTS (SELECT 1 FROM nostr_media_chunks c
                    WHERE c.sender_pubkey = a.sender_pubkey AND c.message_id = a.message_id AND c.updated_at >= ?2)
              LIMIT 128",
@@ -296,18 +309,53 @@ impl Storage {
             .join(format!("{name}.corrupt.{}", crate::nostr::now_unix_secs()))
     }
 
-    pub(crate) fn has_active_group_avatar(
+    // 每次按实际所有者计算，删除、撤回、换头像都不需要维护第二份计数。
+    pub(super) fn init_media_references(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS media_root(prefix TEXT PRIMARY KEY);
+             DELETE FROM media_root;
+             CREATE TEMP VIEW IF NOT EXISTS media_refs AS
+                SELECT v AS hash, 'self' AS owner, 1 AS fixed FROM kv_meta WHERE k='avatar_sha256'
+                UNION ALL SELECT avatar_sha256, 'contact:'||id, 1 FROM contacts
+                  WHERE trust_state='mutual' AND avatar_sha256 IS NOT NULL
+                UNION ALL SELECT avatar_sha256, 'group:'||id, 1 FROM conversations
+                  WHERE kind='group' AND request_state='accepted' AND left_or_removed=0 AND avatar_sha256 IS NOT NULL
+                UNION ALL SELECT sha256, 'sticker:'||sha256, 1 FROM sticker_items
+                UNION ALL SELECT b.sha256, 'sent:'||m.id, 1 FROM media_root r
+                  JOIN media_blobs b JOIN messages m ON m.attachment_path=r.prefix||b.file_name
+                  WHERE m.outgoing=1 AND m.recalled=0
+                UNION ALL SELECT a.sha256, 'msg:'||m.id, 0 FROM attachment_manifests a
+                  JOIN messages m ON m.id=a.message_id WHERE m.outgoing=0 AND m.recalled=0;"
+        )?;
+        self.conn.execute(
+            "INSERT INTO media_root VALUES(?1)",
+            [self.media_dir.join("").to_string_lossy()],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO attachment_manifests(message_id,conversation_id,sender_pubkey,sha256,size_bytes)
+             SELECT m.id,m.conversation_id,m.sender_id,b.sha256,b.size_bytes
+             FROM media_root r JOIN media_blobs b JOIN messages m ON m.attachment_path=r.prefix||b.file_name
+             WHERE m.outgoing=0 AND m.recalled=0 AND length(m.sender_id)=64", [])?;
+        Ok(())
+    }
+
+    pub(crate) fn release_media_pin(
         &self,
-        hash: &str,
+        sha: &str,
         excluded: Option<&str>,
-    ) -> Result<bool, StorageError> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversations
-             WHERE kind = 'group' AND request_state = 'accepted' AND left_or_removed = 0
-               AND avatar_sha256 = ?1 AND id IS NOT ?2)",
-            params![hash, excluded],
-            |row| row.get(0),
-        )?)
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let held: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_refs WHERE hash=?1 AND fixed=1
+             AND owner NOT LIKE 'sent:%' AND owner IS NOT ('group:'||?2))",
+            params![sha, excluded],
+            |r| r.get(0),
+        )?;
+        if !held {
+            self.set_media_pinned(sha, false, now)?;
+            self.prune_media_to_quota()?;
+        }
+        Ok(())
     }
 
     pub fn media_dir(&self) -> &Path {
@@ -325,6 +373,9 @@ impl Storage {
             )
             .optional()?;
         if let Some((name, expected_size)) = row {
+            if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some(name.as_str()) {
+                return Ok(None);
+            }
             let p = self.media_dir.join(&name);
             match fs::metadata(&p) {
                 Ok(meta)
@@ -471,35 +522,10 @@ impl Storage {
             return Ok(());
         }
 
-        let outgoing_files: std::collections::HashSet<String> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT attachment_path FROM messages
-                 WHERE outgoing = 1 AND attachment_path IS NOT NULL",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok())
-                .filter_map(|p| {
-                    Path::new(&p)
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                })
-                .collect()
-        };
         let rows: Vec<(String, String, u64)> = self.query_all(
             "SELECT sha256, file_name, size_bytes FROM media_blobs
              WHERE pinned = 0 AND sha256 IS NOT ?1
-               AND sha256 NOT IN (
-                   SELECT v FROM kv_meta WHERE k = 'avatar_sha256'
-                   UNION ALL
-                   SELECT avatar_sha256 FROM contacts
-                   WHERE trust_state = 'mutual' AND avatar_sha256 IS NOT NULL
-                   UNION ALL
-                   SELECT avatar_sha256 FROM conversations
-                   WHERE kind = 'group' AND request_state = 'accepted'
-                     AND left_or_removed = 0 AND avatar_sha256 IS NOT NULL
-                   UNION ALL
-                   SELECT sha256 FROM sticker_items
-               )
+               AND sha256 NOT IN (SELECT hash FROM media_refs WHERE fixed=1 AND hash IS NOT NULL)
              ORDER BY last_used_at ASC",
             params![pending],
             |row| {
@@ -511,9 +537,11 @@ impl Storage {
             },
         )?;
         for (hash, filename, size) in rows {
-            if outgoing_files.contains(&filename) {
+            if Path::new(&filename).file_name().and_then(|s| s.to_str()) != Some(filename.as_str())
+            {
                 continue;
             }
+
             if quota.is_some_and(|limit| total <= limit) {
                 break;
             }

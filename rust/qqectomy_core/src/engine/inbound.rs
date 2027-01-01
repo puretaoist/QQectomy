@@ -165,6 +165,7 @@ impl EchoEngine {
         let storage = self.storage.clone();
         let keys = self.keys.clone();
         let hosted_bots = self.hosted_bots.clone();
+        let voice = self.voice.clone();
         let events = self.events.clone();
         let p2p_node = self.p2p_node.clone();
         let pool = self.nostr_pool.clone();
@@ -216,8 +217,20 @@ impl EchoEngine {
                             continue;
                         }
                         let mut count = 0;
+                        let mut requested = HashSet::new();
                         for (peer, id, sha, partial) in st.pending_media_fetches(&account, now).unwrap_or_default() {
                             let key = (account.clone(), peer.clone(), id.clone());
+                            if !partial {
+                                let Some((cid, sender, hash, _)) = st.attachment_manifest(&id).ok().flatten() else {continue};
+                                let Some(chat) = st.get_conversation(&cid).ok().flatten() else {continue};
+                                if sender != peer || hash != sha || !super::media::can_fetch(&chat, &account, &peer) {
+                                    continue;
+                                }
+                                if let Ok(Some(message)) = st.complete_from_manifest(&id) {
+                                    Self::push_event(&events, CoreEvent::MessageUpdated { message });
+                                    continue;
+                                }
+                            }
                             if fetch_cooldown.get(&key).is_some_and(|(until, _)| *until > tick)
                                 || (!online && !node.as_ref().is_some_and(|p| p.has_active_session(&peer)))
                                 || st.is_blocked_sender(Some(&peer), None).unwrap_or(true)
@@ -228,6 +241,9 @@ impl EchoEngine {
                                 let Ok(Some((_, _, missing))) = st.missing_nostr_media_chunks(&peer, &id) else { continue };
                                 Some(missing)
                             } else { None };
+                            if !partial && !requested.insert((peer.clone(), sha.clone())) {
+                                continue;
+                            }
                             let attempt = fetch_cooldown.get(&key).map_or(0, |(_, n)| *n);
                             let delay = [15, 45, 180, 900, 3600][attempt.min(4) as usize];
                             fetch_cooldown.insert(key, (tick + Duration::from_secs(delay), attempt + 1));
@@ -363,7 +379,9 @@ impl EchoEngine {
                             continue;
                         }
                         if let Ok(ctrl) = serde_json::from_str::<SocialControl>(raw_ctrl) {
-                            if let SocialControl::MediaFetch {
+                            if let SocialControl::Voice { packet } = ctrl {
+                                super::voice::receive(&voice, &storage, &events, &my_pk, &dec.sender_pubkey, packet);
+                            } else if let SocialControl::MediaFetch {
                                 message_id,
                                 sha256,
                                 missing_chunks,
@@ -658,6 +676,15 @@ impl EchoEngine {
                         });
                     }
 
+                    if !outgoing {
+                        let descriptor = inline_media.as_ref().map(|(d,_)|d)
+                            .or_else(||cached_ref_media.as_ref().map(|(d,_)|d));
+                        if let Some(d) = descriptor {
+                            if !st.record_attachment_manifest(&unified_mid,&conv_id,&dec.sender_pubkey,&d.sha256,d.size).unwrap_or(false) {
+                                continue;
+                            }
+                        }
+                    }
                     let (att_name, att_path, att_size) = if let Some((desc, bytes)) = inline_media {
                         if !outgoing {
                             let _ = st.mark_peer_has_media(
@@ -742,15 +769,9 @@ impl EchoEngine {
                             && !outgoing
                             && conv_kind == ConversationKind::Group
                         {
-                            let my_dn = st
-                                .get_meta("display_name")
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default();
-                            if super::mentions::mentions_user(
-                                &received.message.body,
-                                &my_dn,
-                                &my_pk,
+                            if crate::engine::mentions::addressed(
+                                &received.message.body, &received.message.sender_id, &my_pk,
+                                received.conversation.as_ref(),
                             ) {
                                 let _ = st.increment_unread_mentions(&conv_id);
                                 received.conversation = st.get_conversation(&conv_id).ok().flatten();

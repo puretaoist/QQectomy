@@ -76,6 +76,18 @@ impl EchoEngine {
             {
                 return Err("附件或动态表情暂不支持编辑正文".to_string());
             }
+            if existing.conversation_id.starts_with("grp:") {
+                let group = st
+                    .get_conversation(&existing.conversation_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("群聊不存在")?;
+                super::mentions::validate(
+                    trimmed,
+                    &my_pk,
+                    &group.members,
+                    group.group_owner.as_deref(),
+                )?;
+            }
             let updated = st
                 .edit_message(mid, &existing.sender_id, trimmed, now)
                 .map_err(|e| e.to_string())?
@@ -254,7 +266,10 @@ impl EchoEngine {
                 },
             );
             if let Some(conversation) = conv {
-                Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation });
+                Self::push_event(
+                    &self.events,
+                    CoreEvent::ConversationUpdated { conversation },
+                );
             }
         }
         Ok(json!({ "deleted": deleted }))
@@ -271,7 +286,10 @@ impl EchoEngine {
             (count, conv)
         };
         if let Some(conversation) = conv {
-            Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation });
+            Self::push_event(
+                &self.events,
+                CoreEvent::ConversationUpdated { conversation },
+            );
         }
         Ok(json!({ "cleared": count }))
     }
@@ -489,18 +507,25 @@ mod tests {
             .toggle_message_reaction("msg:01", "dm:peer1", "peer1", "👍", false)
             .unwrap()
             .unwrap();
-        assert_eq!(reacted.reactions.get("👍"), Some(&vec!["peer1".to_string()]));
+        assert_eq!(
+            reacted.reactions.get("👍"),
+            Some(&vec!["peer1".to_string()])
+        );
         let unreacted = store
             .toggle_message_reaction("msg:01", "dm:peer1", "peer1", "👍", true)
             .unwrap()
             .unwrap();
         assert!(unreacted.reactions.is_empty());
 
-        let read_list = store.mark_peer_read_up_to("dm:peer1", "me", 100, "msg:01").unwrap();
+        let read_list = store
+            .mark_peer_read_up_to("dm:peer1", "me", 100, "msg:01")
+            .unwrap();
         assert_eq!(read_list.len(), 1);
         assert_eq!(read_list[0].status, MessageStatus::Read);
 
-        let links = store.list_conversation_media("dm:peer1", "links", 10).unwrap();
+        let links = store
+            .list_conversation_media("dm:peer1", "links", 10)
+            .unwrap();
         assert_eq!(links.len(), 1);
 
         // 撤回后正文清空、不再出现在链接查询中

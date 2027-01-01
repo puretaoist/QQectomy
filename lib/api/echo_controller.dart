@@ -97,7 +97,11 @@ abstract class _EchoState extends ChangeNotifier {
   final _incoming = StreamController<EchoMessage>.broadcast();
   Stream<EchoMessage> get incomingMessages => _incoming.stream;
   final _botRequests = StreamController<EchoBotRequest>.broadcast();
+  final _voiceSignals = StreamController<CoreArgs>.broadcast();
+  Stream<CoreArgs> get voiceSignals => _voiceSignals.stream;
   Stream<EchoBotRequest> get botRequests => _botRequests.stream;
+  final _botReplyResults = StreamController<CoreArgs>.broadcast();
+  Stream<CoreArgs> get botReplyResults => _botReplyResults.stream;
 
   bool initialized = false;
   String? bootError;
@@ -977,6 +981,8 @@ class EchoController extends _EchoState
     _typingExpiryTimer?.cancel();
     _incoming.close();
     _botRequests.close();
+    _voiceSignals.close();
+    _botReplyResults.close();
     _recorder?.dispose();
     client.shutdown();
     super.dispose();

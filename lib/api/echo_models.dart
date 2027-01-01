@@ -1,6 +1,8 @@
 /// L3 纯 Dart 数据模型（与 Rust `rust/echo_core/src/models.dart` 一一对应）。
 library;
 
+import 'mention_document.dart';
+
 String _s(Map<String, dynamic> j, String k, [String d = '']) =>
     (j[k] ?? d) as String;
 int _i(Map<String, dynamic> j, String k, [int d = 0]) =>
@@ -412,6 +414,7 @@ class EchoMessage {
   final String senderId;
   final String senderName;
   final String body;
+  final String? mentionSource;
   final TransportKind transport;
   final bool encrypted;
   final bool outgoing;
@@ -478,6 +481,7 @@ class EchoMessage {
     required this.senderId,
     required this.senderName,
     required this.body,
+    this.mentionSource,
     required this.transport,
     required this.encrypted,
     required this.outgoing,
@@ -516,7 +520,10 @@ class EchoMessage {
         conversationId: _s(j, 'conversation_id'),
         senderId: _s(j, 'sender_id'),
         senderName: _s(j, 'sender_name'),
-        body: _s(j, 'body'),
+        body: _s(j, 'conversation_id').startsWith('grp:')
+            ? MentionDocument.display(_s(j, 'body')) : _s(j, 'body'),
+        mentionSource: _s(j, 'conversation_id').startsWith('grp:') && _s(j, 'body').contains('@{')
+            ? _s(j, 'body') : null,
         transport: TransportKind.fromWire(j['transport'] as String?),
         encrypted: _b(j, 'encrypted'),
         outgoing: _b(j, 'outgoing'),

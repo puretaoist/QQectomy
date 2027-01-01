@@ -5,9 +5,11 @@ import 'package:path_provider/path_provider.dart';
 
 import 'api/echo_controller.dart';
 import 'features/ai/ai_binding.dart';
+import 'features/voice/voice_bar.dart';
 import 'ui/pages/home_shell.dart';
 import 'ui/prefs/ui_prefs.dart';
 import 'ui/theme/telegram_theme.dart';
+import 'ui/widgets/telegram_avatar.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -53,7 +55,17 @@ class _EchoAppState extends ConsumerState<EchoApp> {
         final mq = MediaQuery.of(ctx);
         return MediaQuery(
           data: mq.copyWith(textScaler: TextScaler.linear(prefs.fontScale)),
-          child: child ?? const SizedBox.shrink(),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: AvatarRepairScope(
+                  onRepair: ctrl.repairAvatar,
+                  child: child ?? const SizedBox.shrink(),
+                ),
+              ),
+              const Positioned(top: 0, left: 0, right: 0, child: VoiceBar()),
+            ],
+          ),
         );
       },
       home: ctrl.appLocked

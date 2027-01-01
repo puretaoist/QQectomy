@@ -166,7 +166,7 @@ impl Storage {
             "UPDATE messages
              SET attachment_path = ?3, attachment_size = ?4
              WHERE id = ?1 AND conversation_id = ?2
-               AND attachment_path IS NULL AND outgoing = 0",
+               AND attachment_path IS NULL AND outgoing = 0 AND recalled = 0",
             params![message_id, conversation_id, path, size_bytes],
         )?;
         if changed == 0 {
@@ -210,6 +210,7 @@ impl Storage {
         };
         if let Some(existing) = self.message_by_id(message_id)? {
             if existing.outgoing
+                || existing.recalled
                 || existing.conversation_id != conv_id
                 || (existing.sender_id.len() == 64 && existing.sender_id != sender_pk)
             {
@@ -219,18 +220,11 @@ impl Storage {
         let Some(path) = self.find_media_by_sha256(&sha256)? else {
             return Ok(None);
         };
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Ok(None);
-        };
-        if bytes.len() as u64 != size || sha256_hex(&bytes) != sha256 {
+        // find_media_by_sha256 已流式校验，避免再次将大文件读入内存。
+        if std::fs::metadata(&path)?.len() != size {
             return Ok(None);
         }
-        self.complete_message_attachment(
-            message_id,
-            &conv_id,
-            &path.to_string_lossy(),
-            bytes.len() as i64,
-        )
+        self.complete_message_attachment(message_id, &conv_id, &path.to_string_lossy(), size as i64)
     }
 
     pub fn recover_interrupted_messages(&self) -> Result<(), StorageError> {
@@ -255,7 +249,11 @@ impl Storage {
         )?)
     }
 
-    pub fn awaiting_fallback(&self, id: &str, transport: TransportKind) -> Result<bool, StorageError> {
+    pub fn awaiting_fallback(
+        &self,
+        id: &str,
+        transport: TransportKind,
+    ) -> Result<bool, StorageError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM messages WHERE id = ?1 AND outgoing = 1
@@ -291,7 +289,9 @@ impl Storage {
 
     fn enqueue_outbox_retry(&self, id: &str, error: &str) {
         let now = crate::nostr::now_unix_secs();
-        let delay = if error.starts_with("部分接收者的中继投递未确认：") && error.contains("中继拒收") {
+        let delay = if error.starts_with("部分接收者的中继投递未确认：")
+            && error.contains("中继拒收")
+        {
             0
         } else {
             90
@@ -452,15 +452,11 @@ impl Storage {
         Ok(true)
     }
 
-    pub fn accept_recipient_channel(
-        &self,
-        message_id: &str,
-        email: bool,
-    ) -> Result<(), StorageError> {
+    pub fn accept_recipient(&self, message_id: &str, peer: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE message_recipients SET accepted = 1
-             WHERE message_id = ?1 AND (instr(pubkey, '@') > 0) = ?2",
-            params![message_id, email],
+             WHERE message_id = ?1 AND pubkey = ?2",
+            params![message_id, peer],
         )?;
         Ok(())
     }
@@ -615,7 +611,11 @@ impl Storage {
              LIMIT ?{lim_idx}",
             clauses.join(" AND ")
         );
-        self.query_all(&sql, rusqlite::params_from_iter(values.iter()), row_to_message)
+        self.query_all(
+            &sql,
+            rusqlite::params_from_iter(values.iter()),
+            row_to_message,
+        )
     }
 }
 
@@ -642,7 +642,10 @@ pub(super) fn message_preview(msg: &Message) -> String {
     if msg.body.starts_with("\x1eQQECTOMY_LOTTIE_V1:") {
         "[动态表情]".to_string()
     } else if !msg.body.is_empty() {
-        msg.body.chars().take(80).collect::<String>()
+        crate::engine::mentions::plain(&msg.body)
+            .chars()
+            .take(80)
+            .collect::<String>()
     } else if let Some(ref name) = msg.attachment_name {
         if is_sticker_attachment_name(name) {
             "[表情]".to_string()

@@ -12,6 +12,7 @@ class MentionCandidate {
   const MentionCandidate({
     required this.name,
     required this.insertText,
+    this.target,
     this.subtitle = '',
     this.avatarPath,
     this.isBot = false,
@@ -20,6 +21,7 @@ class MentionCandidate {
 
   final String name;
   final String insertText;
+  final String? target;
   final String subtitle;
   final String? avatarPath;
   final bool isBot;

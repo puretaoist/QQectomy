@@ -1,6 +1,38 @@
 //! 托管 Bot 的公开资料、头像分片与签名群成员同步。
 use super::*;
 
+impl HostedBotsState {
+    // 保留已验签的群版本与移除记录，防止重启后旧邀请重新激活 Bot。
+    pub(super) fn restore_groups(&mut self, st: &Storage) {
+        for bot in &self.bots {
+            let pk = &bot.pubkey_hex;
+            let Ok(Some(data)) = st.get_meta(&format!("bot_groups:{pk}")) else {
+                continue;
+            };
+            let Ok(groups) = serde_json::from_str::<HashMap<String, BotGroupState>>(&data) else {
+                continue;
+            };
+            for (id, group) in groups {
+                if self.groups.len() >= BOT_GROUPS_CAP {
+                    return;
+                }
+                self.groups.insert((pk.clone(), id), group);
+            }
+        }
+    }
+
+    fn persist_groups(&self, st: &Storage, pk: &str) -> bool {
+        let groups: HashMap<_, _> = self
+            .groups
+            .iter()
+            .filter(|((bot, _), _)| bot == pk)
+            .map(|((_, id), group)| (id, group))
+            .collect();
+        serde_json::to_string(&groups)
+            .is_ok_and(|data| st.set_meta(&format!("bot_groups:{pk}"), &data).is_ok())
+    }
+}
+
 fn send_bot_profile(
     pool: &Mutex<Option<NostrPool>>,
     kp: &EchoKeyPair,
@@ -189,7 +221,7 @@ pub(super) fn handle_bot_social_control(
             else {
                 return;
             };
-            if bot.access_mode == "owner_only" && sender_pk != owner_pk {
+            if group_id.is_empty() || group_id.len() > 128 {
                 return;
             }
             if !verify_group_state_sig_with_avatar(
@@ -209,13 +241,13 @@ pub(super) fn handle_bot_social_control(
             }
             {
                 let st = storage.guard();
+                let Ok(local) = st.get_conversation(&format!("grp:{group_id}")) else {
+                    return;
+                };
                 if st.media_dir() != expected_media
-                    || st
-                        .get_conversation(&format!("grp:{group_id}"))
-                        .ok()
-                        .flatten()
-                        .and_then(|c| c.group_owner)
-                        .is_some_and(|owner| owner != owner_pubkey)
+                    || local.as_ref().is_some_and(|c| {
+                        c.group_owner.as_ref() != Some(&owner_pubkey) || c.group_version > version
+                    })
                 {
                     return;
                 }
@@ -223,6 +255,12 @@ pub(super) fn handle_bot_social_control(
             let peers = {
                 let mut state = hosted_bots.guard();
                 let key = (bot.pubkey_hex.clone(), group_id);
+                if bot.access_mode == "owner_only"
+                    && sender_pk != owner_pk
+                    && !state.groups.contains_key(&key)
+                {
+                    return;
+                }
                 if state.owner_pk != owner_pk
                     || state
                         .groups
@@ -248,7 +286,10 @@ pub(super) fn handle_bot_social_control(
                         disbanded: removed,
                     },
                 );
-                if removed
+                let st = storage.guard();
+                if st.media_dir() != expected_media
+                    || !state.persist_groups(&st, &bot.pubkey_hex)
+                    || removed
                     || !fresh_trigger(ts, now)
                     || !state.allow_social_reply(&bot.pubkey_hex, sender_pk, "group", now)
                 {
@@ -282,6 +323,10 @@ pub(super) fn handle_bot_social_control(
             }
             if let Some(group) = state.groups.get_mut(&(bot.pubkey_hex.clone(), group_id)) {
                 group.members.retain(|m| m != &member_pubkey);
+                let st = storage.guard();
+                if st.media_dir() == expected_media {
+                    state.persist_groups(&st, &bot.pubkey_hex);
+                }
             }
         }
         _ => {}
@@ -320,7 +365,7 @@ fn publish_to_peers(
 ) {
     let marker = format!("bot_profile_queued:{}", bot.pubkey_hex);
     let version = bot.profile_version.to_string();
-    let mut peers: HashSet<String> = {
+    let peers = {
         let state = hosted.guard();
         if !state
             .find_bot(&bot.pubkey_hex)
@@ -328,27 +373,32 @@ fn publish_to_peers(
         {
             return;
         }
-        state
-            .groups
-            .iter()
-            .filter(|((pk, _), group)| pk == &bot.pubkey_hex && !group.disbanded)
-            .flat_map(|(_, group)| group.members.iter().cloned())
-            .collect()
-    };
-    {
         let st = storage.guard();
         if st.media_dir() != media
             || (!force && st.get_meta(&marker).ok().flatten().as_ref() == Some(&version))
         {
             return;
         }
-        peers.extend(bot_peers(&st, &bot.pubkey_hex));
+        let mut peers: HashSet<String> = bot_peers(&st, &bot.pubkey_hex).into_iter().collect();
+        let mut groups: HashSet<_> = state
+            .groups
+            .keys()
+            .filter(|(pk, _)| pk == &bot.pubkey_hex)
+            .map(|(_, id)| id.clone())
+            .collect();
         for group in st.list_conversations().unwrap_or_default() {
             if group.kind == ConversationKind::Group
                 && group.request_state == "accepted"
                 && !group.left_or_removed
                 && group.members.contains(&bot.pubkey_hex)
             {
+                if let Some(gid) = group.id.strip_prefix("grp:") {
+                    groups.insert(gid.to_owned());
+                }
+            }
+        }
+        for gid in groups {
+            if let Some(group) = resolve_group_state(&state, &st, &bot.pubkey_hex, &gid) {
                 peers.extend(group.members);
             }
         }
@@ -357,7 +407,8 @@ fn publish_to_peers(
                 && valid_avatar_sha256(pk)
                 && !st.is_blocked_sender(Some(pk), None).unwrap_or(true)
         });
-    }
+        peers
+    };
     let Ok(kp) = bot.keypair() else { return };
     let targets: Vec<_> = peers.into_iter().collect();
     if send_bot_profile(pool, &kp, bot, &targets, now) {
@@ -389,5 +440,58 @@ impl EchoEngine {
             now,
             true,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_bot_stays_removed_after_restart_even_with_local_group() {
+        let dir =
+            std::env::temp_dir().join(format!("qqectomy_bot_groups_{}", rand::random::<u64>()));
+        let engine = EchoEngine::open(&dir).unwrap();
+        engine.shutdown();
+        let owner = engine.keys.guard().pubkey_hex();
+        let bot = engine
+            .cmd_create_bot(owner.clone(), "Helper".into(), None, None, None)
+            .unwrap();
+        let pk = bot["pubkey_hex"].as_str().unwrap().to_owned();
+        let gid = crate::social::random_group_id();
+        let mut group = Conversation::empty(
+            format!("grp:{gid}"),
+            ConversationKind::Group,
+            "old".into(),
+            "accepted".into(),
+        );
+        group.group_owner = Some(owner.clone());
+        group.members = vec![owner.clone(), pk.clone()];
+        group.group_version = 1;
+        {
+            let mut state = engine.hosted_bots.guard();
+            let st = engine.storage.guard();
+            st.upsert_conversation(&group).unwrap();
+            state.groups.insert(
+                (pk.clone(), gid.clone()),
+                BotGroupState {
+                    owner,
+                    title: "old".into(),
+                    members: vec![],
+                    version: 2,
+                    disbanded: true,
+                },
+            );
+            assert!(state.persist_groups(&st, &pk));
+        }
+        engine.reload_hosted_bots();
+        {
+            let state = engine.hosted_bots.guard();
+            let st = engine.storage.guard();
+            assert!(state.groups.contains_key(&(pk.clone(), gid.clone())));
+            assert!(resolve_group_state(&state, &st, &pk, &gid).is_none());
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

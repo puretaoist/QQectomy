@@ -166,7 +166,13 @@ impl Storage {
                 mime = excluded.mime,
                 uses = MAX(sticker_items.uses, excluded.uses),
                 last_used = MAX(sticker_items.last_used, excluded.last_used)",
-            params![sha, item.mime, item.uses.max(0), item.last_used.max(0), now_secs],
+            params![
+                sha,
+                item.mime,
+                item.uses.max(0),
+                item.last_used.max(0),
+                now_secs
+            ],
         )?;
         self.set_media_pinned(&sha, true, now_secs)?;
         Ok(())
@@ -174,26 +180,9 @@ impl Storage {
 
     pub fn delete_sticker(&self, sha256: &str, now_secs: i64) -> Result<(), StorageError> {
         let sha = sha256.to_ascii_lowercase();
-        self.conn.execute(
-            "DELETE FROM sticker_items WHERE sha256 = ?1",
-            params![sha],
-        )?;
-        let still_avatar = self
-            .get_meta("avatar_sha256")
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(sha.as_str())
-            || self.has_active_group_avatar(&sha, None).unwrap_or(false)
-            || self
-                .list_contacts()
-                .unwrap_or_default()
-                .iter()
-                .any(|c| c.trust_state == "mutual" && c.avatar_sha256.as_deref() == Some(sha.as_str()));
-        if !still_avatar {
-            self.set_media_pinned(&sha, false, now_secs)?;
-            let _ = self.prune_media_to_quota();
-        }
+        self.conn
+            .execute("DELETE FROM sticker_items WHERE sha256 = ?1", params![sha])?;
+        self.release_media_pin(&sha, None, now_secs)?;
         Ok(())
     }
 }

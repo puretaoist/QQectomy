@@ -2,6 +2,20 @@ use super::proxy_ws::{parse_proxy_url, ProxyTarget};
 use super::*;
 
 #[test]
+fn group_progress_requires_all_chunks_per_recipient() {
+    let mut progress = RecipientProgress::default();
+    for peer in ["alice", "bob", "alice", "bob"] {
+        progress.add(peer);
+    }
+    assert!(!progress.complete("alice"));
+    assert!(!progress.complete("bob"));
+    assert!(progress.complete("bob"));
+    assert!(!progress.complete("bob"));
+    assert!(!progress.complete("unknown"));
+    assert!(progress.complete("alice"));
+}
+
+#[test]
 fn nip17_gift_wrap_and_unwrap_roundtrip() {
     let alice = EchoKeyPair::generate();
     let bob = EchoKeyPair::generate();
@@ -38,7 +52,11 @@ fn nip17_gift_wrap_and_unwrap_roundtrip() {
 
     let bob_wrap = wraps
         .iter()
-        .find(|w| w.tags.iter().any(|t| t.len() >= 2 && t[1] == bob.pubkey_hex()))
+        .find(|w| {
+            w.tags
+                .iter()
+                .any(|t| t.len() >= 2 && t[1] == bob.pubkey_hex())
+        })
         .unwrap();
     assert_ne!(bob_wrap.pubkey, alice.pubkey_hex());
 

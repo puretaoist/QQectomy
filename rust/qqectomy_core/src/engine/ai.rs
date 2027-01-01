@@ -5,7 +5,9 @@
 //! - 4 层硬防环：NIP-17 `["echo-bot", "1"]` 标签 + 自发屏蔽 + 本机托管 Bot 互拒 + 远端已知 `is_bot` 联系人屏蔽；
 //! - 创建者本地直通回环：与自己的 Bot 私聊/同群零延迟离线可用，绝不走 SMTP/邮箱通道。
 
+mod context;
 pub(super) mod dispatch;
+mod replies;
 pub(super) mod social;
 use self::social::handle_bot_social_control;
 use super::mentions::extract_bot_prompt;
@@ -92,9 +94,7 @@ fn normalize_bot_name(raw: &str) -> Result<String, String> {
 
 fn valid_bot_reply(body: &str) -> bool {
     let trimmed = body.trim();
-    !trimmed.is_empty()
-        && body.len() <= MAX_BOT_REPLY_BYTES
-        && !body.contains('\x1e')
+    !trimmed.is_empty() && body.len() <= MAX_BOT_REPLY_BYTES && !body.contains('\x1e')
 }
 
 fn first_p_tag(ev: &NostrEvent) -> Option<&str> {
@@ -107,7 +107,11 @@ fn first_p_tag(ev: &NostrEvent) -> Option<&str> {
     })
 }
 
-fn insert_bounded(set: &mut HashSet<(String, String)>, order: &mut VecDeque<(String, String)>, key: (String, String)) -> bool {
+fn insert_bounded(
+    set: &mut HashSet<(String, String)>,
+    order: &mut VecDeque<(String, String)>,
+    key: (String, String),
+) -> bool {
     if !set.insert(key.clone()) {
         return false;
     }
@@ -240,7 +244,7 @@ pub(super) struct HostedBotInfo {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BotGroupState {
     pub owner: String,
     pub title: String,
@@ -255,6 +259,8 @@ pub(super) struct HostedBotsState {
     pub bots: Vec<HostedBotRecord>,
     /// `(bot_pubkey, group_id) -> BotGroupState`
     pub groups: HashMap<(String, String), BotGroupState>,
+    pending: HashMap<(String, String), replies::Pending>,
+    context: context::BotContext,
     /// 已派发到前端的触发请求去重 `(bot_pubkey, message_id)`
     pub triggered_ids: HashSet<(String, String)>,
     pub triggered_order: VecDeque<(String, String)>,
@@ -276,6 +282,8 @@ impl HostedBotsState {
         self.owner_pk = owner_pk;
         self.bots = bots;
         self.groups.clear();
+        self.pending.clear();
+        self.context = context::BotContext::default();
         self.triggered_ids.clear();
         self.triggered_order.clear();
         self.replied_ids.clear();
@@ -302,7 +310,7 @@ impl HostedBotsState {
 
     fn check_quota(&self, bot: &HostedBotRecord, sender_pk: &str, now: i64) -> Result<(), String> {
         if bot.daily_limit > 0 && self.used_today(&bot.pubkey_hex, now) >= bot.daily_limit {
-            return Err("该 Bot 今日回复额度已用完".into());
+            return Err("该 Bot 今日模型调用额度已用完".into());
         }
         if bot.per_minute_limit > 0 {
             let cutoff = now.saturating_sub(60);
@@ -335,15 +343,6 @@ impl HostedBotsState {
             .or_default();
         hits.retain(|&ts| ts >= cutoff);
         hits.push(now);
-    }
-
-    fn record_daily_usage(&mut self, bot_pubkey: &str, now: i64) {
-        let day = utc_day(now);
-        self.daily_counts.retain(|(_, d), _| *d == day);
-        *self
-            .daily_counts
-            .entry((bot_pubkey.to_owned(), day))
-            .or_insert(0) += 1;
     }
 
     fn mark_triggered(&mut self, key: (String, String)) -> bool {
@@ -436,8 +435,20 @@ fn resolve_group_state(
 ) -> Option<BotGroupState> {
     let cached = state.groups.get(&(bot_pk.to_owned(), group_id.to_owned()));
     let cid = format!("grp:{group_id}");
-    let local = storage.get_conversation(&cid).ok().flatten();
+    let mut local = storage.get_conversation(&cid).ok()?;
     if let Some(g) = cached {
+        if let Some(conv) = &mut local {
+            if conv.group_owner.as_ref() != Some(&g.owner) {
+                return None;
+            }
+            if conv.group_version == g.version {
+                if g.disbanded {
+                    return None;
+                }
+                // 同版本时任一侧已处理退群，都不能再向该成员回发。
+                conv.members.retain(|pk| g.members.contains(pk));
+            }
+        }
         if local.as_ref().is_none_or(|c| c.group_version < g.version) {
             return (!g.disbanded && g.members.iter().any(|m| m == bot_pk)).then(|| g.clone());
         }
@@ -584,11 +595,7 @@ impl EchoEngine {
         Ok(parsed.bots)
     }
 
-    fn save_bots_to_vault(
-        &self,
-        account: &str,
-        bots: &[HostedBotRecord],
-    ) -> Result<(), String> {
+    fn save_bots_to_vault(&self, account: &str, bots: &[HostedBotRecord]) -> Result<(), String> {
         let (file, scope) = self.bots_vault_record(account)?;
         if bots.is_empty() {
             match std::fs::remove_file(&file) {
@@ -614,7 +621,9 @@ impl EchoEngine {
     pub(super) fn reload_hosted_bots(&self) {
         let owner_pk = self.keys.guard().pubkey_hex();
         let bots = self.load_bots_from_vault(&owner_pk).unwrap_or_default();
-        self.hosted_bots.guard().reset_for_account(owner_pk, bots);
+        let mut state = self.hosted_bots.guard();
+        state.reset_for_account(owner_pk, bots);
+        state.restore_groups(&self.storage.guard());
     }
 
     pub(super) fn enabled_bot_keypairs(&self) -> Vec<EchoKeyPair> {
@@ -699,7 +708,10 @@ impl EchoEngine {
             (contact, conv)
         };
         Self::push_event(&self.events, CoreEvent::ContactUpdated { contact });
-        Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation: conv });
+        Self::push_event(
+            &self.events,
+            CoreEvent::ConversationUpdated { conversation: conv },
+        );
         Ok(())
     }
 
@@ -713,6 +725,14 @@ impl EchoEngine {
             state.bots = bots.clone();
         }
         let st = self.storage.guard();
+        for bot in &bots {
+            let count = st
+                .bot_invocation_count(&bot.pubkey_hex, utc_day(now))
+                .map_err(|e| e.to_string())?;
+            state
+                .daily_counts
+                .insert((bot.pubkey_hex.clone(), utc_day(now)), count);
+        }
         let infos: Vec<HostedBotInfo> = bots
             .iter()
             .map(|b| b.to_public_info(state.used_today(&b.pubkey_hex, now), &st))
@@ -864,6 +884,10 @@ impl EchoEngine {
                 state.reset_for_account(account, bots);
             } else {
                 state.bots = bots;
+                state.clear_context(&bot_pubkey);
+                if !updated.enabled {
+                    state.pending.retain(|(pk, _), _| pk != &bot_pubkey);
+                }
             }
             state.used_today(&updated.pubkey_hex, now)
         };
@@ -993,6 +1017,12 @@ impl EchoEngine {
             let mut state = self.hosted_bots.guard();
             state.bots = bots;
             state.groups.retain(|(bpk, _), _| bpk != &bot_pubkey);
+            state.context.clear(&bot_pubkey);
+            state.pending.retain(|(bpk, _), _| bpk != &bot_pubkey);
+            let _ = self
+                .storage
+                .guard()
+                .delete_meta(&format!("bot_groups:{bot_pubkey}"));
         }
         if let Some(old) = old_sha.as_deref() {
             let st = self.storage.guard();
@@ -1042,9 +1072,15 @@ impl EchoEngine {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("无法重置独立 Bot 保险箱".into()),
         }
-        self.hosted_bots
-            .guard()
-            .reset_for_account(account, Vec::new());
+        let mut state = self.hosted_bots.guard();
+        for bot in &state.bots {
+            let _ = self
+                .storage
+                .guard()
+                .delete_meta(&format!("bot_groups:{}", bot.pubkey_hex));
+        }
+        state.reset_for_account(account, Vec::new());
+        drop(state);
         self.sync_bot_subscriptions();
         Ok(Value::Null)
     }
@@ -1139,7 +1175,10 @@ impl EchoEngine {
         };
         let (msg, updated_conv) = conv_after;
         if let Some(conversation) = updated_conv {
-            Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation });
+            Self::push_event(
+                &self.events,
+                CoreEvent::ConversationUpdated { conversation },
+            );
         }
 
         if bot.enabled {
@@ -1148,7 +1187,16 @@ impl EchoEngine {
                     let mut state = self.hosted_bots.guard();
                     let quota_ok = state.check_quota(&bot, &owner_pk, now).is_ok();
                     let accepted = quota_ok
-                        && state.mark_triggered((bot.pubkey_hex.clone(), msg_id.clone()));
+                        && state.owner_pk == owner_pk
+                        && state.remember_request(
+                            (bot.pubkey_hex.clone(), msg_id.clone()),
+                            &owner_pk,
+                            conversation_id,
+                            std::slice::from_ref(&owner_pk),
+                            None,
+                            &prompt,
+                            now,
+                        );
                     if accepted {
                         state.record_minute_hit(&bot.pubkey_hex, &owner_pk, now);
                     }
@@ -1176,166 +1224,6 @@ impl EchoEngine {
 
         Some(Ok(serde_json::to_value(msg).unwrap()))
     }
-
-    /// 以独立 Bot 账号密钥对签署并发送 AI 回复（始终带 `["echo-bot", "1"]` 标记、严禁 SMTP/邮箱、原子防重放）。
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn cmd_bot_reply(
-        &self,
-        account: String,
-        bot_pubkey: String,
-        conversation_id: String,
-        group_id: Option<String>,
-        group_title: Option<String>,
-        message_id: String,
-        recipients: Vec<String>,
-        reply: String,
-    ) -> Result<Value, String> {
-        if self.keys.guard().pubkey_hex() != account {
-            return Err("账号已切换".into());
-        }
-        if !valid_bot_reply(&reply) {
-            return Err("Bot 回复内容为空、过长或包含非法控制字符".into());
-        }
-        let mut clean_recipients = Vec::with_capacity(recipients.len().min(GROUP_MAX_MEMBERS));
-        for pk in recipients {
-            let trimmed = pk.trim();
-            if !valid_avatar_sha256(trimmed) || trimmed == bot_pubkey {
-                continue;
-            }
-            if !clean_recipients.iter().any(|x| x == trimmed) {
-                clean_recipients.push(trimmed.to_owned());
-            }
-        }
-        if clean_recipients.is_empty() || clean_recipients.len() > GROUP_MAX_MEMBERS {
-            return Err("Bot 回复缺少有效的公钥接收方".into());
-        }
-
-        let now = now_unix_secs();
-        let (bot, bot_kp) = {
-            let state = self.hosted_bots.guard();
-            if state.owner_pk != account {
-                return Err("账号已切换".into());
-            }
-            let bot = state
-                .find_bot(&bot_pubkey)
-                .cloned()
-                .ok_or_else(|| "目标 Bot 不存在".to_owned())?;
-            if !bot.enabled {
-                return Err("该 Bot 已停用".into());
-            }
-            let dedup_key = (bot_pubkey.clone(), message_id.clone());
-            if state.replied_ids.contains(&dedup_key) {
-                return Err("该触发消息已回复，禁止重复发送".into());
-            }
-            if bot.daily_limit > 0 && state.used_today(&bot_pubkey, now) >= bot.daily_limit {
-                return Err("该 Bot 今日回复额度已用完".into());
-            }
-            let kp = bot.keypair()?;
-            (bot, kp)
-        };
-
-        let includes_owner = clean_recipients.iter().any(|pk| pk == &account);
-        let remote_recipients: Vec<String> = clean_recipients
-            .iter()
-            .filter(|pk| *pk != &account)
-            .cloned()
-            .collect();
-
-        // 若包含远端接收方，先确认 Nostr 中继已连通再构造并发布（严禁自动降级邮箱）
-        let reply_msg_id = delivery::next_message_id(now);
-
-        if !remote_recipients.is_empty() {
-            let (_, wraps) = build_nip17_gift_wraps_with_bot_tag(
-                &bot_kp,
-                &remote_recipients,
-                reply.trim(),
-                group_id.as_deref(),
-                group_title.as_deref(),
-                Some(&reply_msg_id),
-                false,
-                now,
-                true,
-            )
-            .map_err(|e| format!("封装 Bot 加密消息失败: {e}"))?;
-            self.nostr_pool
-                .guard()
-                .as_ref()
-                .ok_or_else(|| "Nostr 中继未就绪，无法发送 Bot 回复".to_owned())?
-                .publish_events(&wraps)
-                .map_err(|e| format!("发送 Bot 回复失败: {e}"))?;
-        }
-
-        // 原子记录去重与每日额度消耗（在远端发送校验之后、本地落盘前）
-        {
-            let mut state = self.hosted_bots.guard();
-            let dedup_key = (bot_pubkey.clone(), message_id.clone());
-            if !state.mark_replied(dedup_key) {
-                return Err("该触发消息已回复，禁止重复发送".into());
-            }
-            state.record_daily_usage(&bot_pubkey, now);
-        }
-
-        // 若接收方包含创建者本人，直接写入创建者本地 SQLite，实现离线/零延迟渲染
-        let local_msg = if includes_owner {
-            let local_cid = if let Some(ref gid) = group_id {
-                format!("grp:{gid}")
-            } else {
-                format!("dm:{bot_pubkey}")
-            };
-            let msg = Message {
-                id: reply_msg_id.clone(),
-                conversation_id: local_cid.clone(),
-                sender_id: bot_pubkey.clone(),
-                sender_name: bot.name.clone(),
-                body: reply.trim().to_owned(),
-                transport: TransportKind::Nostr,
-                encrypted: true,
-                outgoing: false,
-                status: MessageStatus::Sent,
-                created_at: now,
-                attachment_name: None,
-                attachment_path: None,
-                attachment_size: 0,
-                error: None,
-                fallback_reason: None,
-                ..Message::default()
-            };
-            let conv_after = {
-                let st = self.storage.guard();
-                if st.get_conversation(&local_cid).ok().flatten().is_none()
-                    && group_id.is_none()
-                {
-                    let _ = st.upsert_conversation(&Conversation {
-                        peer_pubkey: Some(bot_pubkey.clone()),
-                        members: vec![account.clone(), bot_pubkey.clone()],
-                        ..Conversation::empty(
-                            local_cid.clone(),
-                            ConversationKind::Direct,
-                            bot.name.clone(),
-                            "accepted".to_owned(),
-                        )
-                    });
-                }
-                let _ = st.insert_message(&msg);
-                st.get_conversation(&local_cid).ok().flatten()
-            };
-            Self::push_event(&self.events, CoreEvent::NewMessage { message: msg.clone() });
-            if let Some(conversation) = conv_after {
-                Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation });
-            }
-            Some(msg)
-        } else {
-            None
-        };
-
-        Ok(json!({
-            "message_id": reply_msg_id,
-            "conversation_id": conversation_id,
-            "bot_pubkey": bot_pubkey,
-            "transport": "nostr",
-            "local_message": local_msg,
-        }))
-    }
 }
 
 #[cfg(test)]
@@ -1358,7 +1246,10 @@ mod tests {
         );
         // 群聊必须显式 @BotName 或 /ask@BotName
         assert_eq!(extract_bot_prompt("普通群聊消息", "helper", true), None);
-        assert_eq!(extract_bot_prompt("/ask 没有指定机器人", "helper", true), None);
+        assert_eq!(
+            extract_bot_prompt("/ask 没有指定机器人", "helper", true),
+            None
+        );
         assert_eq!(
             extract_bot_prompt("@Helper 总结一下", "helper", true).as_deref(),
             Some("总结一下")
@@ -1372,7 +1263,8 @@ mod tests {
 
     #[test]
     fn bot_lifecycle_encryption_isolation_and_local_loopback() {
-        let dir = std::env::temp_dir().join(format!("qqectomy_indep_bot_{}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("qqectomy_indep_bot_{}", rand::random::<u64>()));
         let engine = EchoEngine::open(&dir).unwrap();
         engine.shutdown();
         let owner = engine.keys.guard().pubkey_hex();
@@ -1412,7 +1304,10 @@ mod tests {
             .cmd_set_bot_avatar(owner.clone(), bot_pk.clone(), B64.encode(&valid_png))
             .unwrap();
         let expected_sha = sha256_hex(&valid_png);
-        assert_eq!(with_avatar["avatar_sha256"].as_str(), Some(expected_sha.as_str()));
+        assert_eq!(
+            with_avatar["avatar_sha256"].as_str(),
+            Some(expected_sha.as_str())
+        );
         assert!(with_avatar["avatar_path"].as_str().is_some());
         let c_after = engine
             .storage
@@ -1420,7 +1315,10 @@ mod tests {
             .find_contact_by_pubkey(&bot_pk)
             .unwrap()
             .unwrap();
-        assert_eq!(c_after.avatar_sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(
+            c_after.avatar_sha256.as_deref(),
+            Some(expected_sha.as_str())
+        );
         let cleared = engine
             .cmd_clear_bot_avatar(owner.clone(), bot_pk.clone())
             .unwrap();
@@ -1440,7 +1338,7 @@ mod tests {
             .cmd_save_bot(
                 owner.clone(),
                 bot_pk.clone(),
-                json!({"enabled": true, "daily_limit": 2}),
+                json!({"enabled": true, "daily_limit": 2, "model_config": {"context_enabled": true}}),
             )
             .unwrap();
         assert!(engine
@@ -1455,7 +1353,15 @@ mod tests {
         let _ = engine.poll_events();
         let dm_cid = format!("dm:{bot_pk}");
         let sent = engine
-            .send_message(dm_cid.clone(), "帮我写首诗".into(), None, None, None, false, None)
+            .send_message(
+                dm_cid.clone(),
+                "帮我写首诗".into(),
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
             .unwrap();
         let trigger_mid = sent["id"].as_str().unwrap().to_owned();
         let evs = engine.poll_events();
@@ -1468,18 +1374,46 @@ mod tests {
             } => Some((bot_pubkey.clone(), message_id.clone(), prompt.clone())),
             _ => None,
         });
-        assert_eq!(bot_req, Some((bot_pk.clone(), trigger_mid.clone(), "帮我写首诗".into())));
+        assert_eq!(
+            bot_req,
+            Some((bot_pk.clone(), trigger_mid.clone(), "帮我写首诗".into()))
+        );
 
         // 本地回复落盘成功，且重复回复同一触发消息被原子拒绝
+        assert!(engine
+            .cmd_begin_bot_request(
+                owner.clone(),
+                bot_pk.clone(),
+                "wrong".into(),
+                trigger_mid.clone()
+            )
+            .is_err());
+        let request_id = engine
+            .cmd_begin_bot_request(
+                owner.clone(),
+                bot_pk.clone(),
+                dm_cid.clone(),
+                trigger_mid.clone(),
+            )
+            .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(engine
+            .cmd_begin_bot_request(
+                owner.clone(),
+                bot_pk.clone(),
+                dm_cid.clone(),
+                trigger_mid.clone()
+            )
+            .is_err());
         let replied = engine
             .cmd_bot_reply(
                 owner.clone(),
                 bot_pk.clone(),
                 dm_cid.clone(),
-                None,
-                None,
                 trigger_mid.clone(),
-                vec![owner.clone()],
+                request_id.clone(),
                 "春眠不觉晓".into(),
             )
             .unwrap();
@@ -1488,14 +1422,61 @@ mod tests {
             .cmd_bot_reply(
                 owner.clone(),
                 bot_pk.clone(),
-                dm_cid,
-                None,
-                None,
+                dm_cid.clone(),
                 trigger_mid,
-                vec![owner.clone()],
+                request_id,
                 "重复回复".into(),
             )
             .is_err());
+
+        let follow_up = engine
+            .send_message(
+                dm_cid.clone(),
+                "再来一句".into(),
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let next = engine
+            .cmd_begin_bot_request(
+                owner.clone(),
+                bot_pk.clone(),
+                dm_cid.clone(),
+                follow_up["id"].as_str().unwrap().to_owned(),
+            )
+            .unwrap();
+        assert_eq!(
+            next["context"],
+            json!({"speaker": 0, "turns": [
+                {"speaker": 0, "question": "帮我写首诗", "answer": "春眠不觉晓"}
+            ]})
+        );
+        engine
+            .cmd_clear_bot_context(owner.clone(), bot_pk.clone())
+            .unwrap();
+        engine
+            .cmd_bot_reply(
+                owner.clone(),
+                bot_pk.clone(),
+                dm_cid.clone(),
+                follow_up["id"].as_str().unwrap().to_owned(),
+                next["request_id"].as_str().unwrap().to_owned(),
+                "处处闻啼鸟".into(),
+            )
+            .unwrap();
+        let question = context::Question::new(&owner, None, &[], "下一句").unwrap();
+        assert_eq!(
+            engine.hosted_bots.guard().context.history(
+                &bot_pk,
+                &dm_cid,
+                &question,
+                now_unix_secs()
+            )["turns"],
+            json!([])
+        );
 
         // 保险箱损坏可检测且 ResetBots 可安全清理恢复
         let vault_path = engine.bots_vault_record(&owner).unwrap().0;
@@ -1661,10 +1642,9 @@ mod tests {
             true,
         );
         assert!(handled_human);
-        assert!(engine
-            .poll_events()
-            .iter()
-            .any(|e| matches!(e, CoreEvent::BotRequest { prompt, .. } if prompt == "hello from human")));
+        assert!(engine.poll_events().iter().any(
+            |e| matches!(e, CoreEvent::BotRequest { prompt, .. } if prompt == "hello from human")
+        ));
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

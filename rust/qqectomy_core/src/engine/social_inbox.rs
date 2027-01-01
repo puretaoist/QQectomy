@@ -34,6 +34,7 @@ pub(super) fn handle_social_control(
     }
     let now = now_unix_secs();
     match ctrl {
+        SocialControl::Voice { .. } => {}
         SocialControl::DeliveryReceipt { message_id } => {
             if !allows_receipt(&st, my_pk, sender_pk, &message_id) {
                 return;
@@ -634,10 +635,7 @@ pub(super) fn handle_social_control(
             {
                 EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
                 if let Ok(Some(conversation)) = st.get_conversation(&conv_id) {
-                    EchoEngine::push_event(
-                        events,
-                        CoreEvent::ConversationUpdated { conversation },
-                    );
+                    EchoEngine::push_event(events, CoreEvent::ConversationUpdated { conversation });
                 }
             }
         }
@@ -673,10 +671,7 @@ pub(super) fn handle_social_control(
             if let Ok(Some(message)) = st.recall_message(&message_id, sender_pk) {
                 EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });
                 if let Ok(Some(conversation)) = st.get_conversation(&conv_id) {
-                    EchoEngine::push_event(
-                        events,
-                        CoreEvent::ConversationUpdated { conversation },
-                    );
+                    EchoEngine::push_event(events, CoreEvent::ConversationUpdated { conversation });
                 }
             }
         }
@@ -711,16 +706,13 @@ pub(super) fn handle_social_control(
             }
         }
         SocialControl::ReadReceipt {
-            up_to_ts,
-            up_to_id,
-            ..
+            up_to_ts, up_to_id, ..
         } => {
             if sender_pk == my_pk || !st.has_mutual_chat(sender_pk).unwrap_or(false) {
                 return;
             }
             let conv_id = format!("dm:{sender_pk}");
-            if let Ok(updated_list) =
-                st.mark_peer_read_up_to(&conv_id, my_pk, up_to_ts, &up_to_id)
+            if let Ok(updated_list) = st.mark_peer_read_up_to(&conv_id, my_pk, up_to_ts, &up_to_id)
             {
                 for message in updated_list {
                     EchoEngine::push_event(events, CoreEvent::MessageUpdated { message });

@@ -62,16 +62,19 @@ commands! {
         pin: Option<String>,
     } => cmd_export_bot_nsec,
     ResetBots { account: String } => cmd_reset_bots,
+    ClearBotContext { account: String, bot_pubkey: String } => cmd_clear_bot_context,
+    BeginBotRequest {
+        account: String,
+        bot_pubkey: String,
+        conversation_id: String,
+        message_id: String,
+    } => cmd_begin_bot_request,
     BotReply {
         account: String,
         bot_pubkey: String,
         conversation_id: String,
-        #[serde(default)]
-        group_id: Option<String>,
-        #[serde(default)]
-        group_title: Option<String>,
         message_id: String,
-        recipients: Vec<String>,
+        request_id: String,
         reply: String,
     } => cmd_bot_reply,
     ExportNsec { confirm: bool, pin: Option<String> } => cmd_export_nsec,
@@ -255,8 +258,17 @@ commands! {
     SyncEmailNow => cmd_sync_email_now,
 
     GetStorageStats => cmd_get_storage_stats,
+    VoiceAction {
+        account: String,
+        conversation_id: String,
+        action: String,
+        call_id: Option<String>,
+        peer: Option<String>,
+        sdp: Option<String>,
+    } => cmd_voice_action,
     SetMediaQuotaMb { quota_mb: u64 } => cmd_set_media_quota_mb,
     ClearMediaCache => cmd_clear_media_cache,
+    FetchMedia { account: String, conversation_id: String, message_id: String } => cmd_fetch_media,
     ListStickers { limit: Option<usize> } => cmd_list_stickers,
     SaveSticker {
         #[serde(default)]

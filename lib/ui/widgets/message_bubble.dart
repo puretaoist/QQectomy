@@ -15,6 +15,7 @@ import '../theme/telegram_theme.dart';
 import 'bubble_text_layout.dart';
 import 'chat_search_bar.dart';
 import 'media_viewers.dart';
+import 'media_retry.dart';
 import 'reaction_bar.dart';
 import 'rich_message_text.dart';
 import 'telegram_avatar.dart';
@@ -203,6 +204,7 @@ class MessageBubble extends StatelessWidget {
                       .round()
                       .clamp(360, 768),
                   fit: BoxFit.contain,
+                  errorBuilder: (_, _, _) => MediaRetry(message),
                 );
       return Padding(
         padding: EdgeInsets.only(
@@ -591,7 +593,9 @@ class MessageBubble extends StatelessWidget {
     final hasLocalFile =
         path != null && path.isNotEmpty && File(path).existsSync();
 
-    if (kind == MediaKind.image && hasLocalFile) {
+    if (!hasLocalFile) return MediaRetry(message);
+
+    if (kind == MediaKind.image) {
       return GestureDetector(
         onTap: () {
           Navigator.of(context).push(
@@ -610,13 +614,14 @@ class MessageBubble extends StatelessWidget {
               height: 185,
               cacheWidth: 512,
               fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => MediaRetry(message),
             ),
           ),
         ),
       );
     }
 
-    if (kind == MediaKind.video && hasLocalFile) {
+    if (kind == MediaKind.video) {
       return InkWell(
         onTap: () {
           Navigator.of(context).push(
@@ -655,7 +660,7 @@ class MessageBubble extends StatelessWidget {
       );
     }
 
-    if (kind == MediaKind.audio && hasLocalFile) {
+    if (kind == MediaKind.audio) {
       return EchoAudioPlayerTile(
         key: ValueKey<String>(path),
         pathOrUrl: path,
@@ -666,7 +671,7 @@ class MessageBubble extends StatelessWidget {
     }
 
     return InkWell(
-      onTap: hasLocalFile ? () => openAttachmentExternal(context, path) : null,
+      onTap: () => openAttachmentExternal(context, path),
       borderRadius: BorderRadius.circular(8),
       child: Container(
         margin: const EdgeInsets.only(bottom: 6),

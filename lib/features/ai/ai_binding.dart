@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../../ffi/cmd.dart';
 import '../../ffi/echo_core_client.dart';
+import 'ai_context.dart';
 import 'ai_models.dart';
 import 'ai_session.dart';
 
@@ -167,15 +170,57 @@ class EchoBotManagerGateway implements BotManagerGateway {
   }
 
   @override
-  Future<void> reply(EchoBotRequest req, String body) async {
-    await _command(Cmd.botReply, <String, dynamic>{
+  Future<void> clearContext(String botPubkey) async {
+    await _command(Cmd.clearBotContext, {'bot_pubkey': botPubkey});
+  }
+
+  @override
+  Future<BotInvocation> begin(EchoBotRequest req) async {
+    final raw = await _command(Cmd.beginBotRequest, <String, dynamic>{
       'bot_pubkey': req.botPubkey,
       'conversation_id': req.conversationId,
-      'group_id': ?req.groupId,
-      'group_title': ?req.groupTitle,
       'message_id': req.messageId,
-      'recipients': req.recipients,
-      'reply': body,
     });
+    return BotInvocation.fromCore(raw);
+  }
+
+  @override
+  Future<bool> reply(EchoBotRequest req, String requestId, String body) async {
+    // 先订阅再发命令，避免快速失败或成功的回执早于命令返回。
+    final result = Completer<String?>();
+    final subscription = _ctrl.botReplyResults.listen(
+      (event) {
+        if (event['bot_pubkey'] == req.botPubkey &&
+            event['request_id'] == requestId &&
+            !result.isCompleted) {
+          result.complete(event['error'] as String?);
+        }
+      },
+      onDone: () {
+        if (!result.isCompleted) result.complete('账号已关闭');
+      },
+    );
+    try {
+      final raw = await _command(Cmd.botReply, <String, dynamic>{
+        'bot_pubkey': req.botPubkey,
+        'conversation_id': req.conversationId,
+        'message_id': req.messageId,
+        'request_id': requestId,
+        'reply': body,
+      });
+      if (raw is! Map || raw['message_id'] != requestId) {
+        throw const AiFailure('Bot 回复标识不匹配');
+      }
+      if (raw['pending'] != true) return false;
+      final error = await result.future.timeout(
+        const Duration(seconds: 75),
+        onTimeout: () => '中继确认超时，回复可能已送达',
+      );
+      if (!active) throw const AiFailure('账号已切换或锁定');
+      if (error != null) throw AiFailure(error);
+      return true;
+    } finally {
+      await subscription.cancel();
+    }
   }
 }
