@@ -39,7 +39,7 @@ class BotSession extends ChangeNotifier {
   final _seen = <String>{};
   final _recent = <({String peer, int time})>[];
 
-  BotSession(this._gateway, {this.createRequest = ChatCompletionsRequest.new}) {
+  BotSession(this._gateway, {this.createRequest = HttpAiRequest.new}) {
     loaded = _load();
     _subscription = _gateway.incoming.listen(_onMessage);
   }
@@ -193,13 +193,14 @@ class BotSession extends ChangeNotifier {
     Future<String> collect() async {
       final out = StringBuffer();
       await for (final part in request.stream(next, prompt)) {
-        out.write(part);
-        if (out.length > aiReplyLimit) {
-          return '${String.fromCharCodes(out.toString().runes.take(aiReplyLimit))}…';
-        }
+        // 达到显示上限后仍要等协议结束事件，避免把中断的生成当作成功。
+        if (out.length <= aiReplyLimit * 2) out.write(part);
       }
       final result = out.toString().trim();
       if (result.isEmpty) throw const AiFailure('模型没有返回文字');
+      if (result.runes.length > aiReplyLimit) {
+        return '${String.fromCharCodes(result.runes.take(aiReplyLimit))}…';
+      }
       return result;
     }
 
@@ -212,7 +213,7 @@ class BotSession extends ChangeNotifier {
     } on IOException {
       throw const AiFailure('无法连接模型，请检查网络、证书和代理');
     } on Object {
-      throw const AiFailure('模型响应不符合 Chat Completions 格式');
+      throw const AiFailure('模型响应格式不匹配，请核对接口类型');
     } finally {
       request.close();
       if (identical(request, _request)) _request = null;

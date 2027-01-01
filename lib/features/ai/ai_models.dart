@@ -44,7 +44,7 @@ class AiConfig {
     }
     final path = url.path.replaceFirst(RegExp(r'/+$'), '');
     return url.replace(
-      path: path.endsWith('/chat/completions')
+      path: path.endsWith('/chat/completions') || path.endsWith('/responses')
           ? path
           : '$path/chat/completions',
     );
@@ -53,6 +53,7 @@ class AiConfig {
   static bool _local(Uri uri) =>
       const ['127.0.0.1', '::1', 'localhost'].contains(uri.host);
   bool get local => _local(endpoint);
+  bool get usesResponses => endpoint.path.endsWith('/responses');
   String get label => '@$name · ${local ? "本机模型" : endpoint.host} · $model';
 
   String? question(EchoMessage msg, String account, int now) {
