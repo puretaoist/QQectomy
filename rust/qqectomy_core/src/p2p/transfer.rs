@@ -52,6 +52,9 @@ pub(super) struct OutgoingTransfer {
     pub(super) srtt_ms: f64,
     pub(super) rttvar_ms: f64,
     pub(super) has_rtt: bool,
+    pub(super) min_rtt_ms: f64,
+    pub(super) min_rtt_window_ms: f64,
+    pub(super) min_rtt_window_start: Instant,
     pub(super) last_progress_bytes: u64,
     pub(super) last_progress_at: Instant,
     pub(super) last_effective_progress_at: Instant,
@@ -124,16 +127,34 @@ impl OutgoingTransfer {
         Some(&self.retransmit_buf[..filled])
     }
 
-    pub(super) fn record_rtt_sample(&mut self, sample_ms: f64) {
+    pub(super) fn record_rtt_sample(&mut self, now: Instant, sample_ms: f64) {
         let clamped = sample_ms.clamp(1.0, 2000.0);
         if !self.has_rtt {
             self.srtt_ms = clamped;
             self.rttvar_ms = clamped * 0.5;
+            self.min_rtt_ms = clamped;
+            self.min_rtt_window_ms = clamped;
+            self.min_rtt_window_start = now;
             self.has_rtt = true;
         } else {
             let err = (self.srtt_ms - clamped).abs();
             self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * err;
             self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * clamped;
+            if clamped < self.min_rtt_ms {
+                self.min_rtt_ms = clamped;
+            }
+            if clamped < self.min_rtt_window_ms {
+                self.min_rtt_window_ms = clamped;
+            }
+            if now.saturating_duration_since(self.min_rtt_window_start)
+                >= Duration::from_secs(MIN_RTT_WINDOW_SECS)
+            {
+                if self.min_rtt_window_ms > self.min_rtt_ms {
+                    self.min_rtt_ms += (self.min_rtt_window_ms - self.min_rtt_ms) / 8.0;
+                }
+                self.min_rtt_window_ms = clamped;
+                self.min_rtt_window_start = now;
+            }
         }
     }
 
@@ -147,13 +168,77 @@ impl OutgoingTransfer {
         }
     }
 
-    pub(super) fn on_loss_event(&mut self, now: Instant) {
+    /// 弱网感知拥塞退避（借鉴 EasyTier 排队延迟基线区分无线随机丢包与真实拥塞）：
+    /// - 仅在 RTO 超时或 `srtt > min_rtt * 1.8 + 15ms`（路由器排队膨胀）时腰斩 `cwnd`；
+    /// - 无线随机丢包（快速重传且延迟贴近基线）仅温和降至 `7/8`，防止 4G/Wi-Fi 1~3% 丢包打崩吞吐。
+    pub(super) fn on_loss_event(&mut self, now: Instant, is_rto: bool) {
         let min_gap = Duration::from_millis(self.srtt_ms.max(30.0) as u64);
         if now.duration_since(self.last_congestion_reduce) >= min_gap {
-            self.ssthresh = ((self.cwnd * 3) / 4).max(P2P_MIN_CWND);
-            self.cwnd = self.ssthresh;
+            let queue_bloated = self.has_rtt && self.srtt_ms > self.min_rtt_ms * 1.8 + 15.0;
+            let next_cwnd = if !is_rto && !queue_bloated {
+                ((self.cwnd * 7) / 8).max(P2P_MIN_CWND)
+            } else {
+                (self.cwnd / 2).max(P2P_MIN_CWND)
+            };
+            self.ssthresh = next_cwnd;
+            self.cwnd = next_cwnd;
             self.cwnd_ack_acc = 0;
             self.last_congestion_reduce = now;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(file: File, cwnd: usize, now: Instant) -> Self {
+        let (done_tx, _done_rx) = oneshot::channel();
+        Self {
+            offer: P2pFileOffer {
+                transfer_id: "t-test".to_string(),
+                message_id: "m-test".to_string(),
+                conversation_id: "dm:peer".to_string(),
+                group_id: None,
+                group_title: None,
+                body: String::new(),
+                created_at: 0,
+                descriptor: crate::models::ContentDescriptor {
+                    sha256: "0".repeat(64),
+                    mime: "application/octet-stream".to_string(),
+                    size: 1024,
+                    file_name: "test.bin".to_string(),
+                },
+            },
+            peer_pubkey: "peer".to_string(),
+            file,
+            read_buf: Vec::new(),
+            read_buf_start: 0,
+            read_buf_len: 0,
+            retransmit_buf: Vec::new(),
+            chunk_size: P2P_CHUNK_SIZE,
+            accepted: true,
+            acked_offset: 0,
+            frontier_offset: 0,
+            inflight: BTreeMap::new(),
+            retransmit_queue: VecDeque::new(),
+            retransmit_set: HashSet::new(),
+            cwnd,
+            ssthresh: P2P_MAX_CWND,
+            cwnd_ack_acc: 0,
+            last_congestion_reduce: now,
+            srtt_ms: 40.0,
+            rttvar_ms: 20.0,
+            has_rtt: false,
+            min_rtt_ms: 40.0,
+            min_rtt_window_ms: 40.0,
+            min_rtt_window_start: now,
+            last_progress_bytes: 0,
+            last_progress_at: now,
+            last_effective_progress_at: now,
+            started_at: now,
+            connect_timeout: Duration::from_secs(8),
+            last_tx: now,
+            last_rx: now,
+            done_retries: 0,
+            done_sent: false,
+            done_tx,
         }
     }
 }
@@ -412,6 +497,9 @@ impl P2pActor {
                 srtt_ms: 40.0,
                 rttvar_ms: 20.0,
                 has_rtt: false,
+                min_rtt_ms: 40.0,
+                min_rtt_window_ms: 40.0,
+                min_rtt_window_start: now,
                 last_progress_bytes: 0,
                 last_progress_at: now,
                 last_effective_progress_at: now,
@@ -536,6 +624,20 @@ impl P2pActor {
                     .pending_text_acks
                     .remove(&(peer_pubkey.to_string(), message_id))
                 {
+                    if tx.retries == 0 {
+                        let now = Instant::now();
+                        let sample_ms = now.saturating_duration_since(tx.started).as_secs_f64() * 1000.0;
+                        let should_publish = self
+                            .sessions_by_peer
+                            .get_mut(peer_pubkey)
+                            .is_some_and(|s| {
+                                s.health.record_rtt(now, sample_ms);
+                                s.health.should_publish_metrics()
+                            });
+                        if should_publish {
+                            self.publish_status();
+                        }
+                    }
                     let _ = tx.reply.send(Ok(()));
                 }
             }
@@ -610,7 +712,15 @@ impl P2pActor {
                     .send_control_frame(peer_pubkey, &ControlFrame::KeepaliveAck)
                     .await;
             }
-            ControlFrame::KeepaliveAck => {}
+            ControlFrame::KeepaliveAck => {
+                let should_publish = self.sessions_by_peer.get_mut(peer_pubkey).is_some_and(|s| {
+                    s.health.on_keepalive_ack(Instant::now());
+                    s.health.should_publish_metrics()
+                });
+                if should_publish {
+                    self.publish_status();
+                }
+            }
             ControlFrame::Close => {
                 if let Some(old) = self.sessions_by_peer.remove(peer_pubkey) {
                     self.peer_by_session.remove(&old.session_id);
@@ -912,6 +1022,7 @@ impl P2pActor {
     ) {
         let mut progress_ev: Option<(P2pFileOffer, u64)> = None;
         let mut should_pump = false;
+        let mut observed_rtt_ms: Option<f64> = None;
         let now = Instant::now();
         if let Some(t) = self.outgoing_transfers.get_mut(transfer_id) {
             if t.peer_pubkey != peer_pubkey {
@@ -953,7 +1064,8 @@ impl P2pActor {
                 t.retransmit_set.remove(&off);
             }
             if let Some(sample) = rtt_sample_ms {
-                t.record_rtt_sample(sample);
+                t.record_rtt_sample(now, sample);
+                observed_rtt_ms = Some(sample);
             }
 
             let cum_advanced = clamped_cum > t.acked_offset;
@@ -1011,7 +1123,7 @@ impl P2pActor {
                     }
                 }
                 if loss_triggered {
-                    t.on_loss_event(now);
+                    t.on_loss_event(now, false);
                 }
             } else if !cum_advanced
                 && sack_ranges.is_empty()
@@ -1028,7 +1140,7 @@ impl P2pActor {
                     {
                         first_chunk.dup_sacks = 0;
                         t.retransmit_queue.push_back((first_off, first_chunk.len));
-                        t.on_loss_event(now);
+                        t.on_loss_event(now, false);
                         should_pump = true;
                     }
                 }
@@ -1044,6 +1156,15 @@ impl P2pActor {
                 t.last_progress_bytes = t.acked_offset;
                 t.last_progress_at = now;
                 progress_ev = Some((t.offer.clone(), t.acked_offset));
+            }
+        }
+        if let Some(sample) = observed_rtt_ms {
+            let should_publish = self.sessions_by_peer.get_mut(peer_pubkey).is_some_and(|s| {
+                s.health.record_rtt(now, sample);
+                s.health.should_publish_metrics()
+            });
+            if should_publish {
+                self.publish_status();
             }
         }
         if let Some((offer, bytes)) = progress_ev {
@@ -1168,6 +1289,9 @@ impl P2pActor {
                     Err(_) => break,
                 }
             }
+            if !pkts.is_empty() {
+                sess.tx_since_rx.get_or_insert(now);
+            }
             (pkts, addr, aux)
         };
 
@@ -1266,7 +1390,7 @@ impl P2pActor {
                 continue;
             }
             if timed_out_any {
-                t.on_loss_event(now);
+                t.on_loss_event(now, true);
             }
             if !t.retransmit_queue.is_empty()
                 || (t.frontier_offset < total && t.inflight.len() < t.cwnd)

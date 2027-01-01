@@ -212,10 +212,13 @@ void showConversationInfoSheet(
               builder: (_) {
                 final peer = ctrl.p2pStatus.peerStatus(conv.peerPubkey);
                 final connected = peer != null && peer.connected;
+                final quality = connected ? peer.qualitySummary : '';
                 final desc = ctrl.p2pStatus.blockedByProxy
                     ? '已因代理隐私策略禁用'
                     : connected
-                        ? '${peer.pathLabel}（${peer.remoteAddr}）'
+                        ? quality.isNotEmpty
+                            ? '${peer.pathLabel}（${peer.remoteAddr}）· $quality'
+                            : '${peer.pathLabel}（${peer.remoteAddr}）'
                         : '未直连 · 本机 ${ctrl.p2pStatus.natTypeLabel}';
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,

@@ -34,7 +34,7 @@ Future<void> showMessageActionPopup(
       barrierDismissible: false,
       transitionDuration: Duration.zero,
       reverseTransitionDuration: Duration.zero,
-      pageBuilder: (routeCtx, _, __) => _MessageActionPopup(
+      pageBuilder: (routeCtx, _, _) => _MessageActionPopup(
         anchor: anchor,
         outgoing: outgoing,
         items: items,

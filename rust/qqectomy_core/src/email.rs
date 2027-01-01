@@ -17,8 +17,6 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor};
 use mail_parser::{HeaderValue as MpHeaderValue, MessageParser, MimeHeaders};
-use rustls::{ClientConfig, RootCertStore};
-use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -567,12 +565,7 @@ struct ImapConn {
 
 impl ImapConn {
     async fn connect(host: &str, port: u16) -> Result<Self, EmailError> {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let connector = TlsConnector::from(crate::tls_client_config());
 
         let tcp = tokio::time::timeout(
             Duration::from_secs(15),

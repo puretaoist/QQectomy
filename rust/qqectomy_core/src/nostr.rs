@@ -28,7 +28,6 @@ use nostr_sdk::relay::{
 };
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
 use rand::Rng;
-use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -36,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -1403,19 +1402,7 @@ impl WebSocketTransport for ProxyWsTransport {
             let _ = tcp.set_nodelay(true);
 
             let connector = if tls {
-                static TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-                let tls_cfg = TLS_CLIENT_CONFIG
-                    .get_or_init(|| {
-                        let mut roots = RootCertStore::empty();
-                        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                        Arc::new(
-                            ClientConfig::builder()
-                                .with_root_certificates(roots)
-                                .with_no_client_auth(),
-                        )
-                    })
-                    .clone();
-                Some(Connector::Rustls(tls_cfg))
+                Some(Connector::Rustls(crate::tls_client_config()))
             } else {
                 Some(Connector::Plain)
             };

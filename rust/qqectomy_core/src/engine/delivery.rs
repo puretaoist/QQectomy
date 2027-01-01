@@ -617,7 +617,7 @@ impl SendContext {
             .map(|n| n.status())
             .unwrap_or_default();
         let mut p2p_available = p2p_status.enabled && !p2p_status.blocked_by_proxy;
-        let mut p2p_active_session = p2p_available
+        let p2p_active_session = p2p_available
             && p2p_node_opt.as_ref().is_some_and(|n| {
                 if conv.kind == ConversationKind::Direct {
                     nostr_recipients
@@ -628,8 +628,9 @@ impl SendContext {
                         && nostr_recipients.iter().all(|pk| n.has_active_session(pk))
                 }
             });
-        // 连续 P2P 建连失败处于阶梯冷却期（30/60/120s）且存在可用降级通道时，直接走降级通道避免反复白等
+        // 连续 P2P 建连失败处于阶梯冷却期（30/60/120s）且当前并无已连通热会话时，跳过冷打洞直接走降级通道，绝不误杀已直连的热会话
         if p2p_available
+            && !p2p_active_session
             && conv.kind == ConversationKind::Direct
             && nostr_recipients
                 .first()
@@ -642,7 +643,6 @@ impl SendContext {
             };
             if has_fast_fallback {
                 p2p_available = false;
-                p2p_active_session = false;
             }
         }
 

@@ -326,23 +326,20 @@ impl P2pActor {
         !self.local_cands_v6.is_empty() || self.public_addr_v6.is_some()
     }
 
-    pub(super) fn status_nat_type(&self) -> NatType {
-        if self.has_global_ipv6() {
-            NatType::Open
+    pub(super) fn status_nat_type_str(&self) -> &'static str {
+        if self.nat_type_v4 != NatType::Unknown {
+            self.nat_type_v4.as_status_str()
+        } else if self.has_global_ipv6() {
+            "ipv6_only"
         } else {
-            self.nat_type_v4
+            self.nat_type_v4.as_status_str()
         }
     }
 
-    /// 供信令协商使用的 NAT 类型：优先报告 IPv4 NAT 分类以驱动 Cone↔Symmetric 打洞。
+    /// 供信令协商使用的 NAT 类型：只报告真实 IPv4 NAT 分类，
+    /// 绝不因本机存在公网 IPv6 就把 IPv4 错报成 Open，避免阻断 IPv4 对称打洞。
     pub(super) fn signal_nat_type(&self) -> Option<NatType> {
-        if self.nat_type_v4 != NatType::Unknown {
-            Some(self.nat_type_v4)
-        } else if self.has_global_ipv6() {
-            Some(NatType::Open)
-        } else {
-            None
-        }
+        (self.nat_type_v4 != NatType::Unknown).then_some(self.nat_type_v4)
     }
 
     pub(super) fn all_candidates(&self) -> Vec<P2pCandidate> {
@@ -401,6 +398,8 @@ impl P2pActor {
                 connected: s.connected,
                 last_seen_at: s.last_seen_unix,
                 path_kind: classify_path_kind(s.remote_addr, s.aux_socket.is_some()).to_string(),
+                rtt_ms: s.health.rtt_ms_rounded(),
+                loss_rate_pct: s.health.loss_rate_pct(),
             })
             .collect();
         let mut ipv6_candidates: Vec<String> = self
@@ -421,7 +420,7 @@ impl P2pActor {
             local_candidates: self.local_cands.iter().map(|c| c.addr.clone()).collect(),
             public_candidate: self.public_addr.map(|a| a.to_string()),
             ipv6_candidates,
-            nat_type: self.status_nat_type().as_status_str().to_string(),
+            nat_type: self.status_nat_type_str().to_string(),
             strict_proxy_privacy: false,
             active_peers,
         };

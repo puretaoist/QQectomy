@@ -113,10 +113,11 @@ class UiPrefs {
   );
 }
 
-class UiPrefsNotifier extends StateNotifier<UiPrefs> {
-  UiPrefsNotifier() : super(const UiPrefs());
-
+class UiPrefsNotifier extends Notifier<UiPrefs> {
   File? _file;
+
+  @override
+  UiPrefs build() => const UiPrefs();
 
   Future<void> bindDirectory(String dirPath) async {
     _file = File('$dirPath${Platform.pathSeparator}ui_prefs.json');
@@ -194,8 +195,8 @@ class UiPrefsNotifier extends StateNotifier<UiPrefs> {
   }
 }
 
-final uiPrefsProvider = StateNotifierProvider<UiPrefsNotifier, UiPrefs>(
-  (_) => UiPrefsNotifier(),
+final uiPrefsProvider = NotifierProvider<UiPrefsNotifier, UiPrefs>(
+  UiPrefsNotifier.new,
 );
 
 /// 根据当前 [UiPrefs] 刷新全局 [TelegramColors] 调色板并返回。

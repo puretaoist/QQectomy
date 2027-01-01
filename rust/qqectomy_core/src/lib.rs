@@ -18,9 +18,29 @@ use serde_json::json;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static ENGINE: OnceLock<Mutex<Option<EchoEngine>>> = OnceLock::new();
+
+/// 全局共享纯 Rust TLS 客户端配置（显式绑定 `ring` provider 与 `webpki-roots` 根证书，
+/// 消除 `ClientConfig::builder()` 隐式默认 provider 依赖并保持 Android arm64 NDK 零 CMake 交叉编译）。
+pub(crate) fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS_CFG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("valid default TLS protocol versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
 
 fn slot() -> &'static Mutex<Option<EchoEngine>> {
     ENGINE.get_or_init(|| Mutex::new(None))

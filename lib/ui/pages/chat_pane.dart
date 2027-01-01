@@ -541,9 +541,12 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final listBottomPad =
         (_composerHeight ?? TgChatInputBar.reserve(context)) + 10;
 
-    final p2pConnected = ctrl.p2pStatus.isPeerConnected(conv?.peerPubkey);
+    final p2pPeer = ctrl.p2pStatus.peerStatus(conv?.peerPubkey);
+    final p2pConnected = p2pPeer != null && p2pPeer.connected;
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
-    final subtitle = p2pConnected ? 'P2P 直连' : '';
+    final subtitle = p2pConnected
+        ? (p2pPeer.rttMs != null ? 'P2P 直连 · ${p2pPeer.rttMs}ms' : 'P2P 直连')
+        : '';
 
     return ColoredBox(
       color: TelegramColors.bgChat,

@@ -130,6 +130,9 @@ pub(super) struct PeerSession {
     pub(super) remote_addr: Option<SocketAddr>,
     pub(super) aux_socket: Option<Arc<UdpSocket>>,
     pub(super) aux_cancel: Option<Arc<AtomicBool>>,
+    pub(super) aux_reader: Option<tokio::task::JoinHandle<()>>,
+    /// 辅助套接字收到单向 PROBE 后的双向确认截止时间；超时未收 PROBE_ACK/PKT_DATA 则归还持久化池继续打洞。
+    pub(super) aux_confirm_deadline: Option<Instant>,
     pub(super) punch_started: bool,
     pub(super) punch_cancel: Option<Arc<AtomicBool>>,
     pub(super) connected: bool,
@@ -141,7 +144,7 @@ pub(super) struct PeerSession {
     pub(super) last_activity: Instant,
     /// 自上次收到有效回包后的首次发包时刻（用于 `tx && !rx` 单向黑洞检测，收到回包即清零）。
     pub(super) tx_since_rx: Option<Instant>,
-    pub(super) last_keepalive_sent: Option<Instant>,
+    pub(super) health: PeerHealth,
     pub(super) last_signal_sent: Instant,
     pub(super) signal_retries: u8,
     pub(super) last_seen_unix: i64,
@@ -178,6 +181,8 @@ impl PeerSession {
             remote_addr: None,
             aux_socket: None,
             aux_cancel: None,
+            aux_reader: None,
+            aux_confirm_deadline: None,
             punch_started: false,
             punch_cancel: None,
             connected: false,
@@ -188,7 +193,7 @@ impl PeerSession {
             replay: BitReplayWindow::default(),
             last_activity: now,
             tx_since_rx: None,
-            last_keepalive_sent: None,
+            health: PeerHealth::new(now),
             last_signal_sent: now,
             signal_retries: 0,
             last_seen_unix: now_unix_secs(),
@@ -207,10 +212,19 @@ impl PeerSession {
     }
 
     pub(super) fn clear_aux_socket(&mut self) {
+        let _ = self.take_aux_socket();
+    }
+
+    pub(super) fn take_aux_socket(&mut self) -> Option<Arc<UdpSocket>> {
         if let Some(cancel) = self.aux_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
         }
-        self.aux_socket = None;
+        // 立刻中止旧的 aux 读循环，避免把套接字归还持久化池后出现 250ms 双 recv_from 竞态偷包
+        if let Some(reader) = self.aux_reader.take() {
+            reader.abort();
+        }
+        self.aux_confirm_deadline = None;
+        self.aux_socket.take()
     }
 
     pub(super) fn ensure_keys(&mut self, peer_eph: &str) -> Result<(), P2pError> {
@@ -280,9 +294,12 @@ impl PeerSession {
     }
 
     pub(super) fn notify_connected(&mut self) {
+        let now = Instant::now();
         self.connected = true;
-        self.last_activity = Instant::now();
+        self.aux_confirm_deadline = None;
+        self.last_activity = now;
         self.tx_since_rx = None;
+        self.health.reset_connected(now);
         self.last_seen_unix = now_unix_secs();
         for w in self.connect_waiters.drain(..) {
             let _ = w.send(Ok(()));
@@ -320,7 +337,8 @@ impl P2pActor {
         peer_pubkey: &str,
         payload: &[u8],
     ) -> Result<(), P2pError> {
-        self.send_encrypted_frame_inner(peer_pubkey, payload, true)
+        // 仅用于发送 FRAME_FILE_ACK 等纯确认帧，不触发发送侧 tx_since_rx 单向黑洞计时
+        self.send_encrypted_frame_inner(peer_pubkey, payload, false)
             .await
     }
 
@@ -333,8 +351,27 @@ impl P2pActor {
         let mut payload = Vec::with_capacity(1 + json_bytes.len());
         payload.push(FRAME_JSON);
         payload.extend_from_slice(&json_bytes);
-        let track_tx = !matches!(frame, ControlFrame::Keepalive | ControlFrame::KeepaliveAck);
+        // 仅对明确期待对端回包的请求帧启用 tx_since_rx 黑洞检测，避免 ChatAck/FileVerified 等叶节点确认帧误杀会话
+        let track_tx = matches!(
+            frame,
+            ControlFrame::ChatText(_)
+                | ControlFrame::FileOffer(_)
+                | ControlFrame::FileAccept { .. }
+                | ControlFrame::FileDone { .. }
+        );
         self.send_encrypted_frame_inner(peer_pubkey, &payload, track_tx)
             .await
+    }
+
+    pub(super) async fn send_keepalive(&mut self, peer_pubkey: &str) {
+        if self
+            .send_control_frame(peer_pubkey, &ControlFrame::Keepalive)
+            .await
+            .is_ok()
+        {
+            if let Some(sess) = self.sessions_by_peer.get_mut(peer_pubkey) {
+                sess.health.on_ping_sent(Instant::now());
+            }
+        }
     }
 }

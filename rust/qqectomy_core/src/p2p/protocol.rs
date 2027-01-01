@@ -15,7 +15,7 @@ pub const P2P_CHUNK_SIZE: usize = 1200 - 30 - 16 - 10;
 /// 默认慢启动阈值 / 标称窗口块数（动态 cwnd 可扩至 1024 块）。
 pub const P2P_WINDOW_CHUNKS: usize = 512;
 pub(super) const P2P_INITIAL_CWND: usize = 48;
-pub(super) const P2P_MIN_CWND: usize = 16;
+pub(super) const P2P_MIN_CWND: usize = 4;
 pub(super) const P2P_MAX_CWND: usize = 1024;
 pub(super) const P2P_MAX_BURST_PER_PUMP: usize = 32;
 pub(super) const P2P_READ_CACHE_BYTES: usize = 256 * 1024;

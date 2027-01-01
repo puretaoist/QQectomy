@@ -35,7 +35,7 @@ mixin _EchoAccounts on _EchoMedia {
   Future<String> exportNsec({required bool confirm, String? pin}) async {
     final raw = (await client.command(Cmd.exportNsec, <String, dynamic>{
       'confirm': confirm,
-      if (pin != null) 'pin': pin,
+      'pin': ?pin,
     })) as Map<String, dynamic>;
     return (raw['nsec'] ?? '').toString();
   }

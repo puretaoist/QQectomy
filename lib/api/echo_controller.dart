@@ -9,6 +9,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/legacy.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
@@ -125,6 +126,7 @@ abstract class _EchoState extends ChangeNotifier {
   int _conversationRevision = 0;
   bool _conversationSyncPending = false;
   Future<void>? _resumeTask;
+  DateTime? _lastKickNetworkAt;
   final Set<String> _recentMessageIds = <String>{};
   String? _visibleConversationId;
   String? _primaryConversationId;
@@ -443,10 +445,10 @@ class EchoController extends _EchoState
     String? trustState,
   }) => _runAndReload(Cmd.updateContact, <String, dynamic>{
         'id': id,
-        if (localAlias != null) 'local_alias': localAlias,
-        if (favorite != null) 'favorite': favorite,
-        if (muted != null) 'muted': muted,
-        if (trustState != null) 'trust_state': trustState,
+        'local_alias': ?localAlias,
+        'favorite': ?favorite,
+        'muted': ?muted,
+        'trust_state': ?trustState,
       });
 
   Future<void> deleteContact(
@@ -608,6 +610,17 @@ class EchoController extends _EchoState
         await client.command(Cmd.reconnectRelays);
       } on Object {
         // 中继重连失败由现有状态事件反馈，不阻塞后续邮箱补收。
+      }
+    } else {
+      final now = DateTime.now();
+      if (_lastKickNetworkAt == null ||
+          now.difference(_lastKickNetworkAt!) >= const Duration(seconds: 3)) {
+        _lastKickNetworkAt = now;
+        try {
+          await client.command(Cmd.kickNetwork);
+        } on Object {
+          // 轻量唤醒失败不阻断本地历史和后续邮箱同步。
+        }
       }
     }
     if (_disposed || generation != _accountGeneration) return;

@@ -315,6 +315,10 @@ pub struct P2pPeerStatus {
     pub last_seen_at: i64,
     #[serde(default)]
     pub path_kind: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub loss_rate_pct: Option<u8>,
 }
 
 /// P2P 全局状态摘要。

@@ -156,6 +156,7 @@ commands! {
     SetP2pStrictPrivacy { enabled: bool } => cmd_set_p2p_strict_privacy,
     ConnectP2pPeer { pubkey_hex: String } => cmd_connect_p2p_peer,
     CancelP2pTransfer { transfer_id: String } => cmd_cancel_p2p_transfer,
+    KickNetwork => cmd_kick_network,
     ReconnectRelays => cmd_reconnect_relays,
     ResetDefaultRelays => cmd_reset_default_relays,
 

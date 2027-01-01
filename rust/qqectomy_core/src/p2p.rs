@@ -21,6 +21,8 @@ use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
+mod health;
+mod hole_punch;
 mod protocol;
 mod session;
 mod signaling;
@@ -40,15 +42,16 @@ pub use protocol::{
 };
 pub use stun::{build_stun_binding_request, parse_stun_binding_response};
 
+use health::*;
+use hole_punch::*;
 use protocol::*;
 use session::*;
-#[cfg(test)]
-use signaling::*;
 use stun::*;
 use transfer::*;
 
-const TEXT_ACK_MS: u64 = 600;
-const TEXT_RETRY_MS: [u64; 2] = [160, 360];
+const TEXT_ACK_MS: u64 = 900;
+const TEXT_ACK_MAX_MS: u64 = 1800;
+const TEXT_RETRY_MS: [u64; 2] = [180, 420];
 
 /// 调大 UDP 内核收发缓冲（优先 4 MiB / 2 MiB，自动回退），避免 Windows 默认 64 KiB 缓冲被突发文件包瞬间打爆丢包。
 pub(super) fn configure_udp_socket(sock: &UdpSocket) {
@@ -69,6 +72,7 @@ struct PendingText {
     reply: oneshot::Sender<Result<(), P2pError>>,
     msg: P2pChatText,
     started: Instant,
+    deadline_ms: u64,
     retries: usize,
 }
 
@@ -98,6 +102,7 @@ enum ActorCmd {
         transfer_id: String,
     },
     RefreshStun,
+    KickNetwork,
     StunResolved(Vec<SocketAddr>),
     CrossSocketStride(i32),
     BirthdayWin {
@@ -106,6 +111,7 @@ enum ActorCmd {
         socket: Arc<UdpSocket>,
         remote_addr: SocketAddr,
         peer_eph_hex: String,
+        pkt_type: u8,
     },
     AuxBatch {
         peer_pubkey: String,
@@ -201,6 +207,8 @@ impl P2pNode {
                 None
             };
 
+            let socket_pool =
+                PersistentUdpSocketPool::new(actor_cmd_tx.clone(), stop_clone.clone());
             let mut actor = P2pActor {
                 socket,
                 socket_v6,
@@ -223,6 +231,8 @@ impl P2pNode {
                 cross_socket_probed: false,
                 last_trickle_at: None,
                 sym_punch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                socket_pool,
+                port_spray: PortSprayState::new(),
                 sessions_by_peer: HashMap::new(),
                 peer_by_session: HashMap::new(),
                 outgoing_transfers: HashMap::new(),
@@ -276,6 +286,13 @@ impl P2pNode {
         }
     }
 
+    /// 前台唤醒或网络切换时调用：轻量刷新本地候选/STUN 并立即向已连接对端发送加密保活探针。
+    pub fn kick_network(&self) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(ActorCmd::KickNetwork);
+        }
+    }
+
     pub fn cancel_transfer(&self, transfer_id: String) {
         if let Some(ref tx) = self.cmd_tx {
             let _ = tx.send(ActorCmd::CancelTransfer { transfer_id });
@@ -317,10 +334,12 @@ impl P2pNode {
             reply: reply_tx,
         })
         .map_err(|_| P2pError::Disabled)?;
-        let deadline = TEXT_ACK_MS + 200;
-        match tokio::time::timeout(Duration::from_millis(deadline), reply_rx).await {
+        // 实际单条超时由 Actor 内 retry_texts 按 PeerHealth::text_ack_ms()（900..=1800ms）精准执行，
+        // 此处外层超时仅作兜底保护，不截断高延迟弱网的自适应预算。
+        let outer_deadline = TEXT_ACK_MAX_MS + 250;
+        match tokio::time::timeout(Duration::from_millis(outer_deadline), reply_rx).await {
             Ok(Ok(res)) => res,
-            _ => Err(P2pError::Timeout(deadline)),
+            _ => Err(P2pError::Timeout(outer_deadline)),
         }
     }
 
@@ -383,6 +402,8 @@ struct P2pActor {
     cross_socket_probed: bool,
     last_trickle_at: Option<Instant>,
     sym_punch_lock: Arc<tokio::sync::Mutex<()>>,
+    socket_pool: PersistentUdpSocketPool,
+    port_spray: PortSprayState,
     sessions_by_peer: HashMap<String, PeerSession>,
     peer_by_session: HashMap<[u8; 16], String>,
     outgoing_transfers: HashMap<String, OutgoingTransfer>,
@@ -481,6 +502,25 @@ impl P2pActor {
                             }
                             self.trigger_stun_queries();
                         }
+                        ActorCmd::KickNetwork => {
+                            if !self.has_explicit_bind {
+                                self.refresh_local_candidates();
+                                self.publish_status();
+                            }
+                            self.trigger_stun_queries();
+                            let connected_peers: Vec<String> = self
+                                .sessions_by_peer
+                                .iter_mut()
+                                .filter(|(_, s)| s.connected)
+                                .map(|(peer, s)| {
+                                    s.health.prepare_fast_probe();
+                                    peer.clone()
+                                })
+                                .collect();
+                            for peer in connected_peers {
+                                self.send_keepalive(&peer).await;
+                            }
+                        }
                         ActorCmd::StunResolved(addrs) => {
                             if !addrs.is_empty() {
                                 self.resolved_stun_addrs = addrs;
@@ -489,10 +529,7 @@ impl P2pActor {
                             }
                         }
                         ActorCmd::CrossSocketStride(delta) => {
-                            if matches!(self.nat_type_v4, NatType::EasySymmetric { .. })
-                                && delta != 0
-                                && delta.abs() < 100
-                            {
+                            if self.nat_type_v4.is_symmetric() && delta != 0 && delta.abs() <= 32 {
                                 self.nat_type_v4 = NatType::EasySymmetric { stride: delta };
                                 self.publish_status();
                                 self.trickle_candidates_to_handshaking();
@@ -504,6 +541,7 @@ impl P2pActor {
                             socket,
                             remote_addr,
                             peer_eph_hex,
+                            pkt_type,
                         } => {
                             self.on_birthday_win(
                                 peer_pubkey,
@@ -511,6 +549,7 @@ impl P2pActor {
                                 socket,
                                 remote_addr,
                                 peer_eph_hex,
+                                pkt_type,
                             )
                             .await;
                         }
@@ -539,6 +578,7 @@ impl P2pActor {
                             if matches {
                                 if let Some(old) = self.sessions_by_peer.remove(&peer_pubkey) {
                                     self.peer_by_session.remove(&old.session_id);
+                                    self.socket_pool.unregister_interest(&old.session_id);
                                 }
                                 self.publish_status();
                             }
@@ -590,6 +630,7 @@ impl P2pActor {
         {
             if let Some(old) = self.sessions_by_peer.remove(peer) {
                 self.peer_by_session.remove(&old.session_id);
+                self.socket_pool.unregister_interest(&old.session_id);
                 self.publish_status();
             }
         }
@@ -603,21 +644,27 @@ impl P2pActor {
                 return false;
             }
             let elapsed = now.saturating_duration_since(pending.started);
-            if elapsed >= Duration::from_millis(TEXT_ACK_MS) {
+            if elapsed >= Duration::from_millis(pending.deadline_ms) {
                 expired.push(key.clone());
-            } else if TEXT_RETRY_MS
-                .get(pending.retries)
-                .is_some_and(|ms| elapsed >= Duration::from_millis(*ms))
-            {
-                pending.retries += 1;
-                due.push((key.0.clone(), ControlFrame::ChatText(pending.msg.clone())));
+            } else {
+                let retry_at_ms = match pending.retries {
+                    0 => (pending.deadline_ms / 5).max(TEXT_RETRY_MS[0]),
+                    1 => (pending.deadline_ms / 2).max(TEXT_RETRY_MS[1]),
+                    _ => u64::MAX,
+                };
+                if elapsed >= Duration::from_millis(retry_at_ms) {
+                    pending.retries += 1;
+                    due.push((key.0.clone(), ControlFrame::ChatText(pending.msg.clone())));
+                }
             }
             true
         });
         for key in expired {
             if let Some(pending) = self.pending_text_acks.remove(&key) {
                 self.expire_silent_peer(&key.0, pending.started);
-                let _ = pending.reply.send(Err(P2pError::Timeout(TEXT_ACK_MS)));
+                let _ = pending
+                    .reply
+                    .send(Err(P2pError::Timeout(pending.deadline_ms)));
             }
         }
         for (peer, frame) in due {
@@ -657,13 +704,25 @@ impl P2pActor {
             self.last_stun_keepalive = now;
         }
 
-        // 2. 处理连接中重探 / Nostr 信令补发 / 活跃会话高频保活（10s 起每 3s 探活、24s 收敛）与过期回收
+        // 2. 处理连接中重探 / 假命中辅助套接字归还 / Nostr 信令补发 / 活跃会话高频保活与过期回收
         let mut to_probe: Vec<String> = Vec::new();
         let mut to_resend_signal: Vec<(String, String, SignalKind, String)> = Vec::new();
         let mut to_keepalive: Vec<String> = Vec::new();
         let mut expired: Vec<String> = Vec::new();
+        let mut return_aux_sockets: Vec<Arc<UdpSocket>> = Vec::new();
+        let mut metrics_changed = false;
         for (peer, sess) in self.sessions_by_peer.iter_mut() {
             if !sess.connected {
+                // EasyTier 假命中回收：辅助套接字仅收到单向 PROBE 且 1.5s 未完成双向确认时，归还持久化池继续打洞
+                if sess
+                    .aux_confirm_deadline
+                    .is_some_and(|deadline| now >= deadline)
+                {
+                    sess.aux_confirm_deadline = None;
+                    if let Some(sock) = sess.take_aux_socket() {
+                        return_aux_sockets.push(sock);
+                    }
+                }
                 let effective_timeout = sess.connect_timeout;
                 if now.duration_since(sess.last_activity) > effective_timeout {
                     let ms = effective_timeout.as_millis() as u64;
@@ -703,35 +762,17 @@ impl P2pActor {
                         }
                     }
                 }
-            } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_IDLE_SECS) {
-                expired.push(peer.clone());
-            } else if sess
-                .tx_since_rx
-                .is_some_and(|tx0| now.saturating_duration_since(tx0) >= Duration::from_secs(7))
-            {
-                // EasyTier 风格单向黑洞快检：发出业务包后连续 7s 零回包（tx && !rx），立刻淘汰假死会话而非傻等 24s
-                expired.push(peer.clone());
-            } else if sess
-                .tx_since_rx
-                .is_some_and(|tx0| now.saturating_duration_since(tx0) >= Duration::from_secs(2))
-            {
-                // 发出业务包 2s 无回包时把探活间隔复位到 1.5s，快速验证链路活性
-                let due = sess
-                    .last_keepalive_sent
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1500));
-                if due {
-                    sess.last_keepalive_sent = Some(now);
-                    to_keepalive.push(peer.clone());
+            } else {
+                match sess
+                    .health
+                    .poll_tick(now, sess.last_activity, sess.tx_since_rx)
+                {
+                    KeepaliveAction::ExpireDead => expired.push(peer.clone()),
+                    KeepaliveAction::SendPing => to_keepalive.push(peer.clone()),
+                    KeepaliveAction::None => {}
                 }
-            } else if now.duration_since(sess.last_activity) > Duration::from_secs(P2P_KEEPALIVE_SECS)
-            {
-                // 空闲 10s 后每 3s 发一次加密 Keepalive，快速维持 NAT 映射并在 24s 内识别死链
-                let due = sess
-                    .last_keepalive_sent
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3));
-                if due {
-                    sess.last_keepalive_sent = Some(now);
-                    to_keepalive.push(peer.clone());
+                if sess.health.should_publish_metrics() {
+                    metrics_changed = true;
                 }
             }
         }
@@ -748,18 +789,23 @@ impl P2pActor {
             }
         }
         for peer in to_keepalive {
-            let _ = self
-                .send_control_frame(&peer, &ControlFrame::Keepalive)
-                .await;
+            self.send_keepalive(&peer).await;
+        }
+        for sock in return_aux_sockets {
+            self.socket_pool.return_socket(sock);
         }
         if !expired.is_empty() {
             for peer in expired {
                 if let Some(old) = self.sessions_by_peer.remove(&peer) {
                     self.peer_by_session.remove(&old.session_id);
+                    self.socket_pool.unregister_interest(&old.session_id);
                 }
             }
             self.publish_status();
+        } else if metrics_changed {
+            self.publish_status();
         }
+        self.socket_pool.cleanup_if_idle();
 
         // 2.5 回收超时无进展的入站文件传输，防止 FD 与 in_flight_hashes 永久泄漏
         let stale_incoming: Vec<String> = self
@@ -815,6 +861,7 @@ impl P2pActor {
         for (peer, rem_timeout) in repunch_peers {
             if let Some(old) = self.sessions_by_peer.remove(&peer) {
                 self.peer_by_session.remove(&old.session_id);
+                self.socket_pool.unregister_interest(&old.session_id);
                 self.publish_status();
             }
             let (tx, _rx) = oneshot::channel();

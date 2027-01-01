@@ -1,125 +1,10 @@
-//! P2P 加密信令协商（Offer/Answer/Trickle Candidates）、EasyTier 风格非对称 NAT 打洞与 UDP 分发。
+//! P2P 加密信令协商（Offer/Answer/Trickle Candidates/Close）、UDP 包分发与 EasyTier 风格三段式双向握手：
+//! - 阶段 1（无状态打洞 + Source Observation）：收到 `PKT_PROBE` 锁定真实源地址并回发 `PKT_PROBE_ACK` + 反向 `PKT_PROBE`，
+//!   绝不提前标记 `connected = true` 或掐断打洞；
+//! - 阶段 2（严格双向确认）：仅收到 `PKT_PROBE_ACK` 或合法解密的 `PKT_DATA` 才确认双向打通并补发加密 `Keepalive`；
+//! - 非对称/双对称 NAT 端口喷包与持久化 84/25-Socket 池已解耦至 `p2p/hole_punch/` 子模块。
 
 use super::*;
-
-/// 无放回全端口空间洗牌（1024..=65535），供多轮生日打洞按游标严格不重复扫描。
-pub(super) fn build_shuffled_port_pool() -> Vec<u16> {
-    let mut ports: Vec<u16> = (1024u16..=65535u16).collect();
-    let mut rng_buf = [0u8; 4];
-    for i in (1..ports.len()).rev() {
-        OsRng.fill_bytes(&mut rng_buf);
-        let j = (u32::from_le_bytes(rng_buf) as usize) % (i + 1);
-        ports.swap(i, j);
-    }
-    ports
-}
-
-/// EasySymmetric 方向性 50 端口预扫列表：先按实测步长方向顺扫 50 个预测端口，再补小范围邻域（±6）。
-pub(super) fn build_easy_symmetric_ports(base_port: u16, stride: i32) -> Vec<u16> {
-    let base = base_port as i32;
-    let stride_eff = if stride == 0 { 1 } else { stride };
-    let mut ports = Vec::with_capacity(64);
-    for k in 1..=50 {
-        let p = base + stride_eff * k;
-        if (1024..=65535).contains(&p) {
-            let port = p as u16;
-            if !ports.contains(&port) {
-                ports.push(port);
-            }
-        }
-    }
-    for d in -6..=6 {
-        if d == 0 {
-            continue;
-        }
-        let p = base + d;
-        if (1024..=65535).contains(&p) {
-            let port = p as u16;
-            if !ports.contains(&port) {
-                ports.push(port);
-            }
-        }
-    }
-    ports
-}
-
-/// 节流喷射多轮无放回端口（覆盖多公网 IPv4 出口池，每端口 1ms 节流防家用路由器丢包）。
-#[allow(clippy::too_many_arguments)]
-fn spawn_non_repeating_spray(
-    sock: Arc<UdpSocket>,
-    peer_ips: Vec<IpAddr>,
-    prefix_ports: Vec<u16>,
-    probe_pkt: Vec<u8>,
-    sym_lock: Arc<tokio::sync::Mutex<()>>,
-    cancel: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        // try_cone_before_sym 抢跑窗口：先给主套接字 250ms 让 FullCone / UPnP / LAN / IPv6 1 RTT 直接成链
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-        let _guard = sym_lock.lock_owned().await;
-        if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-        let deadline = Instant::now() + Duration::from_millis(5500);
-
-        // 1. 若有 EasySymmetric 50 端口方向预测列表，先发 2 轮低流量预扫（仅为随机扫的 1/20）
-        if !prefix_ports.is_empty() {
-            for _round in 0..2 {
-                if Instant::now() >= deadline
-                    || cancel.load(Ordering::SeqCst)
-                    || shutdown.load(Ordering::SeqCst)
-                {
-                    return;
-                }
-                for chunk in prefix_ports.chunks(16) {
-                    if Instant::now() >= deadline
-                        || cancel.load(Ordering::SeqCst)
-                        || shutdown.load(Ordering::SeqCst)
-                    {
-                        return;
-                    }
-                    for &port in chunk {
-                        for &ip in &peer_ips {
-                            let _ = sock.send_to(&probe_pkt, SocketAddr::new(ip, port)).await;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(16)).await;
-                }
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
-        }
-
-        // 2. 无放回洗牌全端口空间按游标分轮扫描（每轮 700 端口，3 轮覆盖 2100 个严格不同端口，配合对端 84 socket 达 ~93% 命中率）
-        let pool = build_shuffled_port_pool();
-        let mut cursor = 0usize;
-        for round in 0..3 {
-            let round_budget = if round < 2 { 700 } else { 500 };
-            let end = (cursor + round_budget).min(pool.len());
-            for &port in &pool[cursor..end] {
-                if Instant::now() >= deadline
-                    || cancel.load(Ordering::SeqCst)
-                    || shutdown.load(Ordering::SeqCst)
-                {
-                    return;
-                }
-                for &ip in &peer_ips {
-                    let _ = sock.send_to(&probe_pkt, SocketAddr::new(ip, port)).await;
-                }
-                // 1ms 节流避免突发千包触发路由/Wi-Fi anti-flood 丢包
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            cursor = end;
-            if cursor >= pool.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-    });
-}
 
 impl P2pActor {
     pub(super) fn build_signal(
@@ -164,247 +49,6 @@ impl P2pActor {
         }
     }
 
-    /// EasyTier 风格非对称 / 双 EasySymmetric NAT 打洞：
-    /// - 250ms 抢跑窗口优先让 Cone/UPnP/LAN/IPv6 主通道直接成链；
-    /// - 全局 `sym_punch_lock` 串行化对称打洞，防止多联系人并发上线打爆 NAT conntrack 表；
-    /// - Cone → HardSym：3 轮无放回洗牌扫描 + 1ms 节流 + 多公网 IPv4 覆盖；
-    /// - HardSym → Cone：84 套接字跨轮保活 + 跨 Nostr 延迟多次重探；
-    /// - EasySym ↔ EasySym：双端 25 套接字互打预测偏移窗口（攻克双端 4G/5G 顺序 CGNAT）。
-    pub(super) fn maybe_start_asymmetric_punch(&mut self, peer_pubkey: &str) {
-        let local_nat = self.nat_type_v4;
-        let Some(sess) = self.sessions_by_peer.get_mut(peer_pubkey) else {
-            return;
-        };
-        if sess.connected || sess.punch_started {
-            return;
-        }
-        let Some(peer_nat) = sess.peer_nat_type else {
-            return;
-        };
-        let Some(peer_pub_v4) = sess
-            .peer_srflx_v4
-            .or_else(|| peer_public_ipv4(&sess.candidates))
-        else {
-            return;
-        };
-        // 防 Windows Clash/VPN TUN 自环：若目标路由落入虚拟网卡则不发无效打洞包
-        if route_uses_virtual_tun(peer_pub_v4) {
-            return;
-        }
-
-        let is_cone_to_sym = local_nat == NatType::Cone && peer_nat.is_symmetric();
-        let is_sym_to_cone = local_nat.is_symmetric() && peer_nat == NatType::Cone;
-        let is_easy_sym_pair = matches!(local_nat, NatType::EasySymmetric { .. })
-            && matches!(peer_nat, NatType::EasySymmetric { .. });
-        if !is_cone_to_sym && !is_sym_to_cone && !is_easy_sym_pair {
-            return;
-        }
-
-        let Some(probe_pkt) = build_probe_packet(
-            &self.keys,
-            &sess.session_id,
-            &sess.my_eph.pubkey_hex(),
-            &sess.peer_pubkey,
-            sess.initiator,
-            PKT_PROBE,
-        ) else {
-            return;
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        sess.punch_started = true;
-        sess.punch_cancel = Some(cancel.clone());
-        let shutdown = self.shutdown_flag.clone();
-        let sym_lock = self.sym_punch_lock.clone();
-
-        if is_cone_to_sym {
-            let sock = self.socket.clone();
-            let mut peer_ips = vec![peer_pub_v4.ip()];
-            for &ip in &sess.peer_public_ipv4s {
-                if !peer_ips.contains(&ip) {
-                    peer_ips.push(ip);
-                }
-            }
-            let prefix_ports = match peer_nat {
-                NatType::EasySymmetric { stride } => {
-                    build_easy_symmetric_ports(peer_pub_v4.port(), stride)
-                }
-                _ => Vec::new(),
-            };
-            spawn_non_repeating_spray(
-                sock,
-                peer_ips,
-                prefix_ports,
-                probe_pkt,
-                sym_lock,
-                cancel,
-                shutdown,
-            );
-        } else if is_sym_to_cone || is_easy_sym_pair {
-            let sid = sess.session_id;
-            let expected_peer = sess.peer_pubkey.clone();
-            let my_pk = self.keys.pubkey_hex();
-            let expected_role = if sess.initiator { 2 } else { 1 };
-            let known_peer_eph = sess.peer_eph_hex.clone();
-            let cmd_tx = self.cmd_tx.clone();
-            // HardSym → Cone 开 84 套接字保活（控制 conntrack 占用）；双 EasySym 各开 25 套接字互打预测偏移窗口
-            let socket_count = if is_easy_sym_pair { 25usize } else { 84usize };
-            let target_addrs: Vec<SocketAddr> = if is_easy_sym_pair {
-                let stride = match peer_nat {
-                    NatType::EasySymmetric { stride } if stride != 0 => stride,
-                    _ => 1,
-                };
-                let mut addrs = Vec::with_capacity(4);
-                // 聚焦对端新开 25 套接字后的核心端口窗口（base + stride*12 / *20 / *28）
-                for offset in [12i32, 20, 28] {
-                    let p = (peer_pub_v4.port() as i32) + stride * offset;
-                    if (1024..=65535).contains(&p) {
-                        addrs.push(SocketAddr::new(peer_pub_v4.ip(), p as u16));
-                    }
-                }
-                if addrs.is_empty() {
-                    addrs.push(peer_pub_v4);
-                }
-                addrs
-            } else {
-                vec![peer_pub_v4]
-            };
-
-            tokio::spawn(async move {
-                // try_cone_before_sym 抢跑等待：若主套接字 250ms 内已直连成功，零额外套接字开销
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _guard = sym_lock.lock_owned().await;
-                if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                    return;
-                }
-                let mut sockets = Vec::with_capacity(socket_count);
-                for _ in 0..socket_count {
-                    if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
-                        sockets.push(Arc::new(s));
-                    }
-                }
-                if sockets.is_empty() {
-                    return;
-                }
-
-                let (win_tx, mut win_rx) =
-                    mpsc::channel::<(Arc<UdpSocket>, SocketAddr, String)>(1);
-                let mut handles = Vec::with_capacity(sockets.len());
-                for s in &sockets {
-                    let s_rx = s.clone();
-                    let tx = win_tx.clone();
-                    let peer_pk = expected_peer.clone();
-                    let my_pk_c = my_pk.clone();
-                    let known_eph = known_peer_eph.clone();
-                    handles.push(tokio::spawn(async move {
-                        let mut buf = [0u8; 2048];
-                        loop {
-                            match s_rx.recv_from(&mut buf).await {
-                                Ok((n, src)) => {
-                                    if let Some((_, probe)) = verify_probe_packet(
-                                        &buf[..n],
-                                        &sid,
-                                        &peer_pk,
-                                        &my_pk_c,
-                                        expected_role,
-                                        known_eph.as_deref(),
-                                    ) {
-                                        let _ = tx.try_send((
-                                            s_rx.clone(),
-                                            src,
-                                            probe.sender_eph_pubkey,
-                                        ));
-                                        break;
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                                    continue;
-                                }
-                                Err(_) => {
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
-                                }
-                            }
-                        }
-                    }));
-                }
-                drop(win_tx);
-
-                // 84/25 套接字跨轮保活并跨越 Nostr 延迟窗口分批重探（0 / 350 / 900 / 1700 / 2600 / 3600ms）
-                let resend_sockets = sockets.clone();
-                let resend_pkt = probe_pkt;
-                let resend_cancel = cancel.clone();
-                let resend_shutdown = shutdown.clone();
-                let resend_handle = tokio::spawn(async move {
-                    for delay_ms in [0u64, 350, 550, 800, 900, 1000] {
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        if resend_cancel.load(Ordering::SeqCst)
-                            || resend_shutdown.load(Ordering::SeqCst)
-                        {
-                            return;
-                        }
-                        for chunk in resend_sockets.chunks(14) {
-                            if resend_cancel.load(Ordering::SeqCst)
-                                || resend_shutdown.load(Ordering::SeqCst)
-                            {
-                                return;
-                            }
-                            for s in chunk {
-                                for &dst in &target_addrs {
-                                    let _ = s.send_to(&resend_pkt, dst).await;
-                                }
-                            }
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                        }
-                    }
-                });
-
-                let deadline = tokio::time::sleep(Duration::from_secs(6));
-                tokio::pin!(deadline);
-                let mut check = tokio::time::interval(Duration::from_millis(50));
-
-                let winner = loop {
-                    tokio::select! {
-                        res = win_rx.recv() => {
-                            break res;
-                        }
-                        _ = &mut deadline => {
-                            break None;
-                        }
-                        _ = check.tick() => {
-                            if cancel.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
-                                break None;
-                            }
-                        }
-                    }
-                };
-
-                resend_handle.abort();
-                for h in handles {
-                    h.abort();
-                }
-                drop(sockets);
-
-                if let Some((winning_sock, remote_addr, peer_eph_hex)) = winner {
-                    let _ = cmd_tx.send(ActorCmd::BirthdayWin {
-                        peer_pubkey: expected_peer,
-                        session_id: sid,
-                        socket: winning_sock,
-                        remote_addr,
-                        peer_eph_hex,
-                    });
-                }
-            });
-        }
-    }
-
     pub(super) async fn on_birthday_win(
         &mut self,
         peer_pubkey: String,
@@ -412,20 +56,28 @@ impl P2pActor {
         socket: Arc<UdpSocket>,
         remote_addr: SocketAddr,
         peer_eph_hex: String,
+        pkt_type: u8,
     ) {
-        let ack_pkt = {
+        let bidirectional_confirmed = pkt_type == PKT_PROBE_ACK;
+        let (ack_pkt, probe_pkt, valid) = {
             let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) else {
+                self.socket_pool.return_socket(socket);
                 return;
             };
             if sess.session_id != session_id || sess.connected {
+                self.socket_pool.return_socket(socket);
                 return;
             }
             if sess.ensure_keys(&peer_eph_hex).is_err() {
+                self.socket_pool.return_socket(socket);
                 return;
             }
             configure_udp_socket(&socket);
-            sess.cancel_punch();
-            sess.clear_aux_socket();
+            // 若命中包仅是单向 PROBE，暂不取消打洞也不标 connected；保留 1.5s 双向确认窗口，
+            // 超时无 PROBE_ACK/PKT_DATA 回包时在 on_tick 将该 socket 归还持久化池继续打洞
+            if let Some(prev_aux) = sess.take_aux_socket() {
+                self.socket_pool.return_socket(prev_aux);
+            }
             let aux_cancel = Arc::new(AtomicBool::new(false));
             sess.aux_socket = Some(socket.clone());
             sess.aux_cancel = Some(aux_cancel.clone());
@@ -433,14 +85,19 @@ impl P2pActor {
             if !sess.candidates.contains(&remote_addr) {
                 sess.candidates.push(remote_addr);
             }
-            sess.notify_connected();
+            if bidirectional_confirmed {
+                sess.cancel_punch();
+                sess.notify_connected();
+            } else {
+                sess.aux_confirm_deadline = Some(Instant::now() + Duration::from_millis(1500));
+            }
 
-            // 为胜出套接字挂载批量读循环，忽略 Windows WSAECONNRESET，致命退出时主动通知 Actor 清理会话
+            // 为胜出套接字挂载批量读循环，并保存句柄以便归还持久化池时 0ms 立即中止，彻底消除双 recv_from 竞态
             let reader_sock = socket.clone();
             let reader_cmd_tx = self.cmd_tx.clone();
             let reader_peer = peer_pubkey.clone();
             let reader_shutdown = self.shutdown_flag.clone();
-            tokio::spawn(async move {
+            let reader_handle = tokio::spawn(async move {
                 let mut buf = vec![0u8; 65535];
                 let mut check = tokio::time::interval(Duration::from_millis(250));
                 let mut consecutive_errs: u32 = 0;
@@ -495,37 +152,66 @@ impl P2pActor {
                         }
                     }
                 }
-                if fatal_exit && !aux_cancel.load(Ordering::SeqCst) && !reader_shutdown.load(Ordering::SeqCst) {
+                if fatal_exit
+                    && !aux_cancel.load(Ordering::SeqCst)
+                    && !reader_shutdown.load(Ordering::SeqCst)
+                {
                     let _ = reader_cmd_tx.send(ActorCmd::AuxClosed {
                         peer_pubkey: reader_peer,
                         session_id,
                     });
                 }
             });
+            sess.aux_reader = Some(reader_handle);
 
-            build_probe_packet(
+            let ack = build_probe_packet(
                 &self.keys,
                 &sess.session_id,
                 &sess.my_eph.pubkey_hex(),
                 &sess.peer_pubkey,
                 sess.initiator,
                 PKT_PROBE_ACK,
-            )
+            );
+            let probe = (!bidirectional_confirmed).then(|| {
+                build_probe_packet(
+                    &self.keys,
+                    &sess.session_id,
+                    &sess.my_eph.pubkey_hex(),
+                    &sess.peer_pubkey,
+                    sess.initiator,
+                    PKT_PROBE,
+                )
+            });
+            (ack, probe.flatten(), true)
         };
 
+        if !valid {
+            return;
+        }
         if let Some(pkt) = ack_pkt {
             let _ = socket.send_to(&pkt, remote_addr).await;
-            // 额外补发 2 次 PROBE_ACK，防止单包丢失导致 Cone 端不知晓胜出端口而单边超时
+            if let Some(ref p2) = probe_pkt {
+                let _ = socket.send_to(p2, remote_addr).await;
+            }
+            // 额外补发 2 次 PROBE_ACK（与反向 PROBE），防止单包丢失导致对端不知晓胜出端口
             let sock2 = socket.clone();
+            let probe2 = probe_pkt;
             tokio::spawn(async move {
                 for wait in [40u64, 50] {
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     let _ = sock2.send_to(&pkt, remote_addr).await;
+                    if let Some(ref p) = probe2 {
+                        let _ = sock2.send_to(p, remote_addr).await;
+                    }
                 }
             });
         }
-        self.publish_status();
-        self.kick_outgoing_offers(&peer_pubkey).await;
+        if bidirectional_confirmed {
+            self.socket_pool.unregister_interest(&session_id);
+            self.publish_status();
+            self.send_keepalive(&peer_pubkey).await;
+            self.kick_outgoing_offers(&peer_pubkey).await;
+        }
     }
 
     pub(super) async fn send_probe_burst(&self, sess: &PeerSession, pkt_type: u8) {
@@ -544,8 +230,14 @@ impl P2pActor {
                 let _ = self.send_raw_to(&pkt, addr, sess.aux_socket.as_ref()).await;
             }
         }
+        // 双栈并进：优先对 IPv6 候选发包（同步为家用光猫 IPv6 状态防火墙开洞），再覆盖 IPv4 候选
         for &c in &sess.candidates {
-            if Some(c) != sess.remote_addr && !route_uses_virtual_tun(c) {
+            if c.is_ipv6() && Some(c) != sess.remote_addr {
+                let _ = self.send_raw_to(&pkt, c, sess.aux_socket.as_ref()).await;
+            }
+        }
+        for &c in &sess.candidates {
+            if c.is_ipv4() && Some(c) != sess.remote_addr && !route_uses_virtual_tun(c) {
                 let _ = self.send_raw_to(&pkt, c, sess.aux_socket.as_ref()).await;
             }
         }
@@ -586,6 +278,7 @@ impl P2pActor {
         sess.connect_waiters.push(reply);
         if let Some(mut old) = self.sessions_by_peer.remove(&peer_pubkey) {
             self.peer_by_session.remove(&old.session_id);
+            self.socket_pool.unregister_interest(&old.session_id);
             sess.connect_waiters.append(&mut old.connect_waiters);
         }
         self.sessions_by_peer.insert(peer_pubkey.clone(), sess);
@@ -604,7 +297,7 @@ impl P2pActor {
         let Some(sid) = parse_session_id_hex(&env.session_id) else {
             return;
         };
-        // 同时接收 IPv4 与 IPv6 候选地址（双栈优先直连），并显式提取 STUN Srflx 公网 IPv4
+        // 同时接收 IPv4 与 IPv6 候选地址（双栈独立并行），并显式提取 STUN Srflx 公网 IPv4
         let parsed_cands: Vec<SocketAddr> = env
             .candidates
             .iter()
@@ -664,15 +357,14 @@ impl P2pActor {
                         .incoming_transfers
                         .values()
                         .any(|t| t.peer_pubkey == from_pubkey);
-                // 保护正在活跃通信/传输的已连会话不被迟到的重复 Offer 顶掉；同时放宽跨机时钟偏差（30s）
-                let mut glare_resend: Option<(String, String)> = None;
+                // 保护活跃已连会话不被迟到 Offer 顶掉；双边同时发起时按 EasyTier 角色矩阵做唯一仲裁
+                let my_pk = self.keys.pubkey_hex();
+                let my_v4 = self.nat_type_v4;
                 if let Some(existing) = self.sessions_by_peer.get_mut(&from_pubkey) {
                     if existing.session_id == sid {
                         return;
                     }
                     if existing.connected {
-                        // 仅拒绝更早时间戳的迟到 Offer，以及正在传文件时的并发重复 Offer；
-                        // 允许对端在同秒断线重连后携带新 session_id 立即重建会话。
                         let peer_older = existing
                             .peer_offer_ts
                             .is_some_and(|prev| env.ts < prev);
@@ -685,17 +377,35 @@ impl P2pActor {
                     }
                     if !existing.connected
                         && existing.initiator
-                        && self.keys.pubkey_hex() > from_pubkey
+                        && is_glare_winner(&my_pk, &from_pubkey, my_v4, env.nat_type)
                     {
-                        // Glare 胜出方立即补发一次己方 Offer（500ms 节流），避免首条 Offer 丢包后双方僵死
+                        // Glare 胜出方顺手吸收对方携带的候选与 NAT 类型，并立即补发己方 Offer（500ms 节流）
+                        if env.nat_type.is_some() {
+                            existing.peer_nat_type = env.nat_type;
+                        }
+                        if srflx_v4.is_some() {
+                            existing.peer_srflx_v4 = srflx_v4;
+                        }
+                        for ip in &peer_pub_ips {
+                            if !existing.peer_public_ipv4s.contains(ip) {
+                                existing.peer_public_ipv4s.push(*ip);
+                            }
+                        }
+                        for a in &parsed_cands {
+                            if !existing.candidates.contains(a) {
+                                existing.candidates.push(*a);
+                            }
+                        }
                         let now_inst = Instant::now();
-                        if now_inst.saturating_duration_since(existing.last_signal_sent)
+                        let glare_resend = if now_inst
+                            .saturating_duration_since(existing.last_signal_sent)
                             >= Duration::from_millis(500)
                         {
                             existing.last_signal_sent = now_inst;
-                            glare_resend =
-                                Some((existing.session_id_hex(), existing.my_eph.pubkey_hex()));
-                        }
+                            Some((existing.session_id_hex(), existing.my_eph.pubkey_hex()))
+                        } else {
+                            None
+                        };
                         if let Some((win_sid, win_eph)) = glare_resend {
                             let win_env = self.build_signal(win_sid, SignalKind::Offer, win_eph);
                             let _ = self.outbound_signal_tx.send(OutboundSignal {
@@ -726,6 +436,7 @@ impl P2pActor {
                 }
                 if let Some(mut old) = self.sessions_by_peer.remove(&from_pubkey) {
                     self.peer_by_session.remove(&old.session_id);
+                    self.socket_pool.unregister_interest(&old.session_id);
                     sess.connect_waiters.append(&mut old.connect_waiters);
                 }
                 self.sessions_by_peer.insert(from_pubkey.clone(), sess);
@@ -738,7 +449,7 @@ impl P2pActor {
                 if let Some(s) = self.sessions_by_peer.get(&from_pubkey) {
                     self.send_probe_burst(s, PKT_PROBE).await;
                 }
-                self.maybe_start_asymmetric_punch(&from_pubkey);
+                self.maybe_start_asymmetric_punch(&from_pubkey).await;
             }
             SignalKind::Answer | SignalKind::Candidates => {
                 let mut should_probe = false;
@@ -773,7 +484,10 @@ impl P2pActor {
                             && sess.ensure_keys(&env.ephemeral_pubkey_hex).is_ok()
                         {
                             should_probe = true;
-                        } else if env.kind == SignalKind::Candidates && added_cand && sess.tx_cipher.is_some() {
+                        } else if env.kind == SignalKind::Candidates
+                            && added_cand
+                            && sess.tx_cipher.is_some()
+                        {
                             if !sess.connected {
                                 should_probe = true;
                             } else {
@@ -782,18 +496,13 @@ impl P2pActor {
                         }
                     }
                 }
-                if should_probe {
-                    if let Some(s) = self.sessions_by_peer.get(&from_pubkey) {
-                        self.send_probe_burst(s, PKT_PROBE).await;
-                    }
-                } else if connected_candidates_updated {
-                    // 对端切网/NAT 端口变更推来新候选地址时，向新候选主动发探针以反向开洞
+                if should_probe || connected_candidates_updated {
                     if let Some(s) = self.sessions_by_peer.get(&from_pubkey) {
                         self.send_probe_burst(s, PKT_PROBE).await;
                     }
                 }
                 if matched {
-                    self.maybe_start_asymmetric_punch(&from_pubkey);
+                    self.maybe_start_asymmetric_punch(&from_pubkey).await;
                 }
             }
             SignalKind::Close => {
@@ -804,6 +513,7 @@ impl P2pActor {
                 if matches_sid {
                     if let Some(old) = self.sessions_by_peer.remove(&from_pubkey) {
                         self.peer_by_session.remove(&old.session_id);
+                        self.socket_pool.unregister_interest(&old.session_id);
                         self.publish_status();
                     }
                     let failed_ids: Vec<(String, String)> = self
@@ -820,13 +530,12 @@ impl P2pActor {
     }
 
     pub(super) async fn on_udp_packet(&mut self, buf: &[u8], src: SocketAddr, via_aux: bool) {
-        // 1. 优先识别 STUN 响应包（IPv4 与 IPv6 均支持）
+        // 1. 优先识别 STUN 响应包（IPv4 与 IPv6 独立解析）
         if !via_aux && buf.len() >= 20 && buf[4..8] == STUN_MAGIC_COOKIE {
             let mut tx_id = [0u8; 12];
             tx_id.copy_from_slice(&buf[8..20]);
             if let Some((srv_addr, _sent_at)) = self.pending_stun.remove(&tx_id) {
                 if let Some(mapped) = parse_stun_binding_response(buf, &tx_id) {
-                    // 缓存已实测连通的活跃 STUN 节点，后续稳态保活与跨 socket 步长探测直接复用
                     if !self.active_stun_addrs.contains(&srv_addr) {
                         self.active_stun_addrs.push(srv_addr);
                     }
@@ -837,7 +546,6 @@ impl P2pActor {
                     let mut probe_cross_socket: Option<(IpAddr, u16)> = None;
                     match mapped {
                         SocketAddr::V4(_) => {
-                            // 切网导致公网 IP 变更时清空旧网络的 STUN 观测，并刷新本机网卡候选
                             if self
                                 .public_addr
                                 .is_some_and(|prev| prev.ip() != mapped.ip())
@@ -852,7 +560,6 @@ impl P2pActor {
                                 pub_addr_changed = true;
                             }
                             self.stun_observations_v4.insert(srv_addr, (mapped, now));
-                            // 仅使用 6s 内的同轮观测分类 NAT 类型，彻底消除跨轮次 NAT 换端口导致的 HardSymmetric 误判
                             let fresh: HashMap<SocketAddr, SocketAddr> = self
                                 .stun_observations_v4
                                 .iter()
@@ -867,9 +574,8 @@ impl P2pActor {
                                     self.nat_type_v4 = new_nat;
                                     changed = true;
                                 }
-                                if matches!(self.nat_type_v4, NatType::EasySymmetric { .. })
-                                    && !self.cross_socket_probed
-                                {
+                                // 借鉴 EasyTier collector.rs：测出任意 Symmetric 时均补做一次同服务器另开端口步长测试
+                                if self.nat_type_v4.is_symmetric() && !self.cross_socket_probed {
                                     probe_cross_socket = Some((mapped.ip(), mapped.port()));
                                 }
                             }
@@ -900,10 +606,9 @@ impl P2pActor {
                             .map(|s| s.peer_pubkey.clone())
                             .collect();
                         for peer in handshaking {
-                            self.maybe_start_asymmetric_punch(&peer);
+                            self.maybe_start_asymmetric_punch(&peer).await;
                         }
                     }
-                    // 公网 IP/端口发生漫游变化时，立刻向所有已连对端发送加密 Keepalive + 新候选，维持直连不断线
                     if pub_addr_changed {
                         let connected_peers: Vec<(String, String, String)> = self
                             .sessions_by_peer
@@ -918,11 +623,8 @@ impl P2pActor {
                             })
                             .collect();
                         for (peer, sid_hex, eph_hex) in connected_peers {
-                            let _ = self
-                                .send_control_frame(&peer, &ControlFrame::Keepalive)
-                                .await;
-                            let env =
-                                self.build_signal(sid_hex, SignalKind::Candidates, eph_hex);
+                            self.send_keepalive(&peer).await;
+                            let env = self.build_signal(sid_hex, SignalKind::Candidates, eph_hex);
                             let _ = self.outbound_signal_tx.send(OutboundSignal {
                                 peer_pubkey: peer,
                                 envelope: env,
@@ -950,6 +652,7 @@ impl P2pActor {
                 let my_pk = self.keys.pubkey_hex();
                 let mut became_connected = false;
                 let mut need_ack = false;
+                let mut stale_aux_to_return: Option<Arc<UdpSocket>> = None;
                 if let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) {
                     let expected_role = if sess.initiator { 2 } else { 1 };
                     let Some((_, probe)) = verify_probe_packet(
@@ -965,23 +668,40 @@ impl P2pActor {
                     if sess.ensure_keys(&probe.sender_eph_pubkey).is_err() {
                         return;
                     }
-                    // 已建立连接后不再信任可重放的握手 Probe 改写 remote_addr（NAT 漂移只由 AEAD PKT_DATA 刷新）
+                    // EasyTier 三段式双向确认 + Source Observation：
+                    // - 仅收到 PKT_PROBE 只代表“对端 -> 本端”单向可达：锁定观测到的真实源地址 src 并加入优先候选，
+                    //   立即向 src 回发 PKT_PROBE_ACK + 反向 PKT_PROBE，但绝不提前标为 connected 或掐断打洞；
+                    // - 仅收到 PKT_PROBE_ACK 才证明对端已收到我方包并成功回传，正式置 connected 并补发加密 Keepalive。
                     if !sess.connected {
                         sess.remote_addr = Some(src);
                         if !sess.candidates.contains(&src) {
                             sess.candidates.push(src);
                         }
-                        sess.cancel_punch();
-                        became_connected = true;
-                        sess.notify_connected();
+                        if pkt_type == PKT_PROBE_ACK {
+                            // 主套接字胜出时必须撤掉未确认的旧 aux_socket 并归还池中，防止后续流量发错口
+                            if !via_aux && sess.aux_socket.is_some() {
+                                stale_aux_to_return = sess.take_aux_socket();
+                            }
+                            sess.cancel_punch();
+                            became_connected = true;
+                            sess.notify_connected();
+                        }
                     }
                     if pkt_type == PKT_PROBE {
                         need_ack = true;
                     }
                 }
+                if let Some(sock) = stale_aux_to_return {
+                    self.socket_pool.return_socket(sock);
+                }
                 if need_ack {
                     if let Some(sess) = self.sessions_by_peer.get(&peer_pubkey) {
-                        // 直接回包给已验签的 src（即使已 connected 也不丢弃来自新 NAT 端口的探针回执）
+                        // 哪个套接字收到探测就从哪个套接字原路回包，避免本地 NAT 端口错配
+                        let reply_aux = if via_aux {
+                            sess.aux_socket.as_ref()
+                        } else {
+                            None
+                        };
                         if let Some(ack_pkt) = build_probe_packet(
                             &self.keys,
                             &sess.session_id,
@@ -990,28 +710,43 @@ impl P2pActor {
                             sess.initiator,
                             PKT_PROBE_ACK,
                         ) {
-                            let _ = self.send_raw_to(&ack_pkt, src, sess.aux_socket.as_ref()).await;
+                            let _ = self.send_raw_to(&ack_pkt, src, reply_aux).await;
+                        }
+                        if !sess.connected {
+                            if let Some(probe_pkt) = build_probe_packet(
+                                &self.keys,
+                                &sess.session_id,
+                                &sess.my_eph.pubkey_hex(),
+                                &sess.peer_pubkey,
+                                sess.initiator,
+                                PKT_PROBE,
+                            ) {
+                                let _ = self.send_raw_to(&probe_pkt, src, reply_aux).await;
+                            }
                         }
                         self.send_probe_burst(sess, PKT_PROBE_ACK).await;
                     }
                 }
                 if became_connected {
+                    self.socket_pool.unregister_interest(&sid);
                     self.publish_status();
+                    // 双向确认瞬间补发一条加密 Keepalive（PKT_DATA），让对端 1 RTT 内双边同时确认并首测 RTT
+                    self.send_keepalive(&peer_pubkey).await;
                     self.kick_outgoing_offers(&peer_pubkey).await;
                 }
             }
             PKT_DATA => {
                 let mut became_connected = false;
+                let mut stale_aux_to_return: Option<Arc<UdpSocket>> = None;
                 let decrypted = {
                     let Some(sess) = self.sessions_by_peer.get_mut(&peer_pubkey) else {
                         return;
                     };
                     match sess.decrypt_data(buf) {
                         Ok(pt) => {
-                            // NAT 地址变化自适应：验签解密成功后刷新 remote_addr，并自动提升尚未收到 PROBE_ACK 的会话
                             sess.remote_addr = Some(src);
                             if !via_aux && sess.aux_socket.is_some() {
-                                sess.clear_aux_socket();
+                                stale_aux_to_return = sess.take_aux_socket();
                             }
                             if !sess.connected {
                                 sess.cancel_punch();
@@ -1020,6 +755,7 @@ impl P2pActor {
                             } else {
                                 sess.last_activity = Instant::now();
                                 sess.tx_since_rx = None;
+                                sess.health.on_any_valid_rx();
                                 sess.last_seen_unix = now_unix_secs();
                             }
                             pt
@@ -1027,14 +763,18 @@ impl P2pActor {
                         Err(_) => return,
                     }
                 };
+                if let Some(sock) = stale_aux_to_return {
+                    self.socket_pool.return_socket(sock);
+                }
                 if became_connected {
+                    self.socket_pool.unregister_interest(&sid);
                     self.publish_status();
                     self.kick_outgoing_offers(&peer_pubkey).await;
                 }
                 self.on_app_frame(&peer_pubkey, &decrypted).await;
             }
             PKT_KEEPALIVE | PKT_CLOSE => {
-                // 拒绝未认证明文 KEEPALIVE/CLOSE 包（保活与关闭改由 AEAD 加密控制帧承载，防止会话劫持与伪造断连）
+                // 拒绝未认证明文 KEEPALIVE/CLOSE 包（保活与关闭改由 AEAD 加密控制帧承载）
             }
             _ => {}
         }
@@ -1053,7 +793,6 @@ impl P2pActor {
             let _ = reply.send(Err(P2pError::Io("P2P 文字队列已满".to_owned())));
             return;
         }
-        // 幂等回执/媒体补拉允许 1 次 UDP 重试，其余有副作用的社交控制包仍只发 1 次避免重复执行
         let retries = if msg.body.starts_with(crate::social::SOCIAL_CTRL_PREFIX) {
             if msg.body.contains("\"DeliveryReceipt\"") || msg.body.contains("\"MediaFetch\"") {
                 TEXT_RETRY_MS.len().saturating_sub(1)
@@ -1063,6 +802,11 @@ impl P2pActor {
         } else {
             0
         };
+        let deadline_ms = self
+            .sessions_by_peer
+            .get(&peer_pubkey)
+            .map(|s| s.health.text_ack_ms())
+            .unwrap_or(TEXT_ACK_MS);
         let mid = msg.message_id.clone();
         let frame = ControlFrame::ChatText(msg.clone());
         match self.send_control_frame(&peer_pubkey, &frame).await {
@@ -1073,6 +817,7 @@ impl P2pActor {
                         msg,
                         reply,
                         started: Instant::now(),
+                        deadline_ms,
                         retries,
                     },
                 );

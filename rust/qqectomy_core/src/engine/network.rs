@@ -114,13 +114,25 @@ impl EchoEngine {
         Ok(json!({ "ok": true }))
     }
 
+    /// 前台唤醒或网络切换时的轻量快恢：不拆健康 Nostr 中继，立刻清 P2P 冷却、重探 STUN + 活跃 P2P 保活并唤醒待发队列。
+    pub(super) fn cmd_kick_network(&self) -> Result<Value, String> {
+        super::connections::clear_all_p2p_failures(&self.p2p_fail_cooldown);
+        if let Some(node) = self.p2p_node_handle() {
+            node.kick_network();
+        }
+        let _ = self.storage.guard().expedite_outbox(now_unix_secs());
+        self.outbox_wakeup.notify_one();
+        Ok(json!({ "kicked": true }))
+    }
+
     pub(super) fn cmd_reconnect_relays(&self) -> Result<Value, String> {
         super::connections::clear_all_p2p_failures(&self.p2p_fail_cooldown);
         self.restart_nostr_pool();
         if let Some(node) = self.p2p_node_handle() {
-            node.refresh_stun();
+            node.kick_network();
         }
         let _ = self.storage.guard().expedite_outbox(now_unix_secs());
+        self.outbox_wakeup.notify_one();
         Ok(json!({ "restarted": true }))
     }
 

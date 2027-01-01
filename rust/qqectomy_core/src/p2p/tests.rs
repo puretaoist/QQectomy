@@ -1080,3 +1080,357 @@ fn shuffled_port_pool_is_strictly_unique_and_easy_sym_ports_follow_direction() {
     assert_eq!(dec_ports[0], 39997);
     assert_eq!(dec_ports[49], 39850);
 }
+
+#[test]
+fn nat_matrix_and_glare_arbitration_follow_easytier_rules() {
+    let easy_inc = NatType::EasySymmetric { stride: 1 };
+    let easy_dec = NatType::EasySymmetric { stride: -1 };
+    assert_eq!(
+        resolve_punch_method(NatType::HardSymmetric, NatType::Cone),
+        PunchMethod::SymToCone
+    );
+    assert_eq!(
+        resolve_punch_method(NatType::HardSymmetric, NatType::Unknown),
+        PunchMethod::SymToCone
+    );
+    assert_eq!(
+        resolve_punch_method(NatType::Cone, NatType::HardSymmetric),
+        PunchMethod::ConeToSym
+    );
+    assert_eq!(
+        resolve_punch_method(NatType::Open, easy_inc),
+        PunchMethod::ConeToSym
+    );
+    assert_eq!(
+        resolve_punch_method(easy_inc, easy_dec),
+        PunchMethod::EasySymToEasySym
+    );
+    assert_eq!(
+        resolve_punch_method(NatType::HardSymmetric, NatType::HardSymmetric),
+        PunchMethod::Incompatible
+    );
+    assert_eq!(
+        resolve_punch_method(NatType::Cone, NatType::Cone),
+        PunchMethod::ConeToCone
+    );
+
+    // Glare 碰撞：对称 NAT 优先于 Cone 当主发起方；同级 NAT 按公钥字典序唯一裁决
+    assert!(is_glare_winner(
+        "0001",
+        "ffff",
+        NatType::HardSymmetric,
+        Some(NatType::Cone)
+    ));
+    assert!(!is_glare_winner(
+        "ffff",
+        "0001",
+        NatType::Cone,
+        Some(NatType::HardSymmetric)
+    ));
+    assert!(is_glare_winner(
+        "ffff",
+        "0001",
+        NatType::Cone,
+        Some(NatType::Cone)
+    ));
+    assert!(!is_glare_winner(
+        "0001",
+        "ffff",
+        NatType::Cone,
+        Some(NatType::Cone)
+    ));
+}
+
+#[test]
+fn resumable_port_spray_advances_cursor_without_repeating_across_rounds() {
+    let mut state = PortSprayState::new();
+    let s1 = state.take_round_slice("peer-a", 700);
+    let s2 = state.take_round_slice("peer-a", 700);
+    let s3 = state.take_round_slice("peer-a", 700);
+    assert_eq!(s1, 0);
+    assert_eq!(s2, 700);
+    assert_eq!(s3, 1400);
+    // 不同对端游标相互独立
+    assert_eq!(state.take_round_slice("peer-b", 700), 0);
+}
+
+#[tokio::test]
+async fn unidirectional_probe_does_not_mark_connected_until_probe_ack_or_data() {
+    let alice_keys = EchoKeyPair::generate();
+    let bob_keys = EchoKeyPair::generate();
+    let dir_b = tmp_dir("unidir_probe_b");
+    let (sig_b_tx, mut sig_b_rx) = mpsc::unbounded_channel::<OutboundSignal>();
+    let (inc_b_tx, _inc_b_rx) = mpsc::unbounded_channel::<P2pIncomingEvent>();
+
+    let cfg = P2pConfig {
+        enabled: true,
+        stun_servers: vec![],
+        timeout_ms: 4000,
+    };
+    let node_b = P2pNode::spawn(
+        &Handle::current(),
+        bob_keys.clone(),
+        dir_b.clone(),
+        cfg,
+        false,
+        None,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        sig_b_tx,
+        inc_b_tx,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let a_pk = alice_keys.pubkey_hex();
+    let b_pk = bob_keys.pubkey_hex();
+    let sid = random_session_id();
+    let alice_eph = EchoKeyPair::generate();
+
+    // 1. Alice 发空候选 Offer（模拟真实发包端口与 STUN 端口不一致），Bob 返回 Answer
+    node_b.handle_signal(
+        a_pk.clone(),
+        P2pSignalEnvelope {
+            v: P2P_PROTOCOL_VERSION,
+            session_id: hex::encode(sid),
+            kind: SignalKind::Offer,
+            ephemeral_pubkey_hex: alice_eph.pubkey_hex(),
+            candidates: vec![],
+            capabilities: default_capabilities(),
+            ts: now_unix_secs(),
+            error_code: None,
+            nat_type: None,
+        },
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(2), sig_b_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .envelope;
+    assert_eq!(answer.kind, SignalKind::Answer);
+    let bob_addr: SocketAddr = answer.candidates[0].addr.parse().unwrap();
+
+    // 2. 仅发送单向 PKT_PROBE：Bob 必须通过 Source Observation 回发 PKT_PROBE_ACK，
+    //    但绝不能单边标为已直连（has_active_session 必须保持 false）
+    let raw_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let probe = build_probe_packet(
+        &alice_keys,
+        &sid,
+        &alice_eph.pubkey_hex(),
+        &b_pk,
+        true,
+        PKT_PROBE,
+    )
+    .unwrap();
+    raw_sock.send_to(&probe, bob_addr).await.unwrap();
+
+    let mut saw_probe_ack = false;
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(200), raw_sock.recv_from(&mut buf)).await
+        {
+            if let Some((PKT_PROBE_ACK, _)) = verify_probe_packet(
+                &buf[..n],
+                &sid,
+                &b_pk,
+                &a_pk,
+                2,
+                Some(&answer.ephemeral_pubkey_hex),
+            ) {
+                saw_probe_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_probe_ack, "Bob 必须向真实观测源端口回发 PKT_PROBE_ACK");
+    assert!(
+        !node_b.has_active_session(&a_pk),
+        "仅收到单向 PKT_PROBE 绝不能提前显示 P2P 已直连"
+    );
+
+    // 3. Alice 回传 PKT_PROBE_ACK 确认双向穿透后，Bob 立刻标记直连并补发加密 Keepalive
+    let probe_ack = build_probe_packet(
+        &alice_keys,
+        &sid,
+        &alice_eph.pubkey_hex(),
+        &b_pk,
+        true,
+        PKT_PROBE_ACK,
+    )
+    .unwrap();
+    raw_sock.send_to(&probe_ack, bob_addr).await.unwrap();
+
+    let mut fake_alice = PeerSession::new(
+        b_pk.clone(),
+        sid,
+        true,
+        alice_eph,
+        Duration::from_secs(3),
+    );
+    fake_alice
+        .ensure_keys(&answer.ephemeral_pubkey_hex)
+        .unwrap();
+
+    let mut saw_keepalive = false;
+    let deadline2 = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline2 {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(200), raw_sock.recv_from(&mut buf)).await
+        {
+            if buf.get(5) == Some(&PKT_DATA) {
+                if let Ok(pt) = fake_alice.decrypt_data(&buf[..n]) {
+                    if pt.first() == Some(&FRAME_JSON)
+                        && matches!(
+                            serde_json::from_slice::<ControlFrame>(&pt[1..]),
+                            Ok(ControlFrame::Keepalive)
+                        )
+                    {
+                        saw_keepalive = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        node_b.has_active_session(&a_pk),
+        "收到双向 PKT_PROBE_ACK 后必须标记已直连"
+    );
+    assert!(saw_keepalive, "双向确认后应立即补发加密 Keepalive 同步对端状态");
+
+    node_b.shutdown();
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn peer_health_adaptive_backoff_piggyback_and_fast_teardown() {
+    let t0 = Instant::now();
+    let mut h = PeerHealth::new(t0);
+    assert_eq!(h.text_ack_ms(), TEXT_ACK_MS);
+    assert_eq!(h.idle_interval_ms(), IDLE_BASE_KEEPALIVE_MS);
+
+    // 1. 正常空闲保活按 2s → 4s → 8s → 14s 指数退避，同时记录 RTT 与 0% 丢包
+    let t1 = t0 + Duration::from_millis(2100);
+    assert_eq!(h.poll_tick(t1, t0, None), KeepaliveAction::SendPing);
+    h.on_ping_sent(t1);
+    let t1_ack = t1 + Duration::from_millis(40);
+    h.on_keepalive_ack(t1_ack);
+    assert_eq!(h.rtt_ms_rounded(), Some(40));
+    assert_eq!(h.loss_rate_pct(), Some(0));
+    assert_eq!(h.idle_interval_ms(), 4_000);
+    assert_eq!(h.text_ack_ms(), TEXT_ACK_MS);
+
+    // 退避到 4s / 8s / 14s 上限
+    for expected in [8_000, IDLE_MAX_KEEPALIVE_MS, IDLE_MAX_KEEPALIVE_MS] {
+        let ping_at = t1_ack + Duration::from_secs(15);
+        h.on_ping_sent(ping_at);
+        h.on_keepalive_ack(ping_at + Duration::from_millis(40));
+        assert_eq!(h.idle_interval_ms(), expected);
+    }
+
+    // 2. Piggybacked Liveness：在途 ping 期间只要收到其他业务包（last_activity > sent_at）就不判丢包
+    let p_sent = t0 + Duration::from_secs(30);
+    h.on_ping_sent(p_sent);
+    let rx_after = p_sent + Duration::from_millis(100);
+    h.on_any_valid_rx();
+    assert_eq!(
+        h.poll_tick(p_sent + Duration::from_secs(3), rx_after, None),
+        KeepaliveAction::None
+    );
+    assert_eq!(h.consecutive_losses(), 0);
+    assert_eq!(h.loss_rate_pct(), Some(0));
+
+    // 3. 高延迟弱网：text_ack_ms 动态拉长并钳制在 900..=1800ms，5 分钟窗口平滑上调 min_rtt
+    let mut h_slow = PeerHealth::new(t0);
+    h_slow.record_rtt(t0, 450.0);
+    assert_eq!(h_slow.text_ack_ms(), 1350);
+    assert_eq!(h_slow.min_rtt_ms(), 450.0);
+    // 第 1 个 5 分钟窗口结束时切入高延迟窗口，完整第 2 个窗口结束后按 1/8 步长平滑上调 min_rtt（450 → 500）
+    let w2_start = t0 + Duration::from_secs(MIN_RTT_WINDOW_SECS + 1);
+    h_slow.record_rtt(w2_start, 850.0);
+    assert_eq!(h_slow.min_rtt_ms(), 450.0);
+    let w3_start = w2_start + Duration::from_secs(MIN_RTT_WINDOW_SECS + 1);
+    h_slow.record_rtt(w3_start, 850.0);
+    assert!(h_slow.min_rtt_ms() > 450.0 && h_slow.min_rtt_ms() < 850.0);
+    for _ in 0..20 {
+        h_slow.record_rtt(w3_start + Duration::from_secs(1), 900.0);
+    }
+    assert_eq!(h_slow.text_ack_ms(), TEXT_ACK_MAX_MS);
+
+    // 4. tx && !rx 单向无回包：1s 立即快探，7s 立即拆链
+    let mut h_bh = PeerHealth::new(t0);
+    assert_eq!(
+        h_bh.poll_tick(
+            t0 + Duration::from_millis(1100),
+            t0,
+            Some(t0 + Duration::from_millis(50))
+        ),
+        KeepaliveAction::SendPing
+    );
+    assert_eq!(
+        h_bh.poll_tick(
+            t0 + Duration::from_secs(8),
+            t0,
+            Some(t0 + Duration::from_millis(50))
+        ),
+        KeepaliveAction::ExpireDead
+    );
+
+    // 5. 连续 5 次保活探针超时直接 ExpireDead
+    let mut h_loss = PeerHealth::new(t0);
+    let mut now = t0;
+    for i in 0..MAX_CONSECUTIVE_PING_LOSSES {
+        h_loss.on_ping_sent(now);
+        now += Duration::from_millis(PING_TIMEOUT_MS + 10);
+        let act = h_loss.poll_tick(now, t0, None);
+        if i + 1 < MAX_CONSECUTIVE_PING_LOSSES {
+            assert_eq!(act, KeepaliveAction::SendPing);
+            assert_eq!(h_loss.idle_interval_ms(), MIN_KEEPALIVE_MS);
+        } else {
+            assert_eq!(act, KeepaliveAction::ExpireDead);
+        }
+    }
+    assert_eq!(h_loss.loss_rate_pct(), Some(100));
+}
+
+#[test]
+fn outgoing_transfer_distinguishes_wireless_loss_from_queue_congestion() {
+    let dir = tmp_dir("weak_net_cc");
+    let path = dir.join("sample.bin");
+    fs::write(&path, vec![0xAB; 1024]).unwrap();
+    let file = File::open(&path).unwrap();
+
+    let t0 = Instant::now();
+    let mut out = OutgoingTransfer::new_for_test(file, 80, t0);
+    out.record_rtt_sample(t0, 30.0);
+    out.record_rtt_sample(t0 + Duration::from_millis(10), 32.0);
+
+    // 1. 无线随机丢包（快速重传且 srtt ≈ min_rtt）：仅温和降窗至 7/8（80 → 70）
+    let t1 = t0 + Duration::from_millis(200);
+    out.on_loss_event(t1, false);
+    assert_eq!(out.cwnd, 70);
+    assert_eq!(out.ssthresh, 70);
+
+    // 2. 路由器排队膨胀（srtt > min_rtt * 1.8 + 15ms）：判定真实拥塞并腰斩（70 → 35）
+    let mut ts = t1 + Duration::from_millis(20);
+    for _ in 0..24 {
+        out.record_rtt_sample(ts, 160.0);
+        ts += Duration::from_millis(10);
+    }
+    let t2 = ts + Duration::from_millis(300);
+    out.on_loss_event(t2, false);
+    assert_eq!(out.cwnd, 35);
+    assert_eq!(out.ssthresh, 35);
+
+    // 3. RTO 超时一律腰斩（35 → 17）
+    let t3 = t2 + Duration::from_millis(300);
+    out.on_loss_event(t3, true);
+    assert_eq!(out.cwnd, 17);
+    assert_eq!(out.ssthresh, 17);
+
+    drop(out);
+    let _ = fs::remove_dir_all(&dir);
+}

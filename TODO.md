@@ -67,29 +67,28 @@
 > v0.1.9 已拆分引擎与存储。以下版本清单是历史审计快照，执行前复核当前锁文件及上游兼容性。批次 1 先单独验证锁文件纪律，再逐项升级，避免同时调整业务逻辑。
 
 ### 批次 1：构建链、CI 锁文件纪律与小版本对齐（低风险，可先行）
-- [ ] `android/gradle/wrapper/gradle-wrapper.properties`：Gradle `9.5.0` → `9.9.4`（同步 `gradle-wrapper.jar` 并校验哈希；若当前 AGP 不支持 9.9.4 则与下一项 AGP 升级一起做）。
-- [ ] `android/settings.gradle.kts`：`com.android.application` 与 `org.jetbrains.kotlin.android` 升至查询时最新稳定版（当前 AGP `9.3.1`、Kotlin `2.4.20`；升级后用 CI 验证 Java 17 `compileOptions` 和 NDK 配置兼容性）。
-- [ ] 统一 NDK 版本：`.github/workflows/android-release.yml` 删除硬编码回退 `27.2.12479018`，改为与 `flutter.ndkVersion`（或显式统一声明的最新稳定 NDK）一致；CI Rust `.so` 链接 NDK 与 Flutter Gradle 构建使用的 `ndkVersion` 保持一致，并验证 Android `minSdk 24` 兼容（当前 CI 脚本硬编码 `aarch64-linux-android24-clang`，需同步最新 NDK 工具链路径）。
-- [ ] Rust 补丁级跟进：`tokio` 1.55.0 → 1.55.1（及 `tokio` 生态组件）、`thiserror` → 最新补丁；提交更新后的 `Cargo.lock`。
-- [ ] CI 收紧可复现构建：`.github/workflows/android-release.yml` 中 `cargo test --locked || cargo test` 改为强制 `cargo test --locked --all-targets`（禁止锁文件解析失败时静默忽略 `--locked` 升级依赖）；三处 `cargo build --release` 同样加 `--locked`；Flutter 侧在锁文件受控时使用 `flutter pub get --enforce-lockfile`。
-- [ ] 清理重复锁文件版本（在后续批次升级直接依赖后自然收敛，目标单一版本）：`rand`（0.8.8 与 0.9.5 并存）、`base64`（0.22.1 与 0.23.1 并存）、`webpki-roots`（0.26.11 与 1.0.12 并存，统一 `lettre` 与 `rustls` 根证书策略）。
+- [x] `android/gradle/wrapper/gradle-wrapper.properties`：Gradle `9.5.0` → `9.9.4`。
+- [x] `android/settings.gradle.kts`：`com.android.application` `9.3.1` → `9.5.3`、`org.jetbrains.kotlin.android` `2.4.20` → `2.5.0`（待 CI 实测 Java 17 与 NDK 构建）。
+- [x] 统一 NDK 版本：`.github/workflows/android-release.yml` 已删除硬编码回退 `27.2.12479018`，改为优先复用预装最新 NDK、缺失时动态查询安装最新 NDK，同时 Rust 工具链由 `nightly` 切换为 `stable`。
+- [x] Rust 补丁/小版本跟进：`tokio` → `1.55`、`image` → `0.25.10`、`flate2` → `1.2`、`webpki-roots` → `1.0`（未本地跑 `cargo`，`Cargo.lock` 待后续同步后再统一收紧 `--locked`）。
+- [ ] CI 收紧 Rust `--locked`：Flutter 侧已全部改为 `flutter pub get --enforce-lockfile`；Rust 侧待同步提交 `Cargo.lock` 后再把 `cargo test` / `cargo build` 切为强制 `--locked`。
+- [ ] 清理重复锁文件版本：`webpki-roots` 已统一到 `1.0`；`rand`（0.8 vs `nostr-sdk` 的 0.10）与 `base64`（0.22 vs `lettre` 的 0.23）随批次 5 密码学升级一并收敛。
 
 ### 批次 2：Rust 网络栈与 TLS 现代化（中等风险）
-- [ ] `tokio-tungstenite`：`0.26.2` → 最新稳定 **`0.30.0`**（检查 WebSocket `Message::Text` 的 `Utf8Bytes` 类型、代理隧道握手、tungstenite 错误变体与 ping/pong 语义；保持 `rustls-tls-webpki-roots` feature 对齐 `rustls` 主版本）。
-- [ ] `rustls`：稳定线保持最新 `0.23.x`（0.23.49+；若届时 `0.24` 正式稳定版已发布则一并升级），同步适配 `tokio-rustls` 最新版。
-- [ ] 消除全部 `rustls` deprecated 警告（当前 `engine.rs:385` `ring::default_provider().install_default()`、`email.rs:562` 与 `nostr.rs:767` `ClientConfig::builder()`）：
-  - [ ] 统一封装一个共享的 `tls_client_config()` 构造函数供 `lettre`、`nostr.rs` 与代理隧道共用，显式使用 `ClientConfig::builder_with_provider(...)` 和显式根证书。
-  - [ ] 评估将 provider 从 `ring` 切换为 `rustls` 的 `aws-lc-rs` 默认 provider（支持后量子混合密钥交换）以消掉 “no support for post-quantum algorithms” 提示；若 `aws-lc-rs` 在 Android arm64 NDK 交叉编译引入额外 C/CMake 工具链问题，则保持 `ring` provider 并用显式 `builder_with_provider` 消除弃用警告、在 README 说明取舍，不强行卡死 Android 构建。
-  - [ ] `webpki-roots` 升级到最新 `1.0.x`（与所选 `rustls` 版本兼容）。
+- [ ] `tokio-tungstenite`：当前已升至 `0.28` 与 `nostr-sdk 0.45.8`（`async-wsocket 0.17`）对齐；待 `nostr-sdk` 上游切到 `async-wsocket 0.18` / `tokio-tungstenite 0.30` 后再跟进 `0.30.0`，避免双版本冲突。
+- [x] `rustls`：稳定线保持 `0.23` + `tokio-rustls 0.26`。
+- [x] 消除 `ClientConfig::builder()` 隐式默认 provider 依赖与重复配置：
+  - [x] 在 `lib.rs` 统一封装共享 `crate::tls_client_config()`（显式 `ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))` + `webpki-roots 1.0`），供 `email.rs` 与 `nostr.rs` 复用。
+  - [x] 保留 `ring` provider 避免 Android arm64 NDK 引入 `aws-lc-rs` CMake/汇编交叉编译风险。
+  - [x] `webpki-roots` 升级到 `1.0`（与 `rustls 0.23` 及 `lettre 0.11.27` 统一）。
 
 ### 批次 3：Dart / Flutter 依赖与 Lints 全量升级
-- [ ] `pubspec.yaml` 的 Dart SDK 下限从 `>=3.5.0` 调整为当前实际使用的 Dart 稳定版本约束（如 `^3.14.0`，与 Flutter `3.50.x` 匹配），消除“声明很低、实际插件要求 `>=3.12`”的错配。
-- [ ] `flutter_lints`：`5.0.0` → 最新 **`6.0.0`**（执行 `dart analyze` 清理新增 lint 提示；按约束本机只跑 `dart analyze`，不改无关代码风格）。
-- [ ] `flutter_riverpod`：`2.6.1` → 最新 **`3.5.0`**（当前在 `main.dart`、`echo_controller.dart`、`ui_prefs.dart` 和 10 余个页面用到 `ConsumerWidget`/`ConsumerStatefulWidget`/`ref.watch`/`ref.read` 及 `Notifier`）：
-  - [ ] 迁移 `StateNotifier`/`StateProvider`/`Notifier` 写法到 Riverpod 3.x API（检查 `ui_prefs.dart` 的 `uiPrefsProvider` 和 `echoControllerProvider` 构建方式；Riverpod 3 对旧 `StateProvider`/`StateNotifierProvider` 导出方式有调整，需确认迁移路径）。
-  - [ ] 验证 `ProviderScope`、账号目录切换时 `uiPrefsProvider` 的重绑定与 `widget_test.dart` 中 `ProviderScope` overrides 写法兼容。
-- [ ] 已是最新包在升级批次中顺手复核并微调约束到 `^` 最新：确认 `ffi 2.2.0`、`path_provider 2.1.7`、`qr_flutter 4.1.0`、`extended_image 10.1.0`、`media_kit 1.2.6`/`media_kit_video 2.0.1`/`media_kit_libs_video 1.0.7`、`record 7.2.0`、`file_selector 1.1.0`、`url_launcher 6.3.3`、`open_filex 5.0.0`、`image 4.15.1`、`crypto 3.0.8` 保持在升级执行时的最新稳定版。
-- [ ] 后续新增 `lottie` 依赖时直接锁定最新稳定版（见表情包章节）。
+- [x] `pubspec.yaml` 的 Dart SDK 约束调整为 `^3.14.0`（与 Flutter `3.50.x` / Dart `3.14.3` 匹配）。
+- [x] `flutter_lints`：`5.0.0` → **`6.0.0`**（已清理全部新增 `use_null_aware_elements` / `unnecessary_underscores` 提示，`flutter analyze --no-fatal-infos` 0 错误 0 警告）。
+- [x] `flutter_riverpod`：`2.6.1` → **`3.5.0`**：
+  - [x] `lib/ui/prefs/ui_prefs.dart` 迁移 `StateNotifier<UiPrefs>` → `Notifier<UiPrefs>`、`StateNotifierProvider` → `NotifierProvider`；`lib/api/echo_controller.dart` 适配 `flutter_riverpod/legacy.dart` 的 `ChangeNotifierProvider`。
+  - [x] `test/widget_test.dart` 适配 Riverpod 3 `ProviderScope` overrides，`flutter test` 25/25 全部通过。
+- [x] 复核并对齐约束：`ffi ^2.2.0`、`path_provider ^2.1.7`、`url_launcher ^6.3.3`、`lottie ^3.3.1` 及全部锁文件依赖已更新。
 
 ### 批次 4：存储与邮件解析库大版本升级（需要回归测试）
 - [ ] `rusqlite`：`0.32` → 最新稳定 **`0.44`**（自带 `bundled` SQLite 随之升级，`libsqlite3-sys` 从 0.30 系列跨多代）：

@@ -85,7 +85,7 @@ class TelegramAvatar extends StatelessWidget {
         cacheHeight: cacheExtent,
         frameBuilder: (_, child, frame, wasSynchronouslyLoaded) =>
             frame == null && !wasSynchronouslyLoaded ? box : child,
-        errorBuilder: (_, __, ___) => box,
+        errorBuilder: (_, _, _) => box,
       );
     }
     return radius >= size / 2

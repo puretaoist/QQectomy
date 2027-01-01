@@ -604,6 +604,8 @@ class EchoP2pPeerStatus {
   final bool connected;
   final int lastSeenAt;
   final String pathKind;
+  final int? rttMs;
+  final int? lossRatePct;
 
   const EchoP2pPeerStatus({
     required this.peerPubkey,
@@ -612,6 +614,8 @@ class EchoP2pPeerStatus {
     required this.connected,
     required this.lastSeenAt,
     this.pathKind = '',
+    this.rttMs,
+    this.lossRatePct,
   });
 
   String get pathLabel => switch (pathKind) {
@@ -622,6 +626,15 @@ class EchoP2pPeerStatus {
         _ => 'UDP 直连',
       };
 
+  String get qualitySummary {
+    final parts = <String>[];
+    if (rttMs != null) parts.add('${rttMs}ms');
+    if (lossRatePct != null && lossRatePct! > 0) {
+      parts.add('丢包 $lossRatePct%');
+    }
+    return parts.join(' · ');
+  }
+
   factory EchoP2pPeerStatus.fromJson(Map<String, dynamic> j) =>
       EchoP2pPeerStatus(
         peerPubkey: _s(j, 'peer_pubkey'),
@@ -630,6 +643,8 @@ class EchoP2pPeerStatus {
         connected: _b(j, 'connected'),
         lastSeenAt: _i(j, 'last_seen_at'),
         pathKind: _s(j, 'path_kind'),
+        rttMs: (j['rtt_ms'] as num?)?.toInt(),
+        lossRatePct: (j['loss_rate_pct'] as num?)?.toInt(),
       );
 }
 

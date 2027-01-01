@@ -1,4 +1,4 @@
-name: Build QQectomy Android arm64 APK (Flutter + Rust)
+name: Build QQectomy Android arm64 APK & Windows x64 (Flutter + Rust)
 
 on:
   push:
@@ -10,11 +10,11 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
-  verify:
-    name: Rust & Flutter Tests
+  test-rust:
+    name: Rust Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout (SHA-256 compatible)
@@ -27,13 +27,15 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup Rust (nightly)
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Setup Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo (host)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/qqectomy_core -> target
+          key: host-stable-v1
+          cache-on-failure: true
 
       - name: Run Rust unit tests
         working-directory: rust/qqectomy_core
@@ -48,25 +50,9 @@ jobs:
             cargo test
           fi
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Flutter pub get, analyze & test
-        run: |
-          flutter pub get
-          flutter analyze --no-fatal-infos
-          flutter test
-
-  build-android-arm64:
-    name: Build Android arm64-v8a Release APK
-    needs: verify
-    if: github.event_name != 'pull_request'
+  test-flutter:
+    name: Flutter Analyze & Tests
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout (SHA-256 compatible)
         env:
@@ -78,14 +64,57 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get, analyze & test
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-android-arm64:
+    name: Build Android arm64-v8a Release APK
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+      - name: Decode & Validate Android Release Signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Release signing secrets are incomplete; refusing to publish a debug-signed APK"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/release-keystore.jks
+          echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/android/app/release-keystore.jks" >> "$GITHUB_ENV"
+          echo "Release keystore decoded and validated."
+
+      - name: Cache Prebuilt libqqectomy_core.so (arm64-v8a)
+        id: rust-so-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
+          key: rust-so-android-arm64-v1-${{ hashFiles('rust/qqectomy_core/Cargo.toml', 'rust/qqectomy_core/Cargo.lock', 'rust/qqectomy_core/src/**') }}
 
       - name: Locate or install Android NDK
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
         run: |
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
@@ -99,24 +128,33 @@ jobs:
           if [ -z "$NDK_DIR" ]; then
             SDKMGR=$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")
             yes | "$SDKMGR" --licenses > /dev/null || true
-            "$SDKMGR" "ndk;27.2.12479018"
-            NDK_DIR="$SDK/ndk/27.2.12479018"
+            LATEST_NDK="$("$SDKMGR" --list 2>/dev/null | grep -oE 'ndk;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
+            if [ -z "$LATEST_NDK" ]; then
+              echo "::error::Failed to discover latest Android NDK package via sdkmanager"
+              exit 1
+            fi
+            "$SDKMGR" "$LATEST_NDK"
+            NDK_DIR="$SDK/ndk/${LATEST_NDK#ndk;}"
           fi
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK_DIR"
 
-      - name: Setup Rust nightly (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Setup Rust stable (aarch64-linux-android)
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: Cache Cargo (Android)
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/qqectomy_core -> target
-          key: android-arm64
+          key: android-arm64-stable-v1
+          cache-on-failure: true
 
       - name: Build libqqectomy_core.so (arm64-v8a, direct NDK clang)
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
         working-directory: rust/qqectomy_core
         run: |
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -129,7 +167,20 @@ jobs:
           cargo build --release --target aarch64-linux-android
           mkdir -p ../../android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release/libqqectomy_core.so ../../android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
-          ls -lh ../../android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
+
+      - name: Verify prebuilt libqqectomy_core.so
+        run: ls -lh android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -137,36 +188,13 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Decode Android Release Keystore (from GitHub Secrets)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/release-keystore.jks
-            echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/android/app/release-keystore.jks" >> "$GITHUB_ENV"
-            echo "Release keystore decoded successfully."
-          else
-            echo "Release signing secrets not configured; using debug keystore fallback."
-          fi
-
-      - name: Validate Android Release Signing
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -z "${KEYSTORE_FILE:-}" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Release signing secrets are incomplete; refusing to publish a debug-signed APK"
-            exit 1
-          fi
-
       - name: Build Flutter Android arm64 Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          flutter pub get
+          flutter pub get --enforce-lockfile
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
           ls -lh QQectomy-arm64-release.apk
@@ -192,20 +220,24 @@ jobs:
           path: QQectomy-arm64-release.apk
           retention-days: 30
 
-      - name: Publish GitHub Release (on v* tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: QQectomy-arm64-release.apk
-
-  build-windows-x64:
-    name: Build Windows x64 Release Bundle
-    needs: verify
-    if: github.event_name != 'pull_request'
+  build-rust-windows:
+    name: Build Windows x64 Rust Core DLL
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            "$env:USERPROFILE\.cargo",
+            "$env:USERPROFILE\.rustup",
+            'C:\hostedtoolcache'
+          ) | Where-Object { $_ }
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch {}
+          }
+
       - name: Checkout (SHA-256 compatible)
         shell: bash
         env:
@@ -217,69 +249,150 @@ jobs:
           git checkout --detach FETCH_HEAD
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-      - name: Setup Rust nightly (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Cache Prebuilt qqectomy_core.dll (win64)
+        id: rust-dll-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/prebuilt/qqectomy_core.dll
+          key: rust-dll-win64-v1-${{ hashFiles('rust/qqectomy_core/Cargo.toml', 'rust/qqectomy_core/Cargo.lock', 'rust/qqectomy_core/src/**') }}
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        if: steps.rust-dll-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo (Windows)
+        if: steps.rust-dll-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/qqectomy_core -> target
-          key: windows-x64
+          key: windows-x64-stable-v1
+          cache-on-failure: true
 
       - name: Build qqectomy_core.dll (release, AMD64)
+        if: steps.rust-dll-cache.outputs.cache-hit != 'true'
+        shell: pwsh
         working-directory: rust/qqectomy_core
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path ..\..\.cache\prebuilt | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\qqectomy_core.dll ..\..\.cache\prebuilt\qqectomy_core.dll -Force
+
+      - name: Verify prebuilt qqectomy_core.dll
+        shell: pwsh
+        run: Get-Item .cache\prebuilt\qqectomy_core.dll
+
+      - name: Upload Windows Rust DLL Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqectomy-core-win64-dll
+          path: .cache/prebuilt/qqectomy_core.dll
+          retention-days: 1
+          compression-level: 0
+
+  build-flutter-windows:
+    name: Build Windows x64 Flutter Runner
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            "$env:USERPROFILE\.pub-cache",
+            "$env:LOCALAPPDATA\Pub",
+            'C:\hostedtoolcache'
+          ) | Where-Object { $_ }
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch {}
+          }
+
+      - name: Checkout (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Setup Flutter
+        id: flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Build Flutter Windows AMD64 Release & Bundle DLL
+      - name: Cache Windows CMake Build
+        uses: actions/cache@v4
+        with:
+          path: build/windows/x64
+          key: win-cmake-v1-${{ steps.flutter.outputs.CACHE-KEY }}-${{ steps.flutter.outputs.VERSION }}-${{ hashFiles('pubspec.lock', 'windows/**') }}
+
+      - name: Build Flutter Windows AMD64 Release
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          flutter pub get
+          Remove-Item -Force -ErrorAction SilentlyContinue build\windows\x64\runner\Release\qqectomy_core.dll
+          flutter pub get --enforce-lockfile
           flutter build windows --release
-          $bundle = 'build\windows\x64\runner\Release'
-          Copy-Item rust\qqectomy_core\target\x86_64-pc-windows-msvc\release\qqectomy_core.dll "$bundle\qqectomy_core.dll" -Force
 
-          function Get-PeMachine([string]$Path) {
-            $stream = [System.IO.File]::OpenRead($Path)
-            try {
-              $reader = [System.IO.BinaryReader]::new($stream)
-              try {
-                if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE file: $Path" }
-                $stream.Position = 0x3C
-                $peOffset = $reader.ReadInt32()
-                $stream.Position = $peOffset
-                if ($reader.ReadUInt32() -ne 0x00004550) { throw "Missing PE signature: $Path" }
-                return $reader.ReadUInt16()
-              } finally {
-                $reader.Dispose()
-              }
-            } finally {
-              $stream.Dispose()
-            }
-          }
+      - name: Upload Windows Flutter Runner Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qqectomy-flutter-win64-release
+          path: build/windows/x64/runner/Release
+          retention-days: 1
+          compression-level: 0
 
-          $peFiles = @(Get-ChildItem -Path $bundle -Recurse -File | Where-Object {
-            $_.Extension -in '.exe', '.dll'
-          })
-          if ($peFiles.Count -eq 0) { throw "No Windows PE files found in $bundle" }
-          foreach ($file in $peFiles) {
-            $machine = Get-PeMachine $file.FullName
-            if ($machine -ne 0x8664) {
-              throw ("Non-AMD64 PE file: {0} (machine=0x{1:X4})" -f $file.FullName, $machine)
-            }
-          }
-          Write-Output "Verified $($peFiles.Count) Windows PE files are AMD64 (0x8664)."
+  package-windows:
+    name: Package & Verify Windows x64 Bundle
+    needs: [build-rust-windows, build-flutter-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Flutter Windows Runner
+        uses: actions/download-artifact@v4
+        with:
+          name: qqectomy-flutter-win64-release
+          path: bundle
 
-          Compress-Archive -Path "$bundle\*" -DestinationPath QQectomy-windows-x64.zip -Force
-          Get-Item QQectomy-windows-x64.zip
+      - name: Download Rust Core DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: qqectomy-core-win64-dll
+          path: bundle
+
+      - name: Verify AMD64 PE Headers & Create Zip
+        run: |
+          python3 - <<'PY'
+          import pathlib, struct, sys
+
+          bundle = pathlib.Path("bundle")
+          pe_files = [p for p in bundle.rglob("*") if p.is_file() and p.suffix.lower() in (".exe", ".dll")]
+          if not pe_files:
+              sys.exit("No Windows PE files found in bundle")
+          if not (bundle / "qqectomy_core.dll").is_file():
+              sys.exit("Missing qqectomy_core.dll in bundle")
+          for p in pe_files:
+              data = p.read_bytes()
+              if len(data) < 0x40 or data[:2] != b"MZ":
+                  sys.exit(f"Not a PE file: {p}")
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              if len(data) < pe_off + 6 or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+                  sys.exit(f"Missing PE signature: {p}")
+              machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+              if machine != 0x8664:
+                  sys.exit(f"Non-AMD64 PE file: {p} (machine=0x{machine:04X})")
+          print(f"Verified {len(pe_files)} Windows PE files are AMD64 (0x8664).")
+          PY
+          (cd bundle && (command -v 7z >/dev/null && 7z a -tzip -mx=5 ../QQectomy-windows-x64.zip ./* >/dev/null || zip -qr -5 ../QQectomy-windows-x64.zip .))
+          ls -lh QQectomy-windows-x64.zip
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
@@ -288,8 +401,30 @@ jobs:
           path: QQectomy-windows-x64.zip
           retention-days: 30
 
-      - name: Publish Windows Zip to GitHub Release (on v* tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Publish GitHub Release
+    needs: [test-rust, test-flutter, build-android-arm64, package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: QQectomy-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify Release Assets
+        run: |
+          ls -lh release-assets
+          test -f release-assets/QQectomy-arm64-release.apk
+          test -f release-assets/QQectomy-windows-x64.zip
+
+      - name: Publish GitHub Release (on v* tag)
         uses: softprops/action-gh-release@v2
         with:
-          files: QQectomy-windows-x64.zip
+          files: |
+            release-assets/QQectomy-arm64-release.apk
+            release-assets/QQectomy-windows-x64.zip

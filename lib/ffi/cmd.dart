@@ -50,6 +50,7 @@ abstract final class Cmd {
   static const setP2pStrictPrivacy = 'set_p2p_strict_privacy';
   static const connectP2pPeer = 'connect_p2p_peer';
   static const cancelP2pTransfer = 'cancel_p2p_transfer';
+  static const kickNetwork = 'kick_network';
   static const reconnectRelays = 'reconnect_relays';
   static const resetDefaultRelays = 'reset_default_relays';
   static const getEmailConfig = 'get_email_config';
