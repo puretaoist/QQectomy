@@ -37,6 +37,79 @@ fn test_avatar_png(width: u32) -> Vec<u8> {
 }
 
 #[test]
+fn group_bot_profile_and_avatar_do_not_create_a_friend() {
+    let dir = std::env::temp_dir().join(format!("qqectomy_bot_profile_{}", rand::random::<u64>()));
+    let engine = EchoEngine::open(&dir).unwrap();
+    engine.shutdown();
+    let keys = engine.keys.lock().unwrap().clone();
+    let me = keys.pubkey_hex();
+    let bot = EchoKeyPair::generate();
+    let pk = bot.pubkey_hex();
+    let mut group = crate::models::Conversation::empty(
+        format!("grp:{}", random_group_id()),
+        crate::models::ConversationKind::Group,
+        "test".into(),
+        "accepted".into(),
+    );
+    group.members = vec![me.clone(), pk.clone()];
+    group.group_owner = Some(me.clone());
+    let png = test_avatar_png(64);
+    let hash = sha256_hex(&png);
+    let profile = || {
+        crate::social::sign_bot_profile_update_with_avatar(
+            &bot,
+            2,
+            "Helper".into(),
+            AvatarMeta {
+                sha256: Some(hash.clone()),
+                mime: Some(AVATAR_MIME_PNG.into()),
+                size: Some(png.len() as u64),
+            },
+            None,
+            crate::nostr::now_unix_secs(),
+        )
+        .unwrap()
+    };
+    receive_control(&engine.storage, &engine.events, &me, &pk, profile());
+    {
+        let st = engine.storage.lock().unwrap();
+        assert!(st.display_contact(&pk).unwrap().is_none());
+        st.upsert_conversation(&group).unwrap();
+    }
+    receive_control(&engine.storage, &engine.events, &me, &pk, profile());
+    let mut inbox = avatar::Inbox::default();
+    for (index, part) in png.chunks(3072).enumerate() {
+        inbox.receive(
+            &engine.storage,
+            &engine.events,
+            &keys,
+            &pk,
+            SocialControl::AvatarChunk {
+                sha256: hash.clone(),
+                group_id: None,
+                size: png.len(),
+                index,
+                data: B64.encode(part),
+            },
+            avatar::Channel::Relay(engine.nostr_pool.clone()),
+        );
+    }
+    {
+        let st = engine.storage.lock().unwrap();
+        let c = st.display_contact(&pk).unwrap().unwrap();
+        assert!(c.is_bot);
+        assert_eq!(c.name, "Helper");
+        assert_eq!(fs::read(c.avatar_path.unwrap()).unwrap(), png);
+        assert!(st.find_contact_by_pubkey(&pk).unwrap().is_none());
+        group.left_or_removed = true;
+        st.upsert_conversation(&group).unwrap();
+        assert!(st.display_contact(&pk).unwrap().is_none());
+    }
+    drop(engine);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn hybrid_routing_prefers_nostr_and_falls_back_to_email() {
     assert_eq!(
         decide_transport(RoutePreference::Auto, true, true, true, true, false).unwrap(),
@@ -334,6 +407,7 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
         &eng.keys.lock().unwrap().pubkey_hex(),
         &peer_kp.pubkey_hex(),
         SocialControl::FriendAccept {
+            is_bot: false,
             display_name: "小李".to_string(),
             email_claim: None,
             avatar: AvatarMeta::default(),

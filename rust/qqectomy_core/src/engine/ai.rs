@@ -5,6 +5,10 @@
 //! - 4 层硬防环：NIP-17 `["echo-bot", "1"]` 标签 + 自发屏蔽 + 本机托管 Bot 互拒 + 远端已知 `is_bot` 联系人屏蔽；
 //! - 创建者本地直通回环：与自己的 Bot 私聊/同群零延迟离线可用，绝不走 SMTP/邮箱通道。
 
+pub(super) mod dispatch;
+pub(super) mod social;
+use self::social::handle_bot_social_control;
+use super::mentions::extract_bot_prompt;
 use super::{delivery, EchoEngine, EngineLock};
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
@@ -93,63 +97,6 @@ fn valid_bot_reply(body: &str) -> bool {
         && !body.contains('\x1e')
 }
 
-/// 按 Telegram Privacy Mode 提取用户给 Bot 的提示词：
-/// - 私聊：任意非空纯文本均可触发（自动剥离可选前缀 `@BotName` 或 `/ask`）；
-/// - 群聊：仅 `@BotName <问题>` 或 `/ask@BotName <问题>` 触发，避免多个 Bot 在群里互相打断。
-fn extract_bot_prompt(body: &str, bot_name: &str, is_group: bool) -> Option<String> {
-    let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed.starts_with('\x1e') {
-        return None;
-    }
-    let strip_name_prefix = |rest: &str| -> Option<String> {
-        let after = strip_prefix_case_insensitive(rest, bot_name)?;
-        if after.starts_with(char::is_whitespace) {
-            let prompt = after.trim();
-            (!prompt.is_empty()).then(|| prompt.to_owned())
-        } else {
-            None
-        }
-    };
-    if let Some(rest) = trimmed.strip_prefix('@') {
-        if let Some(prompt) = strip_name_prefix(rest) {
-            return Some(prompt);
-        }
-    }
-    if let Some(rest) = strip_prefix_case_insensitive(trimmed, "/ask@") {
-        if let Some(prompt) = strip_name_prefix(rest) {
-            return Some(prompt);
-        }
-    }
-    if is_group {
-        return None;
-    }
-    if let Some(rest) = strip_prefix_case_insensitive(trimmed, "/ask") {
-        if rest.starts_with(char::is_whitespace) {
-            let prompt = rest.trim();
-            return (!prompt.is_empty()).then(|| prompt.to_owned());
-        }
-    }
-    Some(trimmed.to_owned())
-}
-
-fn strip_prefix_case_insensitive<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let mut s_chars = s.char_indices();
-    let mut p_chars = prefix.chars();
-    let mut byte_end = 0usize;
-    loop {
-        match (p_chars.next(), s_chars.next()) {
-            (None, _) => return Some(&s[byte_end..]),
-            (Some(_), None) => return None,
-            (Some(pc), Some((idx, sc))) => {
-                if !pc.eq_ignore_ascii_case(&sc) {
-                    return None;
-                }
-                byte_end = idx + sc.len_utf8();
-            }
-        }
-    }
-}
-
 fn first_p_tag(ev: &NostrEvent) -> Option<&str> {
     ev.tags.iter().find_map(|tag| {
         if tag.first().map(String::as_str) == Some("p") {
@@ -206,6 +153,19 @@ pub(super) struct HostedBotRecord {
 }
 
 impl HostedBotRecord {
+    fn prompt(&self, body: &str, is_group: bool) -> Option<String> {
+        if is_group && (self.name.eq_ignore_ascii_case("all") || self.name == "所有人") {
+            return extract_bot_prompt(body, &self.pubkey_hex, true);
+        }
+        extract_bot_prompt(body, &self.name, is_group).or_else(|| {
+            if is_group {
+                extract_bot_prompt(body, &self.pubkey_hex, true)
+            } else {
+                None
+            }
+        })
+    }
+
     fn keypair(&self) -> Result<EchoKeyPair, String> {
         EchoKeyPair::from_secret_str(&self.secret_hex).map_err(|e| format!("Bot 私钥无效: {e}"))
     }
@@ -221,7 +181,10 @@ impl HostedBotRecord {
                 mime: Some(AVATAR_MIME_PNG.to_owned()),
                 size: self.avatar_size,
             },
-            None => AvatarMeta::default(),
+            None => AvatarMeta {
+                sha256: Some(String::new()),
+                ..AvatarMeta::default()
+            },
         }
     }
 
@@ -279,6 +242,7 @@ pub(super) struct HostedBotInfo {
 
 #[derive(Debug, Clone)]
 pub(super) struct BotGroupState {
+    pub owner: String,
     pub title: String,
     pub members: Vec<String>,
     pub version: i64,
@@ -301,12 +265,14 @@ pub(super) struct HostedBotsState {
     pub daily_counts: HashMap<(String, i64), u32>,
     /// 每分钟频率计数 `(bot_pubkey, sender_pubkey) -> timestamps`（在触发派发阶段记账，防止并发突刺绕过限流）
     pub minute_hits: HashMap<(String, String), Vec<i64>>,
-    /// 社交控制响应冷却 `(bot_pubkey, sender_pubkey) -> last_reply_ts`（防重连回放风暴与放大攻击）
-    pub social_reply_cooldown: HashMap<(String, String), i64>,
+    // 邀请、资料和头像分开限流，避免刚接受好友就丢掉头像请求。
+    social_reply_cooldown: HashMap<(String, String, &'static str), i64>,
+    started_at: i64,
 }
 
 impl HostedBotsState {
     fn reset_for_account(&mut self, owner_pk: String, bots: Vec<HostedBotRecord>) {
+        self.started_at = now_unix_secs();
         self.owner_pk = owner_pk;
         self.bots = bots;
         self.groups.clear();
@@ -388,7 +354,13 @@ impl HostedBotsState {
         insert_bounded(&mut self.replied_ids, &mut self.replied_order, key)
     }
 
-    fn allow_social_reply(&mut self, bot_pubkey: &str, sender_pk: &str, now: i64) -> bool {
+    fn allow_social_reply(
+        &mut self,
+        bot_pubkey: &str,
+        sender_pk: &str,
+        kind: &'static str,
+        now: i64,
+    ) -> bool {
         let cutoff = now.saturating_sub(BOT_SOCIAL_COOLDOWN_SECS);
         if self.social_reply_cooldown.len() >= BOT_RATE_KEYS_CAP {
             self.social_reply_cooldown.retain(|_, &mut ts| ts > cutoff);
@@ -396,7 +368,7 @@ impl HostedBotsState {
                 self.social_reply_cooldown.clear();
             }
         }
-        let key = (bot_pubkey.to_owned(), sender_pk.to_owned());
+        let key = (bot_pubkey.to_owned(), sender_pk.to_owned(), kind);
         if self
             .social_reply_cooldown
             .get(&key)
@@ -462,18 +434,22 @@ fn resolve_group_state(
     bot_pk: &str,
     group_id: &str,
 ) -> Option<BotGroupState> {
-    if let Some(g) = state.groups.get(&(bot_pk.to_owned(), group_id.to_owned())) {
-        return (!g.disbanded && g.members.iter().any(|m| m == bot_pk)).then(|| g.clone());
-    }
-    // 兜底：若创建者本地 SQLite 中已有该群且包含本 Bot，重启后无需重新收 GroupInvite 即可恢复群成员列表
+    let cached = state.groups.get(&(bot_pk.to_owned(), group_id.to_owned()));
     let cid = format!("grp:{group_id}");
-    let conv = storage.get_conversation(&cid).ok().flatten()?;
+    let local = storage.get_conversation(&cid).ok().flatten();
+    if let Some(g) = cached {
+        if local.as_ref().is_none_or(|c| c.group_version < g.version) {
+            return (!g.disbanded && g.members.iter().any(|m| m == bot_pk)).then(|| g.clone());
+        }
+    }
+    let conv = local?;
     if conv.kind == ConversationKind::Group
         && conv.request_state == "accepted"
         && !conv.left_or_removed
         && conv.members.iter().any(|m| m == bot_pk)
     {
         Some(BotGroupState {
+            owner: conv.group_owner?,
             title: conv.title,
             members: conv.members,
             version: conv.group_version,
@@ -540,7 +516,7 @@ pub(super) fn try_handle_bot_wrap(
             return true;
         }
         if st
-            .find_contact_by_pubkey(&dec.sender_pubkey)
+            .display_contact(&dec.sender_pubkey)
             .ok()
             .flatten()
             .is_some_and(|c| c.is_bot)
@@ -564,458 +540,23 @@ pub(super) fn try_handle_bot_wrap(
             owner_pk,
             &dec.sender_pubkey,
             ctrl,
-            is_live,
             now,
         );
         return true;
     }
 
-    // 2. 忽略历史回放与过期消息，防止重启连上中继后把 48h 内的旧消息重放给 LLM
-    if !is_live || !fresh_trigger(dec.created_at, now) {
-        return true;
+    dispatch::Trigger {
+        owner: owner_pk,
+        sender: &dec.sender_pubkey,
+        message_id: dec.message_id.as_deref().unwrap_or(&dec.rumor_id),
+        body: &dec.content,
+        created_at: dec.created_at,
+        group: dec.group_id.as_deref(),
+        target_bot: Some(&bot_record.pubkey_hex),
+        live: is_live,
     }
-
-    let is_group = dec.group_id.is_some();
-    let Some(prompt) = extract_bot_prompt(&dec.content, &bot_record.name, is_group) else {
-        return true;
-    };
-
-    let (conversation_id, group_id, group_title, recipients) = if let Some(gid) = dec.group_id {
-        let group_state = {
-            let state = hosted_bots.guard();
-            let st = storage.guard();
-            if st.media_dir() != expected_media {
-                return true;
-            }
-            resolve_group_state(&state, &st, &bot_record.pubkey_hex, &gid)
-        };
-        let Some(gs) = group_state else {
-            return true;
-        };
-        if !gs.members.iter().any(|m| m == &dec.sender_pubkey) {
-            return true;
-        }
-        let nostr_members: Vec<String> = gs
-            .members
-            .iter()
-            .filter(|m| valid_avatar_sha256(m) && *m != &bot_record.pubkey_hex)
-            .cloned()
-            .collect();
-        if nostr_members.is_empty() {
-            return true;
-        }
-        (
-            format!("grp:{gid}"),
-            Some(gid),
-            Some(dec.group_title.unwrap_or(gs.title)),
-            nostr_members,
-        )
-    } else {
-        (
-            format!("dm:{}", dec.sender_pubkey),
-            None,
-            None,
-            vec![dec.sender_pubkey.clone()],
-        )
-    };
-
-    let (allowed, sender_name) = {
-        let st = storage.guard();
-        if st.media_dir() != expected_media {
-            return true;
-        }
-        let group_slice = if is_group {
-            Some(recipients.as_slice())
-        } else {
-            None
-        };
-        let ok = bot_allowed_for_sender(
-            &bot_record,
-            owner_pk,
-            &dec.sender_pubkey,
-            &conversation_id,
-            &st,
-            group_slice,
-        );
-        let name = if dec.sender_pubkey == owner_pk {
-            st.get_meta("display_name")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "我".to_owned())
-        } else {
-            st.find_contact_by_pubkey(&dec.sender_pubkey)
-                .ok()
-                .flatten()
-                .map(|c| c.name)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{}…",
-                        &dec.sender_pubkey[..8.min(dec.sender_pubkey.len())]
-                    )
-                })
-        };
-        (ok, name)
-    };
-    if !allowed {
-        return true;
-    }
-
-    let message_id = dec.message_id.unwrap_or(dec.rumor_id);
-    {
-        let mut state = hosted_bots.guard();
-        if state.owner_pk != owner_pk {
-            return true;
-        }
-        let Some(latest_bot) = state.find_bot(&bot_record.pubkey_hex).cloned() else {
-            return true;
-        };
-        if !latest_bot.enabled
-            || state
-                .check_quota(&latest_bot, &dec.sender_pubkey, now)
-                .is_err()
-        {
-            return true;
-        }
-        let key = (bot_record.pubkey_hex.clone(), message_id.clone());
-        if state.replied_ids.contains(&key) || !state.mark_triggered(key) {
-            return true;
-        }
-        state.record_minute_hit(&bot_record.pubkey_hex, &dec.sender_pubkey, now);
-    }
-
-    EchoEngine::push_event(
-        events,
-        CoreEvent::BotRequest {
-            bot_pubkey: bot_record.pubkey_hex,
-            conversation_id,
-            group_id,
-            group_title,
-            sender_pubkey: dec.sender_pubkey,
-            sender_name,
-            message_id,
-            prompt,
-            recipients,
-            created_at: dec.created_at,
-        },
-    );
+    .dispatch(hosted_bots, storage, expected_media, events);
     true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_bot_social_control(
-    hosted_bots: &Arc<Mutex<HostedBotsState>>,
-    storage: &Arc<Mutex<Storage>>,
-    expected_media: &Path,
-    pool: &Arc<Mutex<Option<NostrPool>>>,
-    bot: &HostedBotRecord,
-    bot_kp: &EchoKeyPair,
-    owner_pk: &str,
-    sender_pk: &str,
-    ctrl: SocialControl,
-    is_live: bool,
-    now: i64,
-) {
-    let blocked = {
-        let st = storage.guard();
-        st.media_dir() != expected_media
-            || st.is_blocked_sender(Some(sender_pk), None).unwrap_or(true)
-    };
-    if blocked {
-        return;
-    }
-
-    match ctrl {
-        SocialControl::FriendInvite { .. } => {
-            // 仅在实时消息且未命中冷却时回发 FriendAccept + ProfileUpdate（含 Bot 头像元数据），防止重连回放风暴与放大攻击
-            if !is_live
-                || !hosted_bots
-                    .guard()
-                    .allow_social_reply(&bot.pubkey_hex, sender_pk, now)
-            {
-                return;
-            }
-            let avatar_meta = bot.avatar_meta();
-            let accept = SocialControl::FriendAccept {
-                display_name: bot.name.clone(),
-                email_claim: None,
-                avatar: avatar_meta.clone(),
-                avatar_data_b64: None,
-                ts: now,
-            };
-            if let Ok(js) = serde_json::to_string(&accept) {
-                let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                let _ = delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
-            }
-            if let Ok(profile) = sign_bot_profile_update_with_avatar(
-                bot_kp,
-                bot.profile_version.max(1),
-                bot.name.clone(),
-                avatar_meta,
-                None,
-                now,
-            ) {
-                if let Ok(js) = serde_json::to_string(&profile) {
-                    let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                    let _ =
-                        delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
-                }
-            }
-        }
-        SocialControl::ProfileRequest { .. } => {
-            if !is_live
-                || !hosted_bots
-                    .guard()
-                    .allow_social_reply(&bot.pubkey_hex, sender_pk, now)
-            {
-                return;
-            }
-            if let Ok(profile) = sign_bot_profile_update_with_avatar(
-                bot_kp,
-                bot.profile_version.max(1),
-                bot.name.clone(),
-                bot.avatar_meta(),
-                None,
-                now,
-            ) {
-                if let Ok(js) = serde_json::to_string(&profile) {
-                    let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                    let _ =
-                        delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
-                }
-            }
-        }
-        SocialControl::AvatarRequest {
-            sha256,
-            group_id: None,
-            ts,
-        } => {
-            if !is_live
-                || (bot.access_mode == "owner_only" && sender_pk != owner_pk)
-                || !valid_avatar_sha256(&sha256)
-                || !(now.saturating_sub(86_400)..=now.saturating_add(300)).contains(&ts)
-                || !hosted_bots
-                    .guard()
-                    .allow_social_reply(&bot.pubkey_hex, sender_pk, now)
-            {
-                return;
-            }
-            if bot.avatar_sha256.as_deref() != Some(sha256.as_str()) {
-                // 对端持有旧头像哈希：回发最新签名 Bot 资料供其校准；若头像已清空，必须发送 Some("") 通知对端清除
-                let meta = if bot.avatar_sha256.is_none() {
-                    AvatarMeta {
-                        sha256: Some(String::new()),
-                        ..AvatarMeta::default()
-                    }
-                } else {
-                    bot.avatar_meta()
-                };
-                if let Ok(profile) = sign_bot_profile_update_with_avatar(
-                    bot_kp,
-                    bot.profile_version.max(1),
-                    bot.name.clone(),
-                    meta,
-                    None,
-                    now,
-                ) {
-                    if let Ok(js) = serde_json::to_string(&profile) {
-                        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                        let _ = delivery::publish_control(
-                            pool,
-                            bot_kp,
-                            &[sender_pk.to_owned()],
-                            &content,
-                        );
-                    }
-                }
-                return;
-            }
-            let avatar_path = {
-                let st = storage.guard();
-                if st.media_dir() != expected_media {
-                    return;
-                }
-                st.find_media_by_sha256(&sha256).ok().flatten()
-            };
-            let Some(path) = avatar_path else {
-                return;
-            };
-            let Ok(meta) = std::fs::metadata(&path) else {
-                return;
-            };
-            if meta.len() > AVATAR_MAX_BYTES as u64 {
-                return;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                return;
-            };
-            if validate_avatar_png(&bytes).is_err() || sha256_hex(&bytes) != sha256 {
-                return;
-            }
-            // 按 3072B 分片回传 Bot 头像，复用对端现有 avatar::Inbox 重组与验签链路
-            for (index, part) in bytes.chunks(3072).enumerate() {
-                let chunk = SocialControl::AvatarChunk {
-                    sha256: sha256.clone(),
-                    group_id: None,
-                    size: bytes.len(),
-                    index,
-                    data: B64.encode(part),
-                };
-                if let Ok(js) = serde_json::to_string(&chunk) {
-                    let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                    let _ =
-                        delivery::publish_control(pool, bot_kp, &[sender_pk.to_owned()], &content);
-                }
-            }
-        }
-        SocialControl::GroupInvite {
-            group_id,
-            title,
-            owner_pubkey,
-            members,
-            version,
-            avatar,
-            ts,
-            sig_hex,
-            ..
-        } => {
-            if bot.access_mode == "owner_only" && sender_pk != owner_pk {
-                return;
-            }
-            if !verify_group_state_sig_with_avatar(
-                sender_pk,
-                &group_id,
-                &title,
-                &owner_pubkey,
-                &members,
-                version,
-                false,
-                avatar.sha256.as_deref(),
-                ts,
-                &sig_hex,
-            ) || !valid_group_state_members(&owner_pubkey, &members, false)
-                || !members.iter().any(|m| m == &bot.pubkey_hex)
-            {
-                return;
-            }
-            let can_reply_profile = {
-                let mut state = hosted_bots.guard();
-                if state.owner_pk != owner_pk {
-                    return;
-                }
-                let key = (bot.pubkey_hex.clone(), group_id);
-                let should_update = state
-                    .groups
-                    .get(&key)
-                    .is_none_or(|old| version >= old.version);
-                if should_update
-                    && (state.groups.contains_key(&key) || state.groups.len() < BOT_GROUPS_CAP)
-                {
-                    state.groups.insert(
-                        key,
-                        BotGroupState {
-                            title,
-                            members,
-                            version,
-                            disbanded: false,
-                        },
-                    );
-                }
-                is_live && state.allow_social_reply(&bot.pubkey_hex, sender_pk, now)
-            };
-            if can_reply_profile {
-                if let Ok(profile) = sign_bot_profile_update_with_avatar(
-                    bot_kp,
-                    bot.profile_version.max(1),
-                    bot.name.clone(),
-                    bot.avatar_meta(),
-                    None,
-                    now,
-                ) {
-                    if let Ok(js) = serde_json::to_string(&profile) {
-                        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-                        let _ = delivery::publish_control(
-                            pool,
-                            bot_kp,
-                            &[sender_pk.to_owned()],
-                            &content,
-                        );
-                    }
-                }
-            }
-        }
-        SocialControl::GroupUpdate {
-            group_id,
-            title,
-            owner_pubkey,
-            members,
-            version,
-            disbanded,
-            avatar,
-            ts,
-            sig_hex,
-            ..
-        } => {
-            if bot.access_mode == "owner_only" && sender_pk != owner_pk {
-                return;
-            }
-            if !verify_group_state_sig_with_avatar(
-                sender_pk,
-                &group_id,
-                &title,
-                &owner_pubkey,
-                &members,
-                version,
-                disbanded,
-                avatar.sha256.as_deref(),
-                ts,
-                &sig_hex,
-            ) || !valid_group_state_members(&owner_pubkey, &members, disbanded)
-            {
-                return;
-            }
-            let mut state = hosted_bots.guard();
-            if state.owner_pk != owner_pk {
-                return;
-            }
-            let key = (bot.pubkey_hex.clone(), group_id);
-            let should_update = state
-                .groups
-                .get(&key)
-                .is_none_or(|old| version >= old.version);
-            if should_update {
-                if disbanded || !members.iter().any(|m| m == &bot.pubkey_hex) {
-                    state.groups.remove(&key);
-                } else if state.groups.contains_key(&key) || state.groups.len() < BOT_GROUPS_CAP {
-                    state.groups.insert(
-                        key,
-                        BotGroupState {
-                            title,
-                            members,
-                            version,
-                            disbanded: false,
-                        },
-                    );
-                }
-            }
-        }
-        SocialControl::GroupLeave {
-            group_id,
-            member_pubkey,
-            ..
-        } => {
-            if member_pubkey != sender_pk {
-                return;
-            }
-            let mut state = hosted_bots.guard();
-            if state.owner_pk != owner_pk {
-                return;
-            }
-            if let Some(group) = state.groups.get_mut(&(bot.pubkey_hex.clone(), group_id)) {
-                group.members.retain(|m| m != &member_pubkey);
-            }
-        }
-        _ => {}
-    }
 }
 
 impl EchoEngine {
@@ -1160,43 +701,6 @@ impl EchoEngine {
         Self::push_event(&self.events, CoreEvent::ContactUpdated { contact });
         Self::push_event(&self.events, CoreEvent::ConversationUpdated { conversation: conv });
         Ok(())
-    }
-
-    fn broadcast_bot_profile_update(&self, bot: &HostedBotRecord, avatar_meta: AvatarMeta, now: i64) {
-        if !bot.enabled || bot.access_mode == "owner_only" {
-            return;
-        }
-        let Ok(bot_kp) = bot.keypair() else {
-            return;
-        };
-        let Ok(profile) = sign_bot_profile_update_with_avatar(
-            &bot_kp,
-            bot.profile_version.max(1),
-            bot.name.clone(),
-            avatar_meta,
-            None,
-            now,
-        ) else {
-            return;
-        };
-        let Ok(js) = serde_json::to_string(&profile) else {
-            return;
-        };
-        let content = format!("{SOCIAL_CTRL_PREFIX}{js}");
-        let peers: Vec<String> = self
-            .storage
-            .guard()
-            .list_contacts()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| !c.is_bot && c.trust_state != "blocked")
-            .filter_map(|c| c.pubkey_hex)
-            .filter(|pk| pk != &bot.pubkey_hex)
-            .take(32)
-            .collect();
-        if !peers.is_empty() {
-            let _ = delivery::publish_control(&self.nostr_pool, &bot_kp, &peers, &content);
-        }
     }
 
     pub(super) fn cmd_list_bots(&self, account: String) -> Result<Value, String> {
@@ -1350,6 +854,7 @@ impl EchoEngine {
             updated.profile_version = updated.profile_version.saturating_add(1).max(1);
         }
 
+        let just_enabled = !bots[idx].enabled && updated.enabled;
         bots[idx] = updated.clone();
         self.save_bots_to_vault(&account, &bots)?;
         let now = now_unix_secs();
@@ -1365,9 +870,8 @@ impl EchoEngine {
         self.upsert_local_bot_contact_and_dm(&updated)?;
         self.sync_bot_subscriptions();
 
-        // 若改名，向已知联系人广播一次 Bot 签名资料更新，让远端好友同步新昵称、头像元数据与 BOT 标识
-        if updated.name != old_name {
-            self.broadcast_bot_profile_update(&updated, updated.avatar_meta(), now);
+        if updated.name != old_name || just_enabled {
+            self.broadcast_bot_profile_update(&updated, now);
         }
 
         let info = {
@@ -1422,7 +926,7 @@ impl EchoEngine {
             let st = self.storage.guard();
             Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
         }
-        self.broadcast_bot_profile_update(&updated, updated.avatar_meta(), now);
+        self.broadcast_bot_profile_update(&updated, now);
         let info = {
             let st = self.storage.guard();
             updated.to_public_info(used_today, &st)
@@ -1461,14 +965,7 @@ impl EchoEngine {
             let st = self.storage.guard();
             Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
         }
-        self.broadcast_bot_profile_update(
-            &updated,
-            AvatarMeta {
-                sha256: Some(String::new()),
-                ..AvatarMeta::default()
-            },
-            now,
-        );
+        self.broadcast_bot_profile_update(&updated, now);
         let info = {
             let st = self.storage.guard();
             updated.to_public_info(used_today, &st)
@@ -1678,96 +1175,6 @@ impl EchoEngine {
         }
 
         Some(Ok(serde_json::to_value(msg).unwrap()))
-    }
-
-    /// 创建者在群聊发消息后，若群内包含本机托管的已启用 Bot 且命中 `@BotName`，立即本地触发（离线/低延迟，并与中继回环去重）。
-    pub(super) fn maybe_dispatch_local_group_bot_triggers(
-        &self,
-        conversation_id: &str,
-        sent_msg: &Value,
-    ) {
-        let Some(gid) = conversation_id.strip_prefix("grp:") else {
-            return;
-        };
-        let Some(msg_id) = sent_msg.get("id").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(body) = sent_msg.get("body").and_then(Value::as_str) else {
-            return;
-        };
-        let created_at = sent_msg
-            .get("created_at")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(now_unix_secs);
-        let sender_name = sent_msg
-            .get("sender_name")
-            .and_then(Value::as_str)
-            .unwrap_or("我")
-            .to_owned();
-        let owner_pk = self.keys.guard().pubkey_hex();
-        let conv = {
-            let st = self.storage.guard();
-            st.get_conversation(conversation_id).ok().flatten()
-        };
-        let Some(conv) = conv else {
-            return;
-        };
-        if conv.kind != ConversationKind::Group || conv.left_or_removed {
-            return;
-        }
-        let now = now_unix_secs();
-        let candidates: Vec<(HostedBotRecord, String)> = {
-            let state = self.hosted_bots.guard();
-            if state.owner_pk != owner_pk {
-                return;
-            }
-            state
-                .bots
-                .iter()
-                .filter(|b| b.enabled && conv.members.iter().any(|m| m == &b.pubkey_hex))
-                .filter_map(|b| {
-                    extract_bot_prompt(body, &b.name, true).map(|p| (b.clone(), p))
-                })
-                .collect()
-        };
-
-        for (bot, prompt) in candidates {
-            let recipients: Vec<String> = conv
-                .members
-                .iter()
-                .filter(|m| valid_avatar_sha256(m) && *m != &bot.pubkey_hex)
-                .cloned()
-                .collect();
-            if recipients.is_empty() {
-                continue;
-            }
-            let should_emit = {
-                let mut state = self.hosted_bots.guard();
-                let accepted = state.check_quota(&bot, &owner_pk, now).is_ok()
-                    && state.mark_triggered((bot.pubkey_hex.clone(), msg_id.to_owned()));
-                if accepted {
-                    state.record_minute_hit(&bot.pubkey_hex, &owner_pk, now);
-                }
-                accepted
-            };
-            if should_emit {
-                Self::push_event(
-                    &self.events,
-                    CoreEvent::BotRequest {
-                        bot_pubkey: bot.pubkey_hex,
-                        conversation_id: conversation_id.to_owned(),
-                        group_id: Some(gid.to_owned()),
-                        group_title: Some(conv.title.clone()),
-                        sender_pubkey: owner_pk.clone(),
-                        sender_name: sender_name.clone(),
-                        message_id: msg_id.to_owned(),
-                        prompt,
-                        recipients,
-                        created_at,
-                    },
-                );
-            }
-        }
     }
 
     /// 以独立 Bot 账号密钥对签署并发送 AI 回复（始终带 `["echo-bot", "1"]` 标记、严禁 SMTP/邮箱、原子防重放）。
@@ -2097,6 +1504,83 @@ mod tests {
         engine.cmd_reset_bots(owner.clone()).unwrap();
         assert_eq!(engine.cmd_list_bots(owner).unwrap(), json!([]));
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn social_cooldown_is_per_request_kind() {
+        let mut state = HostedBotsState::default();
+        assert!(state.allow_social_reply("bot", "peer", "invite", 100));
+        assert!(state.allow_social_reply("bot", "peer", "profile", 100));
+        assert!(state.allow_social_reply("bot", "peer", "avatar", 100));
+        assert!(!state.allow_social_reply("bot", "peer", "avatar", 101));
+    }
+
+    #[test]
+    fn group_trigger_requires_permission_and_deduplicates_across_routes() {
+        let dir = std::env::temp_dir().join(format!("qqectomy_trigger_{}", rand::random::<u64>()));
+        let engine = EchoEngine::open(&dir).unwrap();
+        engine.shutdown();
+        let owner = engine.keys.guard().pubkey_hex();
+        let bot = engine
+            .cmd_create_bot(owner.clone(), "Helper".into(), None, None, None)
+            .unwrap();
+        let pk = bot["pubkey_hex"].as_str().unwrap().to_owned();
+        let sender = EchoKeyPair::generate().pubkey_hex();
+        let gid = crate::social::random_group_id();
+        let mut group = Conversation::empty(
+            format!("grp:{gid}"),
+            ConversationKind::Group,
+            "dev".into(),
+            "accepted".into(),
+        );
+        group.group_owner = Some(owner.clone());
+        group.members = vec![owner.clone(), pk.clone(), sender.clone()];
+        engine.storage.guard().upsert_conversation(&group).unwrap();
+        let media = engine.storage.guard().media_dir().to_owned();
+        let now = now_unix_secs();
+        let trigger = |direct: bool| {
+            dispatch::Trigger {
+                owner: &owner,
+                sender: &sender,
+                message_id: "msg:shared",
+                body: "请 @Helper，解释一下",
+                created_at: now,
+                group: Some(&gid),
+                target_bot: direct.then_some(pk.as_str()),
+                live: false,
+            }
+            .dispatch(&engine.hosted_bots, &engine.storage, &media, &engine.events);
+        };
+        let configure = |mode| {
+            engine
+                .cmd_save_bot(
+                    owner.clone(),
+                    pk.clone(),
+                    json!({"enabled":true, "access_mode":mode}),
+                )
+                .unwrap();
+        };
+        configure("owner_only");
+        trigger(false);
+        assert!(!engine
+            .poll_events()
+            .iter()
+            .any(|e| matches!(e, CoreEvent::BotRequest { .. })));
+        configure("contacts");
+        trigger(false);
+        trigger(true);
+        assert_eq!(
+            engine
+                .poll_events()
+                .iter()
+                .filter(
+                    |e| matches!(e, CoreEvent::BotRequest { prompt, .. } if prompt == "解释一下")
+                )
+                .count(),
+            1
+        );
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }

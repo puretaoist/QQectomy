@@ -5,6 +5,86 @@ const CONTACT_COLS: &str = "id, name, local_alias, public_name, pubkey_hex, npub
     avatar_sha256, is_bot, updated_at";
 
 impl Storage {
+    // 群 Bot 的公开资料不进入通讯录，也不参与私聊信任、路由和好友广播。
+    fn group_peers(&self) -> Result<std::collections::HashSet<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT members_json FROM conversations WHERE kind = 'group'
+             AND request_state = 'accepted' AND left_or_removed = 0",
+        )?;
+        let mut peers = std::collections::HashSet::new();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            peers.extend(serde_json::from_str::<Vec<String>>(&row?)?);
+        }
+        Ok(peers)
+    }
+
+    fn cached_group_bot(&self, pk: &str) -> Result<Option<Contact>, StorageError> {
+        let Some(raw) = self.get_meta(&format!("group_bot:{pk}"))? else {
+            return Ok(None);
+        };
+        let mut c: Contact = serde_json::from_str(&raw)?;
+        c.avatar_path = self.avatar_path(c.avatar_sha256.as_deref());
+        Ok(Some(c))
+    }
+
+    pub(crate) fn list_display_contacts(&self) -> Result<Vec<Contact>, StorageError> {
+        let mut list = self.list_contacts()?;
+        let mut peers = self.group_peers()?;
+        for c in &list {
+            if let Some(pk) = &c.pubkey_hex {
+                peers.remove(pk);
+            }
+        }
+        for peer in peers {
+            if let Some(bot) = self.cached_group_bot(&peer)? {
+                list.push(bot);
+            }
+        }
+        Ok(list)
+    }
+
+    pub(crate) fn display_contact(&self, pk: &str) -> Result<Option<Contact>, StorageError> {
+        if let Some(c) = self.find_contact_by_pubkey(pk)? {
+            return Ok(Some(c));
+        }
+        let cached = self.cached_group_bot(pk)?;
+        if cached.is_some() && self.group_peers()?.contains(pk) {
+            return Ok(cached);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn group_bot_contact(&self, pk: &str) -> Option<Contact> {
+        if !self.group_peers().ok()?.contains(pk) {
+            return None;
+        }
+        Some(Contact {
+            id: format!("group_bot:{pk}"),
+            name: format!("{}…", pk.chars().take(8).collect::<String>()),
+            public_name: String::new(),
+            local_alias: String::new(),
+            pubkey_hex: Some(pk.to_owned()),
+            npub: None,
+            email: None,
+            email_verified: false,
+            trust_state: "group_bot".into(),
+            favorite: false,
+            muted: false,
+            profile_version: 0,
+            avatar_sha256: None,
+            avatar_path: None,
+            is_bot: true,
+            updated_at: 0,
+        })
+    }
+
+    pub(crate) fn save_display_contact(&self, c: &Contact) -> Result<(), StorageError> {
+        if c.trust_state == "group_bot" {
+            return self.set_meta(&c.id, &serde_json::to_string(c)?);
+        }
+        self.upsert_contact(c)
+    }
+
     fn find_contact_where(
         &self,
         where_clause: &str,

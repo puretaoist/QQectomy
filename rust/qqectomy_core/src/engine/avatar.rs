@@ -404,11 +404,11 @@ fn expected(storage: &Storage, target: &Target) -> bool {
                     && conv.avatar_path.is_none()
             }),
         None => storage
-            .find_contact_by_pubkey(&target.peer)
+            .display_contact(&target.peer)
             .ok()
             .flatten()
             .is_some_and(|contact| {
-                contact.trust_state == "mutual"
+                matches!(contact.trust_state.as_str(), "mutual" | "group_bot")
                     && contact.avatar_sha256.as_ref() == Some(&target.hash)
                     && contact.avatar_path.is_none()
             }),

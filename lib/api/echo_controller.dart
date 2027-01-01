@@ -110,6 +110,21 @@ abstract class _EchoState extends ChangeNotifier {
   void Function(String accountDir)? onAccountDirectoryChanged;
   List<EchoConversation> conversations = const <EchoConversation>[];
   List<EchoContact> contacts = const <EchoContact>[];
+  final _groupBots = <String, EchoContact>{};
+
+  void _replaceContacts(List<EchoContact> rows) {
+    _groupBots.clear();
+    contacts = [
+      for (final c in rows)
+        if (c.trustState != 'group_bot') c,
+    ];
+    for (final c in rows) {
+      if (c.trustState == 'group_bot' && c.isBot && c.hasNostr) {
+        _groupBots[c.pubkeyHex!] = c;
+        if (c.publicName.isEmpty) _profileRefresh.add(c.pubkeyHex!);
+      }
+    }
+  }
   List<EchoStickerItem> stickers = const <EchoStickerItem>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
@@ -215,7 +230,7 @@ abstract class _EchoState extends ChangeNotifier {
         return c;
       }
     }
-    return null;
+    return _groupBots[pk];
   }
 
   EchoContact? contactForSenderId(String senderId) {

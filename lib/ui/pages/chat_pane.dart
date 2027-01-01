@@ -13,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../../api/lottie_catalog.dart';
+import '../../api/mentions.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
@@ -529,53 +530,19 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   }
 
   void _updateMentionQuery() {
-    final conv = _findConv(_controller);
-    if (conv == null || conv.kind != ConversationKind.group) {
-      if (_mentionQuery != null) {
-        setState(() {
-          _mentionQuery = null;
-          _mentionStart = -1;
-        });
-      }
-      return;
-    }
-    final sel = _input.selection;
-    final cursor = sel.isValid ? sel.baseOffset : _input.text.length;
-    if (cursor <= 0 || cursor > _input.text.length) {
-      if (_mentionQuery != null) {
-        setState(() {
-          _mentionQuery = null;
-          _mentionStart = -1;
-        });
-      }
-      return;
-    }
-    final prefix = _input.text.substring(0, cursor);
-    final atIdx = prefix.lastIndexOf('@');
-    if (atIdx < 0 ||
-        (atIdx > 0 && !RegExp(r'\s').hasMatch(prefix[atIdx - 1]))) {
-      if (_mentionQuery != null) {
-        setState(() {
-          _mentionQuery = null;
-          _mentionStart = -1;
-        });
-      }
-      return;
-    }
-    final query = prefix.substring(atIdx + 1);
-    if (query.contains(RegExp(r'\s')) || query.length > 24) {
-      if (_mentionQuery != null) {
-        setState(() {
-          _mentionQuery = null;
-          _mentionStart = -1;
-        });
-      }
-      return;
-    }
-    if (_mentionQuery != query || _mentionStart != atIdx) {
+    final selection = _input.selection;
+    final match = _findConv(_controller)?.kind == ConversationKind.group &&
+            selection.isCollapsed
+        ? mentionQuery(
+            _input.text,
+            selection.isValid ? selection.baseOffset : _input.text.length,
+          )
+        : null;
+    final start = match?.start ?? -1;
+    if (_mentionQuery != match?.query || _mentionStart != start) {
       setState(() {
-        _mentionQuery = query;
-        _mentionStart = atIdx;
+        _mentionQuery = match?.query;
+        _mentionStart = start;
       });
     }
   }
@@ -601,25 +568,25 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         ),
       );
     }
-    for (final member in conv.members) {
-      if (member == myPk) continue;
-      final contact = member.contains('@')
-          ? ctrl.contactForPeer(email: member)
-          : ctrl.contactForPeer(pubkeyHex: member);
-      final name = (contact?.name ?? '').trim().isNotEmpty
-          ? contact!.name.trim()
-          : (member.length > 10 ? '${member.substring(0, 8)}…' : member);
-      if (lowerQ.isEmpty || name.toLowerCase().contains(lowerQ)) {
-        list.add(
-          MentionCandidate(
-            name: name,
-            insertText: '@$name ',
-            subtitle: contact?.isBot == true ? '独立 Bot' : '',
-            avatarPath: contact?.avatarPath,
-            isBot: contact?.isBot == true,
-          ),
-        );
-      }
+    final targets = mentionTargets({
+      for (final member in conv.members)
+        if (member != myPk) member: ctrl.contactForSenderId(member),
+    }, q);
+    for (final target in targets) {
+      final contact = target.contact;
+      list.add(
+        MentionCandidate(
+          name: target.name,
+          insertText: '@${target.address} ',
+          subtitle: target.name != target.address
+              ? '@${target.address}'
+              : contact?.isBot == true
+                  ? '独立 Bot'
+                  : '',
+          avatarPath: contact?.avatarPath,
+          isBot: contact?.isBot == true,
+        ),
+      );
     }
     return list;
   }

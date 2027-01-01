@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
+import 'package:qqectomy/api/mentions.dart';
 import 'package:qqectomy/ffi/cmd.dart';
 import 'package:qqectomy/ui/pages/chat_pane.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
@@ -20,6 +21,25 @@ import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
 import 'chat_fixture.dart';
 
 void main() {
+  test('群点名可按本地备注搜索，插入公开名，重名回退到公钥', () {
+    final pk = 'ab' * 32;
+    final bot = EchoContact.fromJson({
+      'id': 'dm:$pk',
+      'name': '私人备注',
+      'local_alias': '私人备注',
+      'public_name': 'Helper',
+      'pubkey_hex': pk,
+      'is_bot': true,
+    });
+    expect(mentionQuery('请@私', 3)?.query, '私');
+    expect(mentionQuery('a@b', 3), isNull);
+    expect(mentionQuery('/ask@He', 7)?.query, 'He');
+    expect(mentionTargets({pk: bot}, '备注').single.address, 'Helper');
+    expect(mentionTargets({pk: bot}, 'HEL').single.name, '私人备注');
+    expect(mentionTargets({pk: bot, 'cd' * 32: bot}, '').first.address, pk);
+    expect(mentionTargets({pk: null}, '').single.address, pk);
+  });
+
   test('EchoMessage 与 EchoConversation 新交互字段解析与状态语义正确', () {
     final msg = EchoMessage.fromJson(<String, dynamic>{
       'id': 'm1',

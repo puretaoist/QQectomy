@@ -16,6 +16,7 @@ mixin _EchoAccounts on _EchoMedia {
     _tailDropped.clear();
     _visibleConversationId = null;
     _profileRefresh.clear();
+    _groupBots.clear();
     _avatarRetry?.cancel();
     _avatarAttempts.clear();
     _stickerRefresh?.cancel();

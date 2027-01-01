@@ -11,7 +11,7 @@ impl EchoEngine {
         let list = self
             .storage
             .guard()
-            .list_contacts()
+            .list_display_contacts()
             .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(list).unwrap())
     }
@@ -258,6 +258,24 @@ impl EchoEngine {
             }
             conv
         };
+        // 群邀请待确认期间，成员的签名资料可能已到达并被丢弃。入群后只向缺资料的公钥补询一次。
+        if action == "accept"
+            && updated_conv.kind == ConversationKind::Group
+            && !updated_conv.left_or_removed
+        {
+            let me = self.keys.guard().pubkey_hex();
+            let missing = {
+                let st = self.storage.guard();
+                updated_conv
+                    .members
+                    .iter()
+                    .filter(|pk| **pk != me && valid_avatar_sha256(pk))
+                    .filter(|pk| matches!(st.display_contact(pk), Ok(None)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            self.send_social_control(&missing, &SocialControl::ProfileRequest { ts: now });
+        }
         if let Some(peer_pk) = accept_peer_pk {
             let my_identity = self.current_public_identity();
             let my_name = my_identity.display_name;
@@ -270,6 +288,7 @@ impl EchoEngine {
             self.send_social_control(
                 &[peer_pk],
                 &SocialControl::FriendAccept {
+                    is_bot: false,
                     display_name: my_name,
                     email_claim: my_email,
                     avatar,

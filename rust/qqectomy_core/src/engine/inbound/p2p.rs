@@ -34,6 +34,7 @@ impl EchoEngine {
         mut rx: mpsc::UnboundedReceiver<P2pIncomingEvent>,
     ) {
         let storage = self.storage.clone();
+        let hosted_bots = self.hosted_bots.clone();
         let pool = self.nostr_pool.clone();
         let events = self.events.clone();
         let keys = self.keys.clone();
@@ -280,12 +281,14 @@ impl EchoEngine {
                                 .ok()
                                 .flatten()
                                 .unwrap_or_default();
-                            if crate::engine::interactions::body_mentions_me(
+                            if crate::engine::mentions::mentions_user(
                                 &received.message.body,
                                 &my_dn,
+                                &event_account,
                             ) {
                                 let _ = st.increment_unread_mentions(&conv_id);
-                                received.conversation = st.get_conversation(&conv_id).ok().flatten();
+                                received.conversation =
+                                    st.get_conversation(&conv_id).ok().flatten();
                             }
                         }
                         Some(received)
@@ -294,6 +297,14 @@ impl EchoEngine {
                     }
                 };
                 if let Some(received) = inserted {
+                    received.dispatch_group_bots(
+                        &hosted_bots,
+                        &storage,
+                        &expected_media,
+                        &events,
+                        &event_account,
+                        true,
+                    );
                     let msg = received.message.clone();
                     received.notify(&events);
                     let keypair = keys.guard().clone();

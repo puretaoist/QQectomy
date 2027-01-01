@@ -219,6 +219,8 @@ pub enum SocialControl {
         ts: i64,
     },
     FriendAccept {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_bot: bool,
         display_name: String,
         email_claim: Option<String>,
         #[serde(flatten)]

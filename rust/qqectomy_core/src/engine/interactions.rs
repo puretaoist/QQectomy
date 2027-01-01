@@ -44,20 +44,9 @@ pub(super) fn read_receipts_enabled(store: &Storage) -> bool {
         != Some("0")
 }
 
-/// 判断群消息正文是否 `@` 提及本端用户（支持 `@昵称`、`@所有人`、`@all`）。
-pub(super) fn body_mentions_me(body: &str, my_display_name: &str) -> bool {
-    if body.is_empty() || body.starts_with('\x1e') {
-        return false;
-    }
-    let lower = body.to_lowercase();
-    if lower.contains("@所有人") || lower.contains("@all") {
-        return true;
-    }
-    let name = my_display_name.trim();
-    if name.is_empty() || name == "我" {
-        return false;
-    }
-    lower.contains(&format!("@{}", name.to_lowercase()))
+#[cfg(test)]
+fn body_mentions_me(body: &str, my_display_name: &str) -> bool {
+    super::mentions::mentions_user(body, my_display_name, "")
 }
 
 impl EchoEngine {

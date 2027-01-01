@@ -70,7 +70,7 @@ mixin _EchoEvents on _EchoAccounts {
     final contactRaw =
         (await client.command(Cmd.listContacts)) as List<dynamic>;
     if (stale()) return;
-    contacts = _decodeRows(contactRaw, EchoContact.fromJson);
+    _replaceContacts(_decodeRows(contactRaw, EchoContact.fromJson));
 
     final relayRaw = (await client.command(Cmd.listRelays)) as List<dynamic>;
     if (stale()) return;
@@ -270,7 +270,7 @@ mixin _EchoEvents on _EchoAccounts {
               final contactRaw =
                   (await client.command(Cmd.listContacts)) as List<dynamic>;
               if (!_disposed && _accountGeneration == generation) {
-                contacts = _decodeRows(contactRaw, EchoContact.fromJson);
+                _replaceContacts(_decodeRows(contactRaw, EchoContact.fromJson));
               }
             } on Object {
               // 下一轮事件或手动刷新可恢复联系人列表。

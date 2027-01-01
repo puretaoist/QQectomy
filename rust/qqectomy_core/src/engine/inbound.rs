@@ -113,6 +113,35 @@ impl ReceivedMessage {
         })
     }
 
+    fn dispatch_group_bots(
+        &self,
+        hosted: &Mutex<super::ai::HostedBotsState>,
+        storage: &Mutex<Storage>,
+        media: &std::path::Path,
+        events: &Arc<Mutex<VecDeque<CoreEvent>>>,
+        owner: &str,
+        live: bool,
+    ) {
+        let msg = &self.message;
+        let Some(group) = msg.conversation_id.strip_prefix("grp:") else {
+            return;
+        };
+        if self.updated || msg.outgoing || msg.attachment_name.is_some() || msg.recalled {
+            return;
+        }
+        super::ai::dispatch::Trigger {
+            owner,
+            sender: &msg.sender_id,
+            message_id: &msg.id,
+            body: &msg.body,
+            created_at: msg.created_at,
+            group: Some(group),
+            target_bot: None,
+            live,
+        }
+        .dispatch(hosted, storage, media, events);
+    }
+
     fn notify(self, events: &Arc<Mutex<VecDeque<CoreEvent>>>) {
         let message = self.message;
         let event = if self.updated {
@@ -155,6 +184,7 @@ impl EchoEngine {
             let mut seen_chunk_wraps: HashMap<(String, String), Instant> =
                 HashMap::with_capacity(128);
             let mut repair = tokio::time::interval(Duration::from_secs(2));
+            let mut synced_bot_account = String::new();
             repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut fetch_cooldown: HashMap<(String, String, String), (Instant, u32)> =
                 HashMap::new();
@@ -172,6 +202,14 @@ impl EchoEngine {
                         let online = pool.guard().as_ref().is_some_and(|p| p.connected_count() > 0);
                         let now = now_unix_secs();
                         let tick = Instant::now();
+                        if !online {
+                            synced_bot_account.clear();
+                        } else if synced_bot_account != account {
+                            super::ai::social::sync_bot_profiles(
+                                &hosted_bots, &storage, &pool, &account, &dir, now,
+                            );
+                            synced_bot_account = account.clone();
+                        }
                         fetch_cooldown.retain(|_, (until, _)| tick.saturating_duration_since(*until) < Duration::from_secs(300));
                         let st = storage.guard();
                         if st.media_dir() != dir.as_path() {
@@ -561,11 +599,17 @@ impl EchoEngine {
                             .flatten()
                             .unwrap_or_else(|| "我".to_string())
                     } else if let Some(mut c) =
-                        st.find_contact_by_pubkey(&dec.sender_pubkey).ok().flatten()
+                        st.display_contact(&dec.sender_pubkey).ok().flatten().or_else(|| {
+                            if dec.is_bot && conv_kind == ConversationKind::Group {
+                                st.group_bot_contact(&dec.sender_pubkey)
+                            } else {
+                                None
+                            }
+                        })
                     {
                         // 收到已邀请好友发来的 E2EE 私聊即证明双向互通，自动升格为 mutual；
                         // 若携带 ["echo-bot", "1"] 标签，同时标记为独立 Bot 账号
-                        let mut changed = false;
+                        let mut changed = c.trust_state == "group_bot" && c.updated_at == 0;
                         if conv_kind == ConversationKind::Direct && c.trust_state == "invited" {
                             c.trust_state = "mutual".to_string();
                             changed = true;
@@ -576,7 +620,7 @@ impl EchoEngine {
                         }
                         if changed {
                             c.updated_at = now_unix_secs();
-                            let _ = st.upsert_contact(&c);
+                            let _ = st.save_display_contact(&c);
                             EchoEngine::push_event(
                                 &events,
                                 CoreEvent::ContactUpdated { contact: c.clone() },
@@ -703,9 +747,10 @@ impl EchoEngine {
                                 .ok()
                                 .flatten()
                                 .unwrap_or_default();
-                            if super::interactions::body_mentions_me(
+                            if super::mentions::mentions_user(
                                 &received.message.body,
                                 &my_dn,
+                                &my_pk,
                             ) {
                                 let _ = st.increment_unread_mentions(&conv_id);
                                 received.conversation = st.get_conversation(&conv_id).ok().flatten();
@@ -718,6 +763,9 @@ impl EchoEngine {
                 };
 
                 if let Some(received) = inserted {
+                    if !dec.is_bot {
+                        received.dispatch_group_bots(&hosted_bots, &storage, &expected_media, &events, &my_pk, is_live);
+                    }
                     let msg = received.message.clone();
                     let is_accepted_dm = !outgoing
                         && conv_kind == ConversationKind::Direct

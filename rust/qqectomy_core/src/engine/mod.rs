@@ -36,6 +36,7 @@ mod delivery;
 mod groups;
 mod inbound;
 mod interactions;
+mod mentions;
 mod mail_inbox;
 mod media;
 mod messages;

@@ -188,9 +188,9 @@ impl EchoEngine {
                     .and_then(|conv| conv.avatar_sha256)
                     .filter(|sha| valid_avatar_sha256(sha))
             } else {
-                st.find_contact_by_pubkey(&peer_pk)
+                st.display_contact(&peer_pk)
                     .map_err(|e| e.to_string())?
-                    .filter(|contact| contact.trust_state == "mutual")
+                    .filter(|c| matches!(c.trust_state.as_str(), "mutual" | "group_bot"))
                     .and_then(|c| c.avatar_sha256)
                     .filter(|sha| valid_avatar_sha256(sha))
             }
@@ -208,9 +208,9 @@ impl EchoEngine {
         } else if normalized_group_id.is_none() {
             let storage = self.storage.guard();
             let mutual = storage
-                .find_contact_by_pubkey(&peer_pk)
+                .display_contact(&peer_pk)
                 .map_err(|err| err.to_string())?
-                .is_some_and(|contact| contact.trust_state == "mutual");
+                .is_some_and(|c| matches!(c.trust_state.as_str(), "mutual" | "group_bot"));
             let previous = storage
                 .get_meta(&sync_key)
                 .ok()

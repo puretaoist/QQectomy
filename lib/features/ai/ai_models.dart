@@ -9,7 +9,7 @@ class AiFailure implements Exception {
 }
 
 enum BotAccessMode {
-  ownerOnly('owner_only', '仅自己', '只有创建者本人可触发该 Bot'),
+  ownerOnly('owner_only', '仅自己', '好友和群成员 @ 也不会收到回复。需要对外开放时，请切换触发权限。'),
   allowlist('allowlist', '指定会话白名单', '创建者与勾选的会话可触发'),
   contacts('contacts', '双向好友与同群', '创建者、双向好友及 Bot 所在群成员可触发'),
   publicAccess('public', '所有人（受额度限制）', '任何添加该 Bot npub 的用户均可对话');

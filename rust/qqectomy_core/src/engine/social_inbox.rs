@@ -163,6 +163,7 @@ pub(super) fn handle_social_control(
             }
         }
         SocialControl::FriendAccept {
+            is_bot,
             display_name,
             email_claim,
             avatar,
@@ -184,6 +185,7 @@ pub(super) fn handle_social_control(
                     );
                 }
                 c.trust_state = "mutual".to_string();
+                c.is_bot |= is_bot;
                 if c.profile_version == 0 && !display_name.trim().is_empty() {
                     c.public_name = display_name.trim().to_string();
                 }
@@ -244,7 +246,14 @@ pub(super) fn handle_social_control(
             ) {
                 return;
             }
-            if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+            let existing = st.display_contact(sender_pk).ok().flatten();
+            if let Some(mut c) = existing.or_else(|| {
+                if is_bot && version > 0 {
+                    st.group_bot_contact(sender_pk)
+                } else {
+                    None
+                }
+            }) {
                 let newer_version = version > c.profile_version;
                 if !newer_version && !(is_bot && !c.is_bot) {
                     return; // 拒绝旧版本资料回滚（但允许补录 Bot 标识）
@@ -266,8 +275,10 @@ pub(super) fn handle_social_control(
                     );
                 }
                 c.updated_at = ts.max(now);
-                // upsert_contact 保证永不覆盖用户手改的 local_alias
-                let _ = st.upsert_contact(&c);
+                if c.trust_state == "group_bot" && !c.public_name.is_empty() {
+                    c.name = c.public_name.clone();
+                }
+                let _ = st.save_display_contact(&c);
                 EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
                 if newer_version && c.local_alias.is_empty() && !c.public_name.is_empty() {
                     if let Some(mut conv) = st.get_conversation(&c.id).ok().flatten() {
@@ -326,7 +337,7 @@ pub(super) fn handle_social_control(
                 }
                 return;
             }
-            if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
+            if let Some(mut c) = st.display_contact(sender_pk).ok().flatten() {
                 if c.avatar_sha256.as_deref() != Some(sha256.as_str()) {
                     return;
                 }
@@ -341,7 +352,7 @@ pub(super) fn handle_social_control(
                     Some(avatar_data_b64.as_str()),
                     ts.max(now),
                 );
-                let _ = st.upsert_contact(&c);
+                let _ = st.save_display_contact(&c);
                 EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c });
             }
         }

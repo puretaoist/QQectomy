@@ -28,6 +28,35 @@ class _AvatarClient extends ChatFixture {
 }
 
 void main() {
+  testWidgets('同群 Bot 可显示标识、下载头像，但不进入好友列表', (tester) async {
+    final client = _AvatarClient();
+    client.handlers[Cmd.listContacts] = (_) => [
+      {
+        'id': 'group_bot:${client.peer}',
+        'pubkey_hex': client.peer,
+        'trust_state': 'group_bot',
+        'name': 'Helper',
+        'public_name': 'Helper',
+        'is_bot': true,
+        'avatar_sha256': 'cd' * 32,
+        'avatar_path': client.path,
+      },
+    ];
+    final controller = EchoController(client);
+    try {
+      await controller.bootstrap('/tmp/echo_group_bot_avatar');
+      expect(controller.contacts, isEmpty);
+      expect(controller.isBotSender(client.peer), isTrue);
+      expect(client.requests.single['peer_pubkey'], client.peer);
+      client.path = 'bot.png';
+      client.events.add({'type': 'contact_updated'});
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.avatarPathForSenderId(client.peer), 'bot.png');
+    } finally {
+      controller.dispose();
+    }
+  });
+
   testWidgets('离线打开私聊，Relay 重连后补取一次签名资料', (tester) async {
     final client = _AvatarClient();
     client.handlers[Cmd.listRelays] = (_) => <dynamic>[];

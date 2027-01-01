@@ -22,8 +22,9 @@ mixin _EchoMedia on _EchoState {
     final pending = <String>{};
     final now = DateTime.now();
     final targets = [
-      for (final contact in contacts)
-        if (contact.trustState == 'mutual' &&
+      for (final contact in contacts.followedBy(_groupBots.values))
+        if ((contact.trustState == 'mutual' ||
+                contact.trustState == 'group_bot') &&
             (contact.avatarPath == null ||
                 _profileRefresh.contains(contact.pubkeyHex)))
           (
