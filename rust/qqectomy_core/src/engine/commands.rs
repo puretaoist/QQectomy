@@ -26,14 +26,45 @@ macro_rules! commands {
 
 commands! {
     GetIdentity => cmd_get_identity,
-    LoadAiState { account: String } => cmd_load_ai_state,
-    SaveAiState { account: String, data: Value } => cmd_save_ai_state,
-    BotMessage {
+    ListBots { account: String } => cmd_list_bots,
+    CreateBot {
         account: String,
+        name: String,
+        #[serde(default)]
+        bio: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        model_config: Option<Value>,
+    } => cmd_create_bot,
+    SaveBot {
+        account: String,
+        bot_pubkey: String,
+        config: Value,
+    } => cmd_save_bot,
+    DeleteBot {
+        account: String,
+        bot_pubkey: String,
+    } => cmd_delete_bot,
+    ExportBotNsec {
+        account: String,
+        bot_pubkey: String,
+        confirm: bool,
+        pin: Option<String>,
+    } => cmd_export_bot_nsec,
+    ResetBots { account: String } => cmd_reset_bots,
+    BotReply {
+        account: String,
+        bot_pubkey: String,
         conversation_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+        #[serde(default)]
+        group_title: Option<String>,
         message_id: String,
-        reply: Option<String>,
-    } => cmd_bot_message,
+        recipients: Vec<String>,
+        reply: String,
+    } => cmd_bot_reply,
     ExportNsec { confirm: bool, pin: Option<String> } => cmd_export_nsec,
     ListAccounts => cmd_list_accounts,
 

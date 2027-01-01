@@ -148,6 +148,8 @@ pub struct Contact {
     pub avatar_sha256: Option<String>,
     #[serde(default)]
     pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub is_bot: bool,
     pub updated_at: i64,
 }
 
@@ -476,6 +478,18 @@ pub enum CoreEvent {
     AccountSwitched {
         pubkey_hex: String,
         account_dir: String,
+    },
+    BotRequest {
+        bot_pubkey: String,
+        conversation_id: String,
+        group_id: Option<String>,
+        group_title: Option<String>,
+        sender_pubkey: String,
+        sender_name: String,
+        message_id: String,
+        prompt: String,
+        recipients: Vec<String>,
+        created_at: i64,
     },
     QueueOverflow,
 }

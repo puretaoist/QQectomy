@@ -10,7 +10,7 @@ mod tests;
 
 pub use self::batches::{PublishError, RelayFailure, RelayFailureKind};
 use self::batches::{aggregate_failures, classify_sdk_send_error, clean_relay_reason, Completion};
-pub(crate) use self::codec::build_nip17_gift_wraps_at;
+pub(crate) use self::codec::{build_nip17_gift_wraps_at, build_nip17_gift_wraps_with_bot_tag};
 pub use self::codec::{
     build_nip17_gift_wraps, build_nip17_gift_wraps_ext, compute_event_id, now_unix_secs,
     sign_event, unwrap_nip17_gift_wrap, verify_event, DecryptedNostrMessage, NostrError,
@@ -63,6 +63,25 @@ const NOSTR_HIST_DEFAULT_LOOKBACK_SECS: i64 = 7 * 86_400;
 const NOSTR_HIST_MAX_LOOKBACK_SECS: i64 = 30 * 86_400;
 const NOSTR_HIST_FALLBACK_LIMIT: usize = 500;
 const NOSTR_LIVE_SUB_ID: &str = "echo_live";
+const NOSTR_BOTS_SUB_ID: &str = "echo_bots";
+const NOSTR_BOTS_LIMIT_PER_KEY: usize = 100;
+
+/// 为托管的独立 Bot 公钥列表构建 NIP-17 Gift Wrap 订阅过滤器（必须沿用 49h 外层随机时间窗口，避免中继滤掉实时消息）。
+fn build_bot_filters(bot_pks: &[SdkPublicKey]) -> Vec<Filter> {
+    let since = now_unix_secs()
+        .saturating_sub(NOSTR_LIVE_OVERLAP_SECS)
+        .max(0) as u64;
+    bot_pks
+        .iter()
+        .map(|pk| {
+            Filter::new()
+                .kind(Kind::GiftWrap)
+                .pubkey(*pk)
+                .since(Timestamp::from_secs(since))
+                .limit(NOSTR_BOTS_LIMIT_PER_KEY)
+        })
+        .collect()
+}
 
 /// 对端 `kind: 10050` 收件箱中继缓存配置。
 const INBOX_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -224,7 +243,13 @@ pub struct NostrPool {
     client: Client,
     statuses: Arc<Mutex<HashMap<String, RelayStatus>>>,
     display_to_url: Arc<HashMap<String, RelayUrl>>,
+    configured_urls: Arc<HashSet<RelayUrl>>,
+    public_relay_urls: Arc<Vec<RelayUrl>>,
     peer_inboxes: Arc<Mutex<PeerInboxCache>>,
+    bot_pubkeys: Arc<Mutex<Vec<SdkPublicKey>>>,
+    bot_inbox_events: Arc<Mutex<Vec<(SdkPublicKey, Arc<SdkEvent>)>>>,
+    bot_inbox_sent: Arc<Mutex<HashSet<(RelayUrl, SdkPublicKey)>>>,
+    bot_eose_relays: Arc<Mutex<HashSet<RelayUrl>>>,
     stop_tx: broadcast::Sender<()>,
     runtime: tokio::runtime::Handle,
     my_pubkey: String,
@@ -301,8 +326,24 @@ impl NostrPool {
 
         let display_to_url = Arc::new(display_to_url_map);
         let url_to_display = Arc::new(url_to_display_map);
+        let configured_urls: Arc<HashSet<RelayUrl>> =
+            Arc::new(enabled_urls.iter().cloned().collect());
+        let public_relay_urls: Arc<Vec<RelayUrl>> = Arc::new(
+            enabled_urls
+                .iter()
+                .filter(|u| u.scheme().is_secure() && !u.is_local_addr())
+                .cloned()
+                .collect(),
+        );
         let peer_inboxes = Arc::new(Mutex::new(PeerInboxCache::default()));
+        let bot_pubkeys: Arc<Mutex<Vec<SdkPublicKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let bot_inbox_events: Arc<Mutex<Vec<(SdkPublicKey, Arc<SdkEvent>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let bot_inbox_sent: Arc<Mutex<HashSet<(RelayUrl, SdkPublicKey)>>> =
+            Arc::new(Mutex::new(HashSet::new()));
         let live_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let bot_eose_relays: Arc<Mutex<HashSet<RelayUrl>>> =
             Arc::new(Mutex::new(HashSet::new()));
         let seen_wrap_items: Arc<Mutex<HashMap<EventId, Timestamp>>> =
             Arc::new(Mutex::new(HashMap::with_capacity(256)));
@@ -340,9 +381,11 @@ impl NostrPool {
             let url_map_msg = url_to_display.clone();
             let on_status_msg = on_status.clone();
             let eose_msg = live_eose_relays.clone();
+            let bot_eose_msg = bot_eose_relays.clone();
             let seen_msg = seen_wrap_items.clone();
             let mut stop_notif = stop_tx.subscribe();
             let live_sub = SubscriptionId::new(NOSTR_LIVE_SUB_ID);
+            let bots_sub = SubscriptionId::new(NOSTR_BOTS_SUB_ID);
             rt.spawn(async move {
                 loop {
                     tokio::select! {
@@ -364,10 +407,12 @@ impl NostrPool {
                                             seen.insert(event.id, event.created_at);
                                         }
                                         let converted = from_sdk_event(&event);
-                                        // 仅当该中继的 echo_live 已完成 EOSE 之后到达的事件才视为实时消息，
-                                        // 防止刚连上时的 49h 存量事件触发旧消息回执风暴
-                                        let is_live = subscription_id == live_sub
-                                            && eose_msg.lock().unwrap().contains(&relay_url);
+                                        // 仅当该中继对应订阅已完成 EOSE 之后到达的事件才视为实时消息，
+                                        // 防止刚连上时的 49h 存量事件触发旧消息回执风暴或旧 Bot 点名重放
+                                        let is_live = (subscription_id == live_sub
+                                            && eose_msg.lock().unwrap().contains(&relay_url))
+                                            || (subscription_id == bots_sub
+                                                && bot_eose_msg.lock().unwrap().contains(&relay_url));
                                         if is_live {
                                             let _ = live_tx.send(converted);
                                         } else {
@@ -381,6 +426,11 @@ impl NostrPool {
                                             if sub_id.as_ref() == &live_sub =>
                                         {
                                             eose_msg.lock().unwrap().insert(relay_url);
+                                        }
+                                        RelayMessage::EndOfStoredEvents(sub_id)
+                                            if sub_id.as_ref() == &bots_sub =>
+                                        {
+                                            bot_eose_msg.lock().unwrap().insert(relay_url);
                                         }
                                         RelayMessage::Notice(notice) => {
                                             if let Some(display) = url_map_msg.get(&relay_url) {
@@ -415,24 +465,23 @@ impl NostrPool {
             let on_status_mon = on_status.clone();
             let on_cursor_mon = on_sync_cursor.clone();
             let eose_mon = live_eose_relays;
+            let bot_eose_mon = bot_eose_relays.clone();
+            let bot_pks_mon = bot_pubkeys.clone();
+            let bot_inboxes_mon = bot_inbox_events.clone();
+            let bot_inbox_sent_mon = bot_inbox_sent.clone();
             let seen_mon = seen_wrap_items;
             let mut stop_mon = stop_tx.subscribe();
             let rt_mon = rt.clone();
             let live_sub = SubscriptionId::new(NOSTR_LIVE_SUB_ID);
+            let bots_sub = SubscriptionId::new(NOSTR_BOTS_SUB_ID);
             // 仅对外宣告合法的公开 wss:// 收件箱中继（过滤本地/非加密地址）
-            let my_inbox_event: Option<Arc<SdkEvent>> = {
-                let public_urls: Vec<RelayUrl> = enabled_urls
-                    .into_iter()
-                    .filter(|u| u.scheme().is_secure() && !u.is_local_addr())
-                    .collect();
-                if public_urls.is_empty() {
-                    None
-                } else {
-                    InboxRelayList::new(public_urls)
-                        .finalize(&sdk_keys)
-                        .ok()
-                        .map(Arc::new)
-                }
+            let my_inbox_event: Option<Arc<SdkEvent>> = if public_relay_urls.is_empty() {
+                None
+            } else {
+                InboxRelayList::new((*public_relay_urls).clone())
+                    .finalize(&sdk_keys)
+                    .ok()
+                    .map(Arc::new)
             };
             let syncing_relays: Arc<Mutex<HashSet<RelayUrl>>> =
                 Arc::new(Mutex::new(HashSet::new()));
@@ -486,6 +535,7 @@ impl NostrPool {
                             };
                             if !connected {
                                 eose_mon.lock().unwrap().remove(&relay_url);
+                                bot_eose_mon.lock().unwrap().remove(&relay_url);
                             }
                             update_relay_status(
                                 &statuses_mon,
@@ -501,6 +551,10 @@ impl NostrPool {
                                 let url_sync = relay_url.clone();
                                 let display_sync = display.clone();
                                 let sub_id_sync = live_sub.clone();
+                                let bots_sub_sync = bots_sub.clone();
+                                let bot_pks_sync = bot_pks_mon.clone();
+                                let bot_inboxes_sync = bot_inboxes_mon.clone();
+                                let bot_sent_sync = bot_inbox_sent_mon.clone();
                                 let cursors_sync = relay_cursors.clone();
                                 let on_cur = on_cursor_mon.clone();
                                 let syncing_guard = syncing_relays.clone();
@@ -522,6 +576,34 @@ impl NostrPool {
                                                     .await;
                                             });
                                         }
+                                    }
+
+                                    // 同步上报本地托管独立 Bot 的 kind: 10050 收件箱列表与 echo_bots 订阅（复用现有连接，零额外 WebSocket）
+                                    let current_bot_inboxes =
+                                        bot_inboxes_sync.lock().unwrap().clone();
+                                    for (bot_pk, ev) in current_bot_inboxes {
+                                        if bot_sent_sync
+                                            .lock()
+                                            .unwrap()
+                                            .insert((url_sync.clone(), bot_pk))
+                                        {
+                                            let r_pub = relay.clone();
+                                            tokio::spawn(async move {
+                                                let _ = r_pub
+                                                    .send_event(&ev)
+                                                    .ok_timeout(Duration::from_secs(6))
+                                                    .await;
+                                            });
+                                        }
+                                    }
+                                    let current_bot_pks = bot_pks_sync.lock().unwrap().clone();
+                                    if !current_bot_pks.is_empty() {
+                                        let _ = relay
+                                            .subscribe(build_bot_filters(&current_bot_pks))
+                                            .with_id(bots_sub_sync)
+                                            .await;
+                                    } else if relay.subscription(&bots_sub_sync).await.is_some() {
+                                        let _ = relay.unsubscribe(&bots_sub_sync).await;
                                     }
 
                                     // 仅在该中继尚未持有 echo_live 订阅时注册一次（重连时 SDK 会自动 resubscribe）
@@ -588,11 +670,78 @@ impl NostrPool {
             client,
             statuses,
             display_to_url,
+            configured_urls,
+            public_relay_urls,
             peer_inboxes,
+            bot_pubkeys,
+            bot_inbox_events,
+            bot_inbox_sent,
+            bot_eose_relays,
             stop_tx,
             runtime: rt.clone(),
             my_pubkey,
         }
+    }
+
+    /// 动态更新本地托管的独立 Bot 公钥集合，热更新所有已连通中继的 `echo_bots` 订阅与 `kind: 10050` 收件箱宣告（零断线重连）。
+    pub fn set_bot_keys(&self, keys: &[EchoKeyPair]) {
+        let mut pks = Vec::with_capacity(keys.len());
+        let mut inboxes = Vec::with_capacity(keys.len());
+        for kp in keys {
+            let Ok(sdk_keys) = to_sdk_keys(kp) else {
+                continue;
+            };
+            let pk = sdk_keys.public_key();
+            pks.push(pk);
+            if !self.public_relay_urls.is_empty() {
+                if let Ok(ev) =
+                    InboxRelayList::new((*self.public_relay_urls).clone()).finalize(&sdk_keys)
+                {
+                    inboxes.push((pk, Arc::new(ev)));
+                }
+            }
+        }
+        *self.bot_pubkeys.lock().unwrap() = pks.clone();
+        *self.bot_inbox_events.lock().unwrap() = inboxes.clone();
+        self.bot_eose_relays.lock().unwrap().clear();
+
+        let client = self.client.clone();
+        let configured = self.configured_urls.clone();
+        let sent_cache = self.bot_inbox_sent.clone();
+        self.runtime.spawn(async move {
+            let relays_map = client.relays().await;
+            let sub_id = SubscriptionId::new(NOSTR_BOTS_SUB_ID);
+            if pks.is_empty() {
+                for (url, relay) in relays_map {
+                    if configured.contains(&url) && relay.status().is_connected() {
+                        let _ = relay.unsubscribe(&sub_id).await;
+                    }
+                }
+                return;
+            }
+            let filters = build_bot_filters(&pks);
+            for (url, relay) in relays_map {
+                if !configured.contains(&url) || !relay.status().is_connected() {
+                    continue;
+                }
+                let _ = relay
+                    .subscribe(filters.clone())
+                    .with_id(sub_id.clone())
+                    .await;
+                for (bot_pk, ev) in &inboxes {
+                    if sent_cache.lock().unwrap().insert((url.clone(), *bot_pk)) {
+                        let r_pub = relay.clone();
+                        let ev_pub = ev.clone();
+                        tokio::spawn(async move {
+                            let _ = r_pub
+                                .send_event(&ev_pub)
+                                .ok_timeout(Duration::from_secs(6))
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
     }
 
     pub fn connected_count(&self) -> usize {

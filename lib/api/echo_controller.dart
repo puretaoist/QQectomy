@@ -91,6 +91,8 @@ abstract class _EchoState extends ChangeNotifier {
   final EchoCoreClient client;
   final _incoming = StreamController<EchoMessage>.broadcast();
   Stream<EchoMessage> get incomingMessages => _incoming.stream;
+  final _botRequests = StreamController<EchoBotRequest>.broadcast();
+  Stream<EchoBotRequest> get botRequests => _botRequests.stream;
 
   bool initialized = false;
   String? bootError;
@@ -192,6 +194,17 @@ abstract class _EchoState extends ChangeNotifier {
 
   String? avatarPathForSenderId(String senderId) =>
       contactForSenderId(senderId)?.avatarPath;
+
+  bool isBotPubkey(String? pubkeyHex) =>
+      pubkeyHex != null &&
+      pubkeyHex.isNotEmpty &&
+      contactForPeer(pubkeyHex: pubkeyHex)?.isBot == true;
+
+  bool isBotConversation(EchoConversation conv) =>
+      conv.kind == ConversationKind.direct && isBotPubkey(conv.peerPubkey);
+
+  bool isBotSender(String senderId) =>
+      contactForSenderId(senderId)?.isBot == true;
 
   String? avatarPathForConversation(EchoConversation conv) {
     final ownPath = conv.avatarPath?.trim() ?? '';
@@ -758,6 +771,7 @@ class EchoController extends _EchoState
     _avatarRetry?.cancel();
     _pollTimer?.cancel();
     _incoming.close();
+    _botRequests.close();
     _recorder?.dispose();
     client.shutdown();
     super.dispose();

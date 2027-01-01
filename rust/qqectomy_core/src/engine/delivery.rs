@@ -36,7 +36,7 @@ fn failed(message: String) -> PublishError {
 }
 
 // 保持 msg: + 24 位十六进制格式，同一秒按本进程的发送顺序排序。
-fn next_message_id(now: i64) -> String {
+pub(super) fn next_message_id(now: i64) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let base = (now as u64) << 16;
@@ -311,7 +311,14 @@ impl EchoEngine {
         route_override: Option<RoutePreference>,
         send_original: bool,
     ) -> Result<Value, String> {
-        self.send_context().send_with_intent(
+        if attachment_path.is_none() {
+            if let Some(res) = self.try_send_local_bot_dm(&conversation_id, &body) {
+                return res;
+            }
+        }
+        let conv_for_bot = conversation_id.clone();
+        let has_attachment = attachment_path.is_some();
+        let res = self.send_context().send_with_intent(
             conversation_id,
             body,
             attachment_path,
@@ -320,7 +327,13 @@ impl EchoEngine {
             SendIntent::New(DeliveryOptions::default()),
             None,
             send_original,
-        )
+        );
+        if !has_attachment {
+            if let Ok(ref sent_val) = res {
+                self.maybe_dispatch_local_group_bot_triggers(&conv_for_bot, sent_val);
+            }
+        }
+        res
     }
 
     pub(super) fn send_context(&self) -> SendContext {

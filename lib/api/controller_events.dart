@@ -198,6 +198,10 @@ mixin _EchoEvents on _EchoAccounts {
                   _transfers.remove(prog.transferId);
                 }
                 dirty = true;
+              case 'bot_request':
+                if (!appLocked) {
+                  _botRequests.add(EchoBotRequest.fromJson(ev));
+                }
               case 'queue_overflow':
                 reloadAll = true;
                 dirty = true;

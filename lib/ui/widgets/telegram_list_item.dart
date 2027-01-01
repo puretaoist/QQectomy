@@ -5,6 +5,42 @@ import 'package:flutter/material.dart';
 
 import '../theme/telegram_theme.dart';
 
+/// 对齐 Telegram 蓝色 `BOT` 独立身份徽标。
+class TgBotBadge extends StatelessWidget {
+  const TgBotBadge({super.key, this.compact = false});
+
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = TelegramColors.accent;
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 5 : 6,
+        vertical: compact ? 1.2 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: TelegramColors.isDark ? 0.24 : 0.14),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(
+          color: accent.withValues(alpha: 0.35),
+          width: 0.7,
+        ),
+      ),
+      child: Text(
+        'BOT',
+        style: TextStyle(
+          fontSize: compact ? 9.5 : 10.5,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.4,
+          height: 1.15,
+          color: accent,
+        ),
+      ),
+    );
+  }
+}
+
 class TelegramSectionHeader extends StatelessWidget {
   const TelegramSectionHeader({super.key, required this.text});
   final String text;

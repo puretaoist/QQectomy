@@ -147,6 +147,7 @@ impl EchoEngine {
                                     profile_version: 0,
                                     avatar_sha256: existing_avatar.or(pending_avatar),
                                     avatar_path: None,
+                                    is_bot: false,
                                     updated_at: now,
                                 });
                                 if let Ok(Some(saved_contact)) = st.get_contact(&conv.id) {
@@ -237,6 +238,7 @@ impl EchoEngine {
                             profile_version: 0,
                             avatar_sha256: existing_avatar,
                             avatar_path: None,
+                            is_bot: false,
                             updated_at: now,
                         });
                         if let Ok(Some(saved_contact)) = st.get_contact(&block_contact_id) {
@@ -443,6 +445,7 @@ impl EchoEngine {
                     .and_then(|c| c.avatar_sha256.clone())
                     .or(pending_avatar),
                 avatar_path: None,
+                is_bot: existing_contact.as_ref().map(|c| c.is_bot).unwrap_or(false),
                 updated_at: now,
             })
             .map_err(|e| e.to_string())?;

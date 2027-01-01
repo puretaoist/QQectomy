@@ -2,7 +2,7 @@ use super::*;
 
 const CONTACT_COLS: &str = "id, name, local_alias, public_name, pubkey_hex, npub, email, \
     email_verified, trust_state, favorite, muted, profile_version, \
-    avatar_sha256, updated_at";
+    avatar_sha256, is_bot, updated_at";
 
 impl Storage {
     fn find_contact_where(
@@ -128,7 +128,7 @@ impl Storage {
         self.conn.execute(
             &format!(
                 "INSERT INTO contacts({CONTACT_COLS}) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                  ON CONFLICT(id) DO UPDATE SET
                     local_alias = CASE WHEN excluded.local_alias != '' THEN excluded.local_alias ELSE contacts.local_alias END,
                     public_name = CASE WHEN excluded.public_name != '' THEN excluded.public_name ELSE contacts.public_name END,
@@ -149,6 +149,7 @@ impl Storage {
                     muted = excluded.muted,
                     profile_version = MAX(contacts.profile_version, excluded.profile_version),
                     avatar_sha256 = excluded.avatar_sha256,
+                    is_bot = MAX(contacts.is_bot, excluded.is_bot),
                     updated_at = excluded.updated_at"
             ),
             params![
@@ -165,6 +166,7 @@ impl Storage {
                 if c.muted { 1 } else { 0 },
                 c.profile_version,
                 c.avatar_sha256,
+                if c.is_bot { 1 } else { 0 },
                 c.updated_at,
             ],
         )?;
@@ -259,6 +261,7 @@ fn row_to_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
         profile_version: r.get(11)?,
         avatar_sha256: r.get(12)?,
         avatar_path: None,
-        updated_at: r.get(13)?,
+        is_bot: r.get::<_, i64>(13)? != 0,
+        updated_at: r.get(14)?,
     })
 }

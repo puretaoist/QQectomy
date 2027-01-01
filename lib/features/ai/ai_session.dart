@@ -8,56 +8,78 @@ import '../../api/echo_models.dart';
 import 'ai_client.dart';
 import 'ai_models.dart';
 
-abstract interface class BotGateway {
+abstract interface class BotManagerGateway {
   String get account;
   bool get active;
   bool get requiresProxy;
-  Stream<EchoMessage> get incoming;
-  Future<AiConfig?> load();
-  Future<void> save(AiConfig? config);
-  Future<bool> authorize(EchoMessage source);
-  Future<void> reply(EchoMessage source, String body);
+  Stream<EchoBotRequest> get requests;
+  Future<List<HostedBot>> listBots();
+  Future<HostedBot> createBot({
+    required String name,
+    String bio = '',
+    String role = '',
+    Map<String, dynamic> modelConfig = const <String, dynamic>{},
+  });
+  Future<HostedBot> saveBot(HostedBot bot);
+  Future<void> deleteBot(String botPubkey);
+  Future<String> exportBotNsec(
+    String botPubkey, {
+    required bool confirm,
+    String? pin,
+  });
+  Future<void> resetBots();
+  Future<void> reply(EchoBotRequest req, String body);
 }
 
-class BotSession extends ChangeNotifier {
-  final BotGateway _gateway;
+class BotManager extends ChangeNotifier {
+  final BotManagerGateway _gateway;
   String get account => _gateway.account;
   final AiRequest Function() createRequest;
-  late final StreamSubscription<EchoMessage> _subscription;
+  late final StreamSubscription<EchoBotRequest> _subscription;
   late final Future<void> loaded;
-  AiConfig config = const AiConfig();
+
+  List<HostedBot> bots = const <HostedBot>[];
   bool ready = false;
   bool saving = false;
   bool _disposed = false;
   String? error;
-  String? activity;
-  int _epoch = 0;
-  AiRequest? _request;
-  bool _running = false;
-  bool get running => _running;
-  final _queue = Queue<EchoMessage>();
-  final _seen = <String>{};
-  final _recent = <({String peer, int time})>[];
 
-  BotSession(this._gateway, {this.createRequest = HttpAiRequest.new}) {
+  final Map<String, int> _epochs = <String, int>{};
+  final Map<String, AiRequest> _activeRequests = <String, AiRequest>{};
+  final Map<String, Queue<EchoBotRequest>> _queues =
+      <String, Queue<EchoBotRequest>>{};
+  final Set<String> _runningBots = <String>{};
+  final Map<String, String?> _activities = <String, String?>{};
+  final Map<String, String?> _botErrors = <String, String?>{};
+  final Set<String> _seen = <String>{};
+
+  BotManager(this._gateway, {this.createRequest = HttpAiRequest.new}) {
     loaded = _load();
-    _subscription = _gateway.incoming.listen(_onMessage);
+    _subscription = _gateway.requests.listen(_onRequest);
   }
 
   bool get _active => !_disposed && _gateway.active;
-  int get _now => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  bool get anyRunning => _runningBots.isNotEmpty;
+  bool isRunning(String botPubkey) => _runningBots.contains(botPubkey);
+  String? activityOf(String botPubkey) => _activities[botPubkey];
+  String? errorOf(String botPubkey) => _botErrors[botPubkey];
+
+  HostedBot? botByPubkey(String pubkey) {
+    for (final b in bots) {
+      if (b.pubkeyHex == pubkey) return b;
+    }
+    return null;
+  }
 
   Future<void> _load() async {
     try {
-      final saved = await _gateway.load();
+      final list = await _gateway.listBots();
       if (!_active) return;
-      if (saved != null) {
-        saved.validate();
-        config = saved;
-      }
+      bots = List<HostedBot>.unmodifiable(list);
       ready = true;
+      error = null;
     } on Object {
-      error = '无法打开本账号的 Bot 配置，已停止自动回复';
+      error = '无法打开本账号的独立 Bot 加密保险箱，已暂停全部 Bot';
     }
     if (_active) notifyListeners();
   }
@@ -68,132 +90,268 @@ class BotSession extends ChangeNotifier {
     }
   }
 
-  Future<void> save(AiConfig next) async {
-    next.validate();
-    if (next.enabled) {
-      _checkRoute(next);
-      if (next.chats.isEmpty) throw const AiFailure('请至少选择一个允许调用的会话');
-    }
-    await _persist(next);
-  }
-
-  Future<void> clear() => _persist(null);
-
-  Future<void> _persist(AiConfig? next) async {
-    if (!_active || saving || (!ready && (next != null || error == null))) {
-      throw const AiFailure('账号不可用');
+  Future<HostedBot> createBot({
+    required String name,
+    String bio = '',
+    String role = '',
+    Map<String, dynamic> modelConfig = const <String, dynamic>{},
+  }) async {
+    if (!_active || saving || !ready) throw const AiFailure('账号不可用');
+    final trimmedName = name.trim();
+    if (!RegExp(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$').hasMatch(trimmedName)) {
+      throw const AiFailure('名字用 1–32 个汉字、字母、数字、下划线或短横线');
     }
     saving = true;
-    stop();
+    notifyListeners();
     try {
-      await _gateway.save(next);
+      final created = await _gateway.createBot(
+        name: trimmedName,
+        bio: bio.trim(),
+        role: role.trim(),
+        modelConfig: modelConfig,
+      );
       if (_active) {
-        config = next ?? const AiConfig();
-        ready = true;
+        bots = List<HostedBot>.unmodifiable(<HostedBot>[...bots, created]);
         error = null;
-        activity = null;
       }
-    } on Object {
-      throw const AiFailure('配置保存失败，原设置未变');
+      return created;
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('$e');
     } finally {
       saving = false;
       if (_active) notifyListeners();
     }
   }
 
-  void stop() {
-    ++_epoch;
-    _request?.close();
-    _request = null;
-    _queue.clear();
-    _running = false;
-    activity = null;
+  Future<HostedBot> saveBot(HostedBot next) async {
+    next.validate(requireModel: next.enabled);
+    if (next.enabled) {
+      _checkRoute(next.toAiConfig());
+    }
+    if (!_active || saving || !ready) throw const AiFailure('账号不可用');
+    saving = true;
+    stopBot(next.pubkeyHex);
+    notifyListeners();
+    try {
+      final saved = await _gateway.saveBot(next);
+      if (_active) {
+        bots = List<HostedBot>.unmodifiable(<HostedBot>[
+          for (final b in bots)
+            if (b.pubkeyHex == saved.pubkeyHex) saved else b,
+        ]);
+        _botErrors.remove(saved.pubkeyHex);
+        _activities.remove(saved.pubkeyHex);
+      }
+      return saved;
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('保存失败：$e');
+    } finally {
+      saving = false;
+      if (_active) notifyListeners();
+    }
+  }
+
+  Future<void> deleteBot(String botPubkey) async {
+    if (!_active || saving || !ready) throw const AiFailure('账号不可用');
+    saving = true;
+    stopBot(botPubkey);
+    notifyListeners();
+    try {
+      await _gateway.deleteBot(botPubkey);
+      if (_active) {
+        bots = List<HostedBot>.unmodifiable(
+          bots.where((b) => b.pubkeyHex != botPubkey),
+        );
+        _botErrors.remove(botPubkey);
+        _activities.remove(botPubkey);
+        _queues.remove(botPubkey);
+        _epochs.remove(botPubkey);
+      }
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('删除失败：$e');
+    } finally {
+      saving = false;
+      if (_active) notifyListeners();
+    }
+  }
+
+  Future<String> exportBotNsec(
+    String botPubkey, {
+    required bool confirm,
+    String? pin,
+  }) async {
+    if (!_active || !ready) throw const AiFailure('账号不可用');
+    try {
+      return await _gateway.exportBotNsec(
+        botPubkey,
+        confirm: confirm,
+        pin: pin,
+      );
+    } on AiFailure {
+      rethrow;
+    } on Object catch (e) {
+      throw AiFailure('$e');
+    }
+  }
+
+  Future<void> resetBots() async {
+    if (!_active || saving || (!ready && error == null)) {
+      throw const AiFailure('账号不可用');
+    }
+    saving = true;
+    stopAll();
+    notifyListeners();
+    try {
+      await _gateway.resetBots();
+      if (_active) {
+        bots = const <HostedBot>[];
+        ready = true;
+        error = null;
+        _botErrors.clear();
+        _activities.clear();
+      }
+    } on Object {
+      throw const AiFailure('重置独立 Bot 保险箱失败');
+    } finally {
+      saving = false;
+      if (_active) notifyListeners();
+    }
+  }
+
+  void stopBot(String botPubkey) {
+    _epochs[botPubkey] = (_epochs[botPubkey] ?? 0) + 1;
+    _activeRequests.remove(botPubkey)?.close();
+    _queues[botPubkey]?.clear();
+    _runningBots.remove(botPubkey);
+    _activities.remove(botPubkey);
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> _onMessage(EchoMessage msg) async {
-    if (!ready) await loaded;
-    if (!_active ||
-        saving ||
-        !ready ||
-        _queue.length >= 3 ||
-        config.question(msg, account, _now) == null ||
-        !_seen.add(msg.id)) {
-      return;
+  void stopAll() {
+    for (final pk in <String>{
+      ..._epochs.keys,
+      ..._activeRequests.keys,
+      ..._runningBots,
+    }) {
+      _epochs[pk] = (_epochs[pk] ?? 0) + 1;
+      _activeRequests.remove(pk)?.close();
+      _queues[pk]?.clear();
     }
-    if (_seen.length > 256) _seen.remove(_seen.first);
-    _recent.removeWhere((entry) => _now - entry.time >= 60);
-    if (_recent.length >= 6 ||
-        _recent.any(
-          (entry) => entry.peer == msg.senderId && _now - entry.time < 10,
-        )) {
-      error = '触发频率过高，已忽略本次请求';
-      notifyListeners();
-      return;
-    }
-    _recent.add((peer: msg.senderId, time: _now));
-    _queue.add(msg);
-    await _drain();
+    _runningBots.clear();
+    _activities.clear();
+    if (!_disposed) notifyListeners();
   }
 
-  Future<void> _drain() async {
-    if (_running || !_active || _queue.isEmpty) return;
-    final epoch = _epoch;
-    _running = true;
-    while (_active && epoch == _epoch && _queue.isNotEmpty) {
-      final msg = _queue.removeFirst();
-      final prompt = config.question(msg, account, _now);
-      if (prompt == null) continue;
-      error = null;
-      activity = '正在生成回复';
+  Future<void> _onRequest(EchoBotRequest req) async {
+    if (!ready) await loaded;
+    if (!_active || saving || !ready) return;
+    final bot = botByPubkey(req.botPubkey);
+    if (bot == null || !bot.enabled) return;
+    final dedupKey = '${req.botPubkey}:${req.messageId}';
+    if (!_seen.add(dedupKey)) return;
+    if (_seen.length > 512) _seen.remove(_seen.first);
+
+    final sanitized = HostedBot.sanitizePrompt(req.prompt);
+    if (sanitized == null) {
+      _botErrors[bot.pubkeyHex] = '消息过长或疑似含私钥/密钥，已阻止发往模型';
       notifyListeners();
+      return;
+    }
+
+    final q = _queues.putIfAbsent(bot.pubkeyHex, Queue<EchoBotRequest>.new);
+    if (q.length >= 4) return;
+    q.add(req);
+    await _drainBot(bot.pubkeyHex);
+  }
+
+  Future<void> _drainBot(String botPubkey) async {
+    if (_runningBots.contains(botPubkey) || !_active) return;
+    final q = _queues[botPubkey];
+    if (q == null || q.isEmpty) return;
+
+    final epoch = _epochs[botPubkey] ?? 0;
+    _runningBots.add(botPubkey);
+    while (_active && epoch == (_epochs[botPubkey] ?? 0) && q.isNotEmpty) {
+      final req = q.removeFirst();
+      final bot = botByPubkey(botPubkey);
+      if (bot == null || !bot.enabled) break;
+      final prompt = HostedBot.sanitizePrompt(req.prompt);
+      if (prompt == null) continue;
+
+      _botErrors.remove(botPubkey);
+      _activities[botPubkey] = '正在为 ${req.senderName} 生成回复…';
+      notifyListeners();
+
       try {
-        final allowed = await _gateway.authorize(msg);
-        if (!allowed || !_active || epoch != _epoch) continue;
-        final answer = await _generate(config, prompt);
-        if (!_active || epoch != _epoch) return;
-        final body = '【AI 生成 · ${config.label}】\n$answer';
-        await _gateway.reply(msg, body);
-        if (_active && epoch == _epoch) activity = '已提交回复，可在原会话查看投递状态';
+        final cfg = bot.toAiConfig();
+        final answer = await _generate(botPubkey, cfg, prompt);
+        if (!_active || epoch != (_epochs[botPubkey] ?? 0)) return;
+        await _gateway.reply(req, answer);
+        if (_active && epoch == (_epochs[botPubkey] ?? 0)) {
+          bots = List<HostedBot>.unmodifiable(<HostedBot>[
+            for (final b in bots)
+              if (b.pubkeyHex == botPubkey)
+                b.copyWith(usedToday: b.usedToday + 1)
+              else
+                b,
+          ]);
+          _activities[botPubkey] = '已回复 ${req.senderName}';
+        }
       } on Object catch (e) {
-        if (epoch == _epoch) {
-          error = e is AiFailure ? e.message : '会话权限已变化或回复未能发送';
-          activity = null;
+        if (epoch == (_epochs[botPubkey] ?? 0)) {
+          _botErrors[botPubkey] = e is AiFailure ? e.message : '回复发送失败：$e';
+          _activities.remove(botPubkey);
         }
       }
     }
-    if (_active && epoch == _epoch) {
-      _running = false;
+    if (_active && epoch == (_epochs[botPubkey] ?? 0)) {
+      _runningBots.remove(botPubkey);
       notifyListeners();
     }
   }
 
-  Future<String> test(AiConfig next) async {
-    if (!_active || saving || running) throw const AiFailure('Bot 正忙');
-    next.validate();
-    final epoch = _epoch;
-    _running = true;
+  Future<String> test(HostedBot draft) async {
+    if (!_active || saving || isRunning(draft.pubkeyHex)) {
+      throw const AiFailure('该 Bot 正忙');
+    }
+    final cfg = draft.toAiConfig();
+    cfg.validate();
+    final pk = draft.pubkeyHex;
+    final epoch = _epochs[pk] ?? 0;
+    _runningBots.add(pk);
     notifyListeners();
     try {
-      final result = await _generate(next, '你好，请简短回应。');
-      if (!_active || epoch != _epoch) throw const AiFailure('已停止');
+      final result = await _generate(pk, cfg, '你好，请简短回应。');
+      if (!_active || epoch != (_epochs[pk] ?? 0)) {
+        throw const AiFailure('已停止');
+      }
       return result;
     } finally {
-      if (_active && epoch == _epoch) {
-        _running = false;
+      if (_active && epoch == (_epochs[pk] ?? 0)) {
+        _runningBots.remove(pk);
         notifyListeners();
-        unawaited(_drain());
+        unawaited(_drainBot(pk));
       }
     }
   }
 
-  Future<String> _generate(AiConfig next, String prompt) async {
-    _checkRoute(next);
-    final request = _request = createRequest();
+  Future<String> _generate(
+    String botPubkey,
+    AiConfig cfg,
+    String prompt,
+  ) async {
+    _checkRoute(cfg);
+    final request = createRequest();
+    _activeRequests[botPubkey] = request;
     Future<String> collect() async {
       final out = StringBuffer();
-      await for (final part in request.stream(next, prompt)) {
-        // 达到显示上限后仍要等协议结束事件，避免把中断的生成当作成功。
+      await for (final part in request.stream(cfg, prompt)) {
         if (out.length <= aiReplyLimit * 2) out.write(part);
       }
       final result = out.toString().trim();
@@ -205,7 +363,7 @@ class BotSession extends ChangeNotifier {
     }
 
     try {
-      return await collect().timeout(Duration(seconds: next.seconds));
+      return await collect().timeout(Duration(seconds: cfg.seconds));
     } on AiFailure {
       rethrow;
     } on TimeoutException {
@@ -216,14 +374,16 @@ class BotSession extends ChangeNotifier {
       throw const AiFailure('模型响应格式不匹配，请核对接口类型');
     } finally {
       request.close();
-      if (identical(request, _request)) _request = null;
+      if (identical(_activeRequests[botPubkey], request)) {
+        _activeRequests.remove(botPubkey);
+      }
     }
   }
 
   @override
   void dispose() {
     _disposed = true;
-    stop();
+    stopAll();
     _subscription.cancel();
     super.dispose();
   }

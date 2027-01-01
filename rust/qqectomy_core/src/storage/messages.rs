@@ -392,6 +392,7 @@ impl Storage {
         self.insert_with_recipients(message, peers, emails, &DeliveryOptions::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn has_unique_reply(&self, source: &str) -> Result<bool, StorageError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE bot_source_id = ?1)",

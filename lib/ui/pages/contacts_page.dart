@@ -194,6 +194,10 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
                     overflow: TextOverflow.ellipsis,
                   ),
           ),
+          if (c.isBot) ...<Widget>[
+            const SizedBox(width: 5),
+            const TgBotBadge(compact: true),
+          ],
           if (c.favorite) ...<Widget>[
             const SizedBox(width: 4),
             Icon(

@@ -14,6 +14,7 @@ import '../../api/echo_models.dart';
 import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
 import 'telegram_avatar.dart';
+import 'telegram_list_item.dart';
 
 class TgChatHeader extends StatelessWidget {
   const TgChatHeader({
@@ -23,6 +24,7 @@ class TgChatHeader extends StatelessWidget {
     required this.isGroup,
     required this.avatarCorners,
     required this.currentRoute,
+    this.isBot = false,
     this.avatarPath,
     this.onBack,
     this.onSelectRoute,
@@ -46,6 +48,7 @@ class TgChatHeader extends StatelessWidget {
   final String title;
   final String subtitle;
   final bool isGroup;
+  final bool isBot;
   final double avatarCorners;
   final String? avatarPath;
   final RoutePreference currentRoute;
@@ -90,7 +93,7 @@ class TgChatHeader extends StatelessWidget {
           // 中间搜索胶囊平滑扩展铺满至右边界（仅留 6dp 边距），不再浪费右侧 104dp 空间。
           final searchW = math.max(availW, maxW - leftBound - _p);
           final textW = math.max(
-            _measure(ctx, title, titleStyle),
+            _measure(ctx, title, titleStyle) + (isBot ? 38 : 0),
             _measure(ctx, subtitle, subStyle),
           );
           final naturalW = math.min(
@@ -183,12 +186,29 @@ class TgChatHeader extends StatelessWidget {
                                                   crossAxisAlignment:
                                                       CrossAxisAlignment.start,
                                                   children: <Widget>[
-                                                    Text(
-                                                      title,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: titleStyle,
+                                                    Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: <Widget>[
+                                                        Flexible(
+                                                          child: Text(
+                                                            title,
+                                                            maxLines: 1,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: titleStyle,
+                                                          ),
+                                                        ),
+                                                        if (isBot) ...<Widget>[
+                                                          const SizedBox(
+                                                            width: 5,
+                                                          ),
+                                                          const TgBotBadge(
+                                                            compact: true,
+                                                          ),
+                                                        ],
+                                                      ],
                                                     ),
                                                     if (subtitle.isNotEmpty) ...[
                                                       const SizedBox(height: 1),

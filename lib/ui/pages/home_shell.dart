@@ -307,7 +307,10 @@ class _HomeShellState extends ConsumerState<HomeShell>
           ),
         ),
         _KeepAlivePage(
-          child: SettingsPage(bottomReserve: listBottomReserve),
+          child: SettingsPage(
+            bottomReserve: listBottomReserve,
+            onOpenConversation: _openConversation,
+          ),
         ),
         _KeepAlivePage(
           child: MyProfilePage(bottomReserve: listBottomReserve),
@@ -512,11 +515,13 @@ class _HomeShellState extends ConsumerState<HomeShell>
           ListTile(
             leading: Icon(Icons.smart_toy_outlined, color: TelegramColors.accent),
             title: const Text('我的 Bot'),
-            subtitle: const Text('创建和管理个人 AI 自动回复'),
+            subtitle: const Text('创建和管理独立 Bot 账号（独立 npub）'),
             onTap: () {
               Navigator.pop(sheetCtx);
               Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => const BotPage(),
+                builder: (_) => BotPage(
+                  onOpenConversation: _openConversation,
+                ),
               ));
             },
           ),

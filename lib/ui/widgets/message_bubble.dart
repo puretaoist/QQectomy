@@ -17,12 +17,14 @@ import 'bubble_text_layout.dart';
 import 'chat_search_bar.dart';
 import 'media_viewers.dart';
 import 'telegram_avatar.dart';
+import 'telegram_list_item.dart';
 import 'tg_bubble_shape.dart';
 import 'viewport_lottie.dart';
 
 class MessageBubble extends StatelessWidget {
   final EchoMessage message;
   final bool showSender;
+  final bool senderIsBot;
   final bool isFirst;
   final bool isLast;
   final double bubbleRadius;
@@ -37,6 +39,7 @@ class MessageBubble extends StatelessWidget {
     super.key,
     required this.message,
     this.showSender = false,
+    this.senderIsBot = false,
     this.isFirst = true,
     this.isLast = true,
     this.bubbleRadius = TelegramMetrics.bubbleRadius,
@@ -277,13 +280,26 @@ class MessageBubble extends StatelessWidget {
           if (showSender && !outgoing && isFirst)
             Padding(
               padding: const EdgeInsets.only(bottom: 3),
-              child: Text(
-                message.senderName,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: TelegramColors.nameColorFor(message.senderId),
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Flexible(
+                    child: Text(
+                      message.senderName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: TelegramColors.nameColorFor(message.senderId),
+                      ),
+                    ),
+                  ),
+                  if (senderIsBot) ...<Widget>[
+                    const SizedBox(width: 5),
+                    const TgBotBadge(compact: true),
+                  ],
+                ],
               ),
             ),
           if (message.attachmentName != null) _buildAttachment(context, fg),

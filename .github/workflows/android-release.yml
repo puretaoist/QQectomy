@@ -78,8 +78,10 @@ jobs:
 
   build-android-arm64:
     name: Build Android arm64-v8a Release APK
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    env:
+      IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout (SHA-256 compatible)
         env:
@@ -92,6 +94,7 @@ jobs:
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Decode & Validate Android Release Signing
+        if: env.IS_RELEASE == 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -106,15 +109,7 @@ jobs:
           echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/android/app/release-keystore.jks" >> "$GITHUB_ENV"
           echo "Release keystore decoded and validated."
 
-      - name: Cache Prebuilt libqqectomy_core.so (arm64-v8a)
-        id: rust-so-cache
-        uses: actions/cache@v4
-        with:
-          path: android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
-          key: rust-so-android-arm64-v1-${{ hashFiles('rust/qqectomy_core/Cargo.toml', 'rust/qqectomy_core/Cargo.lock', 'rust/qqectomy_core/src/**') }}
-
-      - name: Locate or install Android NDK
-        if: steps.rust-so-cache.outputs.cache-hit != 'true'
+      - name: Locate preinstalled Android NDK
         run: |
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
@@ -136,8 +131,17 @@ jobs:
             "$SDKMGR" "$LATEST_NDK"
             NDK_DIR="$SDK/ndk/${LATEST_NDK#ndk;}"
           fi
+          NDK_VERSION="$(basename "$NDK_DIR")"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "Using NDK: $NDK_DIR"
+          echo "ANDROID_NDK_VERSION=$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "Using preinstalled NDK: $NDK_DIR (version $NDK_VERSION)"
+
+      - name: Cache Prebuilt libqqectomy_core.so (arm64-v8a)
+        id: rust-so-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
+          key: rust-so-android-arm64-v2-${{ hashFiles('rust/qqectomy_core/Cargo.toml', 'rust/qqectomy_core/Cargo.lock', 'rust/qqectomy_core/src/**') }}
 
       - name: Setup Rust stable (aarch64-linux-android)
         if: steps.rust-so-cache.outputs.cache-hit != 'true'
@@ -150,7 +154,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/qqectomy_core -> target
-          key: android-arm64-stable-v1
+          key: android-arm64-stable-v2
           cache-on-failure: true
 
       - name: Build libqqectomy_core.so (arm64-v8a, direct NDK clang)
@@ -171,35 +175,61 @@ jobs:
       - name: Verify prebuilt libqqectomy_core.so
         run: ls -lh android/app/src/main/jniLibs/arm64-v8a/libqqectomy_core.so
 
+      - name: Cache media_kit Android libmpv jars
+        id: media-kit-cache
+        uses: actions/cache@v4
+        with:
+          path: build/media_kit_libs_android_video/v*
+          key: media-kit-android-v1-${{ hashFiles('pubspec.lock') }}
+
+      - name: Check Android Gradle Warm Cache Marker (main branch)
+        id: gradle-warm-marker
+        if: env.IS_RELEASE != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .cache/android-gradle-warm.stamp
+          key: android-gradle-warm-v1-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('pubspec.lock', 'android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle.properties') }}
+
       - name: Setup Java 17
+        if: env.IS_RELEASE == 'true' || steps.gradle-warm-marker.outputs.cache-hit != 'true' || steps.media-kit-cache.outputs.cache-hit != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup Gradle Cache
+        if: env.IS_RELEASE == 'true' || steps.gradle-warm-marker.outputs.cache-hit != 'true' || steps.media-kit-cache.outputs.cache-hit != 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: false
+          cache-read-only: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Setup Flutter
+        if: env.IS_RELEASE == 'true' || steps.gradle-warm-marker.outputs.cache-hit != 'true' || steps.media-kit-cache.outputs.cache-hit != 'true'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
       - name: Build Flutter Android arm64 Release APK
+        if: env.IS_RELEASE == 'true' || steps.gradle-warm-marker.outputs.cache-hit != 'true' || steps.media-kit-cache.outputs.cache-hit != 'true'
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           flutter pub get --enforce-lockfile
-          flutter build apk --release --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
-          ls -lh QQectomy-arm64-release.apk
+          flutter build apk --release --target-platform android-arm64 --no-pub
+          if [ "$IS_RELEASE" = "true" ]; then
+            cp build/app/outputs/flutter-apk/app-release.apk QQectomy-arm64-release.apk
+            ls -lh QQectomy-arm64-release.apk
+          else
+            mkdir -p .cache
+            date -u > .cache/android-gradle-warm.stamp
+            echo "Android Gradle & media_kit caches warmed on main."
+          fi
 
       - name: Verify APK contains only arm64-v8a native libraries
+        if: env.IS_RELEASE == 'true'
         run: |
           ABIS="$(unzip -Z1 QQectomy-arm64-release.apk | awk -F/ '/^lib\/[^/]+\// {print $2}' | sort -u)"
           echo "APK native ABIs: ${ABIS:-<none>}"
@@ -210,10 +240,11 @@ jobs:
           unzip -Z1 QQectomy-arm64-release.apk | grep -qx 'lib/arm64-v8a/libqqectomy_core.so'
 
       - name: Cleanup Temporary Keystore
-        if: always()
+        if: always() && env.IS_RELEASE == 'true'
         run: rm -f android/app/release-keystore.jks
 
       - name: Upload APK Artifact
+        if: env.IS_RELEASE == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: QQectomy-arm64-release-apk

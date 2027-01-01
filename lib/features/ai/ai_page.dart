@@ -1,9 +1,12 @@
-/// Telegram 风格个人 AI Bot 配置页（对齐 Telegram 设置页分组卡片、底部模型选择器与会话授权列表）。
+/// Telegram `@BotFather` 风格多独立 Bot 账号管理与详情配置页：
+/// - `BotPage`：列出当前账号创建的全部独立 Bot（支持创建新 Bot、一键私聊、查看状态与额度、保险箱损坏重置）；
+/// - `BotDetailPage`：编辑单个独立 Bot 的身份、模型服务、访问权限/额度、展示可扫码添加的 Bot 二维码名片、安全导出 `nsec` 与删除。
 library;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../api/echo_models.dart';
 import '../../ui/prefs/ui_prefs.dart';
@@ -17,22 +20,105 @@ import 'ai_models.dart';
 import 'ai_provider.dart';
 import 'ai_session.dart';
 
-Future<void> _clearBot(BuildContext context, BotSession bot) async {
-  final recovering = !bot.ready;
+String _shortNpub(String npub) => npub.length <= 22
+    ? npub
+    : '${npub.substring(0, 12)}…${npub.substring(npub.length - 6)}';
+
+Future<void> _resetCorruptVault(
+  BuildContext context,
+  BotManager manager,
+) async {
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
-      title: Text(recovering ? '重置无法读取的 Bot 配置？' : '清除本机 Bot 配置？'),
+      title: const Text('重置无法读取的 Bot 保险箱？'),
       content: const Text(
-        '停止自动回复，清除本账号在本机保存的 Bot 密钥、角色和授权列表。聊天消息和账号密钥不受影响。',
+        '将清除本账号下无法解密的本地 Bot 保险箱文件。你的主账号密钥与聊天记录不受影响。',
       ),
-      actions: tgDialogActions(ctx, '清除', danger: true),
+      actions: tgDialogActions(ctx, '重置', danger: true),
     ),
   );
   if (!context.mounted || ok != true) return;
   try {
-    await bot.clear();
-    if (!recovering && context.mounted) Navigator.pop(context);
+    await manager.resetBots();
+  } on AiFailure catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+}
+
+Future<void> _showCreateBotDialog(
+  BuildContext context,
+  BotManager manager, {
+  ValueChanged<String>? onOpenConversation,
+}) async {
+  final nameCtl = TextEditingController();
+  final bioCtl = TextEditingController();
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dlgCtx) => AlertDialog(
+      title: const Text('创建独立 Bot 账号'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          TextField(
+            controller: nameCtl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Bot 名字',
+              hintText: '例如 翻译助手（1～32 字符，不含空格和 @）',
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: bioCtl,
+            maxLines: 2,
+            decoration: const InputDecoration(
+              labelText: '简介（可选）',
+              hintText: '例如 群聊摘要与多语言翻译机器人',
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            '系统将为该 Bot 生成独立的 Nostr 身份（npub/nsec），私钥加密保存在本机，并自动加入你的联系人列表。',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.4,
+              color: TelegramColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+      actions: tgDialogActions(dlgCtx, '创建'),
+    ),
+  );
+  final name = nameCtl.text.trim();
+  final bio = bioCtl.text.trim();
+  nameCtl.dispose();
+  bioCtl.dispose();
+  if (confirmed != true || !context.mounted) return;
+  try {
+    final created = await manager.createBot(
+      name: name,
+      bio: bio,
+      modelConfig: <String, dynamic>{
+        'base': AiProvider.openai.base,
+        'model': AiProvider.openai.model,
+        'seconds': 90,
+      },
+    );
+    if (!context.mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BotDetailPage(
+          manager: manager,
+          botPubkey: created.pubkeyHex,
+          onOpenConversation: onOpenConversation,
+        ),
+      ),
+    );
   } on AiFailure catch (e) {
     if (context.mounted) {
       ScaffoldMessenger.of(context)
@@ -42,54 +128,303 @@ Future<void> _clearBot(BuildContext context, BotSession bot) async {
 }
 
 class BotPage extends ConsumerWidget {
-  const BotPage({super.key});
+  const BotPage({super.key, this.onOpenConversation});
+
+  final ValueChanged<String>? onOpenConversation;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     applyThemePalette(ref);
-    final session = ref.watch(botSessionProvider);
+    final prefs = ref.watch(uiPrefsProvider);
+    final manager = ref.watch(botManagerProvider);
     final topInset = MediaQuery.viewPaddingOf(context).top;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
 
-    if (session == null) {
+    if (manager == null) {
       return _BotStateScaffold(
         topInset: topInset,
-        child: _CenteredMessage(
+        child: const _CenteredMessage(
           icon: Icons.lock_outline_rounded,
           title: '请先解锁账号',
-          subtitle: '解锁当前账号后即可配置本机 AI Bot。',
+          subtitle: '解锁当前账号后即可创建和管理独立 Bot 账号。',
         ),
       );
     }
 
     return ListenableBuilder(
-      listenable: session,
+      listenable: manager,
       builder: (_, _) {
-        if (session.ready) {
-          return _BotEditor(key: ObjectKey(session), bot: session);
-        }
-        if (session.error == null) {
+        if (!manager.ready) {
+          if (manager.error == null) {
+            return _BotStateScaffold(
+              topInset: topInset,
+              child: const Center(child: CircularProgressIndicator()),
+            );
+          }
           return _BotStateScaffold(
             topInset: topInset,
-            child: const Center(child: CircularProgressIndicator()),
+            child: _CenteredMessage(
+              icon: Icons.error_outline_rounded,
+              iconColor: TelegramColors.danger,
+              title: '无法读取 Bot 保险箱',
+              subtitle: manager.error!,
+              action: FilledButton.tonalIcon(
+                onPressed: manager.saving
+                    ? null
+                    : () => _resetCorruptVault(context, manager),
+                icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                label: const Text('重置本机 Bot 保险箱'),
+              ),
+            ),
           );
         }
-        return _BotStateScaffold(
-          topInset: topInset,
-          child: _CenteredMessage(
-            icon: Icons.error_outline_rounded,
-            iconColor: TelegramColors.danger,
-            title: '无法读取 Bot 配置',
-            subtitle: session.error!,
-            action: FilledButton.tonalIcon(
-              onPressed: session.saving
-                  ? null
-                  : () => _clearBot(context, session),
-              icon: const Icon(Icons.restart_alt_rounded, size: 18),
-              label: const Text('重置本机 Bot 配置'),
-            ),
+
+        final bots = manager.bots;
+        final enabledCount = bots.where((b) => b.enabled).length;
+
+        void openChat(HostedBot bot) {
+          final cb = onOpenConversation;
+          if (cb == null) return;
+          Navigator.of(context).pop();
+          cb(bot.dmConversationId);
+        }
+
+        return Scaffold(
+          backgroundColor: TelegramColors.bgApp,
+          body: Column(
+            children: <Widget>[
+              TgActionBar(
+                topInset: topInset,
+                title: '我的 Bot',
+                subtitle: bots.isEmpty
+                    ? '独立 npub 身份 · 端到端加密'
+                    : '${bots.length} 个独立 Bot · $enabledCount 个运行中',
+                onBack: () => Navigator.of(context).pop(),
+                actions: <Widget>[
+                  if (manager.anyRunning)
+                    TgActionBar.iconButton(
+                      icon: Icons.stop_circle_outlined,
+                      tooltip: '停止全部正在生成的 Bot',
+                      onPressed: manager.stopAll,
+                    ),
+                  if (!manager.saving && bots.length < 8)
+                    TgActionBar.iconButton(
+                      icon: Icons.add_rounded,
+                      tooltip: '创建独立 Bot 账号',
+                      onPressed: () => _showCreateBotDialog(
+                        context,
+                        manager,
+                        onOpenConversation: onOpenConversation,
+                      ),
+                    ),
+                ],
+              ),
+              Container(height: 0.7, color: TelegramColors.divider),
+              Expanded(
+                child: bots.isEmpty
+                    ? _CenteredMessage(
+                        icon: Icons.smart_toy_outlined,
+                        title: '创建你的独立 Bot 账号',
+                        subtitle:
+                            '每个 Bot 拥有独立的 Nostr 身份（npub/nsec），\n'
+                            '可加好友、入小群并带有专属 BOT 标识，\n'
+                            '支持防无限循环与本机直连离线对话。',
+                        action: FilledButton.icon(
+                          onPressed: manager.saving
+                              ? null
+                              : () => _showCreateBotDialog(
+                                    context,
+                                    manager,
+                                    onOpenConversation: onOpenConversation,
+                                  ),
+                          icon: const Icon(Icons.add_rounded, size: 19),
+                          label: const Text('创建独立 Bot 账号'),
+                        ),
+                      )
+                    : Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 680),
+                          child: ListView(
+                            padding: EdgeInsets.only(
+                              top: 12,
+                              bottom: 28 + bottomInset,
+                            ),
+                            children: <Widget>[
+                              const TelegramSectionHeader(text: '独立 Bot 列表'),
+                              TelegramTileGroup(
+                                dividerIndent: 70,
+                                children: <Widget>[
+                                  for (final bot in bots)
+                                    _BotListRow(
+                                      bot: bot,
+                                      running: manager.isRunning(bot.pubkeyHex),
+                                      activity: manager.activityOf(
+                                        bot.pubkeyHex,
+                                      ),
+                                      botError: manager.errorOf(bot.pubkeyHex),
+                                      avatarCorners: prefs.avatarCorners,
+                                      onOpenChat: onOpenConversation != null
+                                          ? () => openChat(bot)
+                                          : null,
+                                      onTap: () => Navigator.of(context).push(
+                                        MaterialPageRoute<void>(
+                                          builder: (_) => BotDetailPage(
+                                            manager: manager,
+                                            botPubkey: bot.pubkeyHex,
+                                            onOpenConversation:
+                                                onOpenConversation,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              TelegramTileGroup(
+                                children: <Widget>[
+                                  TgSettingRow(
+                                    icon: Icons.add_circle_outline_rounded,
+                                    iconGradient: TgIconGradients.blue,
+                                    title: '新建独立 Bot 账号',
+                                    subtitle:
+                                        '当前 ${bots.length} / 8 个（每个 Bot 独立密钥与模型配置）',
+                                    onTap: manager.saving || bots.length >= 8
+                                        ? null
+                                        : () => _showCreateBotDialog(
+                                              context,
+                                              manager,
+                                              onOpenConversation:
+                                                  onOpenConversation,
+                                            ),
+                                  ),
+                                ],
+                              ),
+                              const TgSectionFooter(
+                                text:
+                                    'Bot 私钥由本机加密保险箱独立保管，不进入聊天历史。'
+                                    '协议层内置防循环保护，Bot 之间绝不会互相触发。',
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+              ),
+            ],
           ),
         );
       },
+    );
+  }
+}
+
+class _BotListRow extends StatelessWidget {
+  const _BotListRow({
+    required this.bot,
+    required this.running,
+    required this.activity,
+    required this.botError,
+    required this.avatarCorners,
+    required this.onTap,
+    this.onOpenChat,
+  });
+
+  final HostedBot bot;
+  final bool running;
+  final String? activity;
+  final String? botError;
+  final double avatarCorners;
+  final VoidCallback onTap;
+  final VoidCallback? onOpenChat;
+
+  @override
+  Widget build(BuildContext context) {
+    final quotaText = bot.dailyLimit > 0
+        ? '今日 ${bot.usedToday}/${bot.dailyLimit}'
+        : '不限额度';
+    final statusLine = botError ??
+        activity ??
+        (running
+            ? '正在生成回复…'
+            : (bot.enabled
+                ? '运行中 · ${bot.accessMode.label} · $quotaText'
+                : '已暂停 · ${_shortNpub(bot.npub)}'));
+    final subColor = botError != null
+        ? TelegramColors.danger
+        : (bot.enabled ? TelegramColors.online : null);
+
+    return TgUserRow(
+      leading: Stack(
+        clipBehavior: Clip.none,
+        children: <Widget>[
+          TelegramAvatar(
+            name: bot.name,
+            size: 46,
+            corners: avatarCorners,
+          ),
+          Positioned(
+            right: -1,
+            bottom: -1,
+            child: Container(
+              width: 13,
+              height: 13,
+              decoration: BoxDecoration(
+                color: bot.enabled
+                    ? TelegramColors.online
+                    : TelegramColors.textMuted,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: TelegramColors.isDark
+                      ? TelegramColors.bgHeader
+                      : TelegramColors.bgSidebar,
+                  width: 2,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      title: bot.name,
+      titleWidget: Row(
+        children: <Widget>[
+          Flexible(
+            child: Text(
+              bot.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: TelegramColors.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          const TgBotBadge(compact: true),
+        ],
+      ),
+      subtitle: statusLine,
+      subtitleColor: subColor,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (onOpenChat != null)
+            IconButton(
+              tooltip: '打开与 Bot 的私聊',
+              icon: Icon(
+                Icons.chat_bubble_outline_rounded,
+                size: 20,
+                color: TelegramColors.accent,
+              ),
+              onPressed: onOpenChat,
+            ),
+          Icon(
+            Icons.chevron_right_rounded,
+            size: 20,
+            color: TelegramColors.textMuted,
+          ),
+        ],
+      ),
+      onTap: onTap,
     );
   }
 }
@@ -169,41 +504,107 @@ class _CenteredMessage extends StatelessWidget {
       );
 }
 
-class _BotEditor extends ConsumerStatefulWidget {
-  const _BotEditor({super.key, required this.bot});
-  final BotSession bot;
-
-  @override
-  ConsumerState<_BotEditor> createState() => _BotEditorState();
-}
-
 enum _NoticeTone { info, success, error }
 
-class _BotEditorState extends ConsumerState<_BotEditor> {
-  BotSession get bot => widget.bot;
-  late final _name = TextEditingController(text: bot.config.name);
-  late final _role = TextEditingController(text: bot.config.role);
-  late final _base = TextEditingController(text: bot.config.base);
-  late final _model = TextEditingController(
-    text: bot.config.model.isEmpty ? _provider.model : bot.config.model,
-  );
-  late final _proxy = TextEditingController(text: bot.config.proxy);
-  late final _seconds = TextEditingController(
-    text: bot.config.seconds.toString(),
-  );
-  final _key = TextEditingController();
-  late final _chats = <String>{...bot.config.chats};
-  late bool _enabled = bot.config.enabled;
-  late bool _showAdvanced =
-      bot.config.proxy.isNotEmpty || bot.config.seconds != 90;
+class BotDetailPage extends ConsumerStatefulWidget {
+  const BotDetailPage({
+    super.key,
+    required this.manager,
+    required this.botPubkey,
+    this.onOpenConversation,
+  });
+
+  final BotManager manager;
+  final String botPubkey;
+  final ValueChanged<String>? onOpenConversation;
+
+  @override
+  ConsumerState<BotDetailPage> createState() => _BotDetailPageState();
+}
+
+class _BotDetailPageState extends ConsumerState<BotDetailPage> {
+  BotManager get manager => widget.manager;
+  HostedBot? get _saved => manager.botByPubkey(widget.botPubkey);
+
+  late final TextEditingController _name;
+  late final TextEditingController _bio;
+  late final TextEditingController _role;
+  late final TextEditingController _base;
+  late final TextEditingController _model;
+  late final TextEditingController _proxy;
+  late final TextEditingController _seconds;
+  late final TextEditingController _dailyLimit;
+  late final TextEditingController _perMinuteLimit;
+  final TextEditingController _key = TextEditingController();
+
+  late Set<String> _chats;
+  late bool _enabled;
+  late BotAccessMode _accessMode;
+  late bool _showAdvanced;
   bool _forget = false;
   bool _obscureKey = true;
   String? _notice;
   _NoticeTone _noticeTone = _NoticeTone.info;
 
+  @override
+  void initState() {
+    super.initState();
+    final initial = _saved ??
+        HostedBot(
+          pubkeyHex: widget.botPubkey,
+          npub: widget.botPubkey,
+          name: '',
+        );
+    _name = TextEditingController(text: initial.name);
+    _bio = TextEditingController(text: initial.bio);
+    _role = TextEditingController(text: initial.role);
+    _base = TextEditingController(text: initial.base);
+    final matched = AiProvider.match(initial.base);
+    _model = TextEditingController(
+      text: initial.model.isEmpty ? matched.model : initial.model,
+    );
+    _proxy = TextEditingController(text: initial.proxy);
+    _seconds = TextEditingController(text: initial.seconds.toString());
+    _dailyLimit = TextEditingController(text: initial.dailyLimit.toString());
+    _perMinuteLimit = TextEditingController(
+      text: initial.perMinuteLimit.toString(),
+    );
+    _chats = <String>{...initial.allowedChats};
+    _enabled = initial.enabled;
+    _accessMode = initial.accessMode;
+    _showAdvanced = initial.proxy.isNotEmpty || initial.seconds != 90;
+  }
+
+  @override
+  void dispose() {
+    for (final c in <TextEditingController>[
+      _name,
+      _bio,
+      _role,
+      _base,
+      _model,
+      _key,
+      _proxy,
+      _seconds,
+      _dailyLimit,
+      _perMinuteLimit,
+    ]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
   AiProvider get _provider => AiProvider.match(_base.text);
   bool get _localPreset =>
       _provider == AiProvider.ollama || _provider == AiProvider.lmStudio;
+
+  bool get _keepKey {
+    final saved = _saved;
+    return !_forget &&
+        saved != null &&
+        saved.key.isNotEmpty &&
+        _base.text.trim() == saved.base;
+  }
 
   void _setNotice(String? text, [_NoticeTone tone = _NoticeTone.info]) {
     setState(() {
@@ -223,47 +624,41 @@ class _BotEditorState extends ConsumerState<_BotEditor> {
     });
   }
 
-  @override
-  void dispose() {
-    for (final field in [_name, _role, _base, _model, _key, _proxy, _seconds]) {
-      field.dispose();
-    }
-    super.dispose();
-  }
-
-  bool get _keepKey =>
-      !_forget &&
-      bot.config.key.isNotEmpty &&
-      _base.text.trim() == bot.config.base;
-
-  AiConfig _read() => AiConfig(
+  HostedBot _readDraft(HostedBot saved) => saved.copyWith(
         name: _name.text.trim(),
+        bio: _bio.text.trim(),
         role: _role.text.trim(),
-        model: _model.text.trim(),
-        base: _base.text.trim(),
-        key: _keepKey && _key.text.isEmpty ? bot.config.key : _key.text.trim(),
-        seconds: int.tryParse(_seconds.text.trim()) ?? 0,
-        proxy: _localPreset ? '' : _proxy.text.trim(),
         enabled: _enabled,
-        chats: Set.unmodifiable(_chats),
+        accessMode: _accessMode,
+        allowedChats: Set<String>.unmodifiable(_chats),
+        dailyLimit: int.tryParse(_dailyLimit.text.trim()) ?? -1,
+        perMinuteLimit: int.tryParse(_perMinuteLimit.text.trim()) ?? -1,
+        base: _base.text.trim(),
+        model: _model.text.trim(),
+        key: _keepKey && _key.text.isEmpty ? saved.key : _key.text.trim(),
+        proxy: _localPreset ? '' : _proxy.text.trim(),
+        seconds: int.tryParse(_seconds.text.trim()) ?? 0,
       );
 
   Future<void> _submit({bool test = false}) async {
-    final next = _read();
+    final saved = _saved;
+    if (saved == null) return;
+    final next = _readDraft(saved);
     try {
-      next.validate();
-      final target = next.local ? '本机模型' : next.endpoint.host;
+      next.validate(requireModel: test || next.enabled);
+      final target = next.local ? '本机模型' : next.toAiConfig().endpoint.host;
       if (test || next.enabled) {
         final ok = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
-            title: Text(test ? '测试 $target' : '允许 Bot 自动回复？'),
+            title: Text(test ? '测试 $target' : '启用独立 Bot「${next.name}」？'),
             content: Text(
               test
                   ? '将角色设定和“你好，请简短回应。”发送至 $target，可能消耗模型额度。'
-                  : '已选 ${next.chats.length} 个会话。其他人发送“@${next.name} 问题”时，'
-                      '本机会把问题和角色设定发给 $target，消耗你的额度，并以你的身份自动回复原会话。'
-                      '群内所有人均可看到回答。请先告知参与者，提交给模型的内容超出聊天端到端加密范围。',
+                  : '访问权限：${next.accessMode.label}。'
+                      '收到授权用户的私聊或群内「@${next.name} 问题」时，本机将通过 $target 生成回答，'
+                      '并以该 Bot 的独立 npub 身份端到端加密回发（自动防 Bot 互触发）。'
+                      '提交给模型的内容超出聊天端到端加密范围。',
             ),
             actions: tgDialogActions(ctx, test ? '发送测试' : '保存并启用'),
           ),
@@ -272,15 +667,15 @@ class _BotEditorState extends ConsumerState<_BotEditor> {
       }
       _setNotice(null);
       if (test) {
-        final result = await bot.test(next);
+        final result = await manager.test(next);
         if (mounted) _setNotice('测试成功：$result', _NoticeTone.success);
       } else {
-        await bot.save(next);
+        await manager.saveBot(next);
         if (!mounted) return;
         _key.clear();
         setState(() {
           _forget = false;
-          _notice = next.enabled ? '已保存并启用，可复制调用说明分享给好友' : '已保存，自动回复已关闭';
+          _notice = next.enabled ? '独立 Bot 已保存并上线' : '配置已保存（当前已暂停）';
           _noticeTone = _NoticeTone.success;
         });
         ScaffoldMessenger.of(context).showSnackBar(
@@ -293,50 +688,244 @@ class _BotEditorState extends ConsumerState<_BotEditor> {
   }
 
   Future<void> _pause() async {
+    final saved = _saved;
+    if (saved == null) return;
     try {
-      await bot.save(
-        AiConfig.fromJson(<String, dynamic>{
-          ...bot.config.toJson(),
-          'enabled': false,
-        }),
-      );
+      await manager.saveBot(saved.copyWith(enabled: false));
       if (!mounted) return;
       setState(() {
         _enabled = false;
-        _notice = '自动回复已停用';
+        _notice = '该 Bot 已暂停响应';
         _noticeTone = _NoticeTone.info;
       });
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('自动回复已停用')));
     } on AiFailure catch (e) {
       if (mounted) _setNotice(e.message, _NoticeTone.error);
     }
   }
 
-  Future<void> _copyUsage() async {
-    final saved = bot.config;
-    if (!saved.enabled) return;
-    final provider = saved.local ? '本机模型' : saved.endpoint.host;
-    await Clipboard.setData(
-      ClipboardData(
-        text:
-            '我的 Bot 由 $provider 处理点名后的问题，请勿发送隐私信息。调用示例：\n@${saved.name} 你好',
-      ),
-    );
-    if (!mounted) return;
-    _setNotice('调用说明已复制到剪贴板', _NoticeTone.success);
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('已复制 Bot 调用说明')));
-  }
-
   Future<void> _pickProvider() async {
-    if (bot.running || bot.saving) return;
+    if (manager.isRunning(widget.botPubkey) || manager.saving) return;
     final picked = await showGlassSheet<AiProvider>(
       context: context,
       isScrollControlled: true,
-      builder: (sheetCtx) => _ProviderPickerSheet(current: _provider),
+      builder: (_) => _ProviderPickerSheet(current: _provider),
     );
     if (picked != null && mounted) _selectProvider(picked);
+  }
+
+  Future<void> _pickAccessMode() async {
+    if (manager.saving) return;
+    final picked = await showGlassSheet<BotAccessMode>(
+      context: context,
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Text(
+              '谁可以触发此 Bot',
+              style: TextStyle(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w600,
+                color: TelegramColors.textPrimary,
+              ),
+            ),
+          ),
+          for (final mode in BotAccessMode.values)
+            ListTile(
+              title: Text(
+                mode.label,
+                style: TextStyle(
+                  fontWeight:
+                      mode == _accessMode ? FontWeight.w600 : FontWeight.w400,
+                  color: mode == _accessMode
+                      ? TelegramColors.accent
+                      : TelegramColors.textPrimary,
+                ),
+              ),
+              subtitle: Text(
+                mode.description,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+              trailing: mode == _accessMode
+                  ? Icon(Icons.check_rounded, color: TelegramColors.accent)
+                  : null,
+              onTap: () => Navigator.pop(ctx, mode),
+            ),
+          const SizedBox(height: 10),
+        ],
+      ),
+    );
+    if (picked != null && mounted) {
+      setState(() => _accessMode = picked);
+    }
+  }
+
+  Future<void> _showBotCardDialog(HostedBot bot) async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: <Widget>[
+            Flexible(
+              child: Text(
+                bot.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: 6),
+            const TgBotBadge(compact: true),
+          ],
+        ),
+        content: SizedBox(
+          width: 280,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: QrImageView(
+                  data: bot.npub,
+                  size: 196,
+                  backgroundColor: Colors.white,
+                ),
+              ),
+              const SizedBox(height: 12),
+              SelectableText(
+                bot.npub,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontFamily: 'monospace',
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '好友添加此 npub 后可与该 Bot 私聊，或将其拉入加密小群后通过 @${bot.name} 提问。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+          FilledButton.icon(
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              await Clipboard.setData(ClipboardData(text: bot.npub));
+              if (!ctx.mounted) return;
+              Navigator.pop(ctx);
+              messenger.showSnackBar(
+                const SnackBar(content: Text('已复制 Bot npub 地址')),
+              );
+            },
+            icon: const Icon(Icons.copy_rounded, size: 16),
+            label: const Text('复制 npub'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _exportNsec(HostedBot bot, bool appLockEnabled) async {
+    String? pin;
+    if (appLockEnabled) {
+      pin = await showTgPromptDialog(
+        context,
+        title: '验证应用锁 PIN',
+        label: '输入应用锁 PIN 以导出 Bot 私钥',
+        confirmLabel: '下一步',
+        obscureText: true,
+        keyboardType: TextInputType.number,
+      );
+      if (pin == null || !mounted) return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('导出「${bot.name}」的私钥 (nsec)？'),
+        content: const Text(
+          '持有该 nsec 即可完全接管此 Bot 账号身份。请勿在公共聊天中泄露，仅在需要迁移到其他设备时导出。',
+        ),
+        actions: tgDialogActions(ctx, '确认导出', danger: true),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      final nsec = await manager.exportBotNsec(
+        bot.pubkeyHex,
+        confirm: true,
+        pin: pin,
+      );
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('${bot.name} 私钥 (nsec)'),
+          content: SelectableText(
+            nsec,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                final messenger = ScaffoldMessenger.of(context);
+                await Clipboard.setData(ClipboardData(text: nsec));
+                if (!ctx.mounted) return;
+                Navigator.pop(ctx);
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('已复制 Bot nsec，请妥善保管')),
+                );
+              },
+              icon: const Icon(Icons.copy_rounded, size: 16),
+              label: const Text('复制 nsec'),
+            ),
+          ],
+        ),
+      );
+    } on AiFailure catch (e) {
+      if (mounted) _setNotice(e.message, _NoticeTone.error);
+    }
+  }
+
+  Future<void> _deleteBot(HostedBot bot) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除独立 Bot「${bot.name}」？'),
+        content: const Text(
+          '将永久删除本机保管的该 Bot 私钥与模型配置（未导出 nsec 将无法找回该 Bot 身份）。已有聊天记录保留在本地。',
+        ),
+        actions: tgDialogActions(ctx, '永久删除', danger: true),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      await manager.deleteBot(bot.pubkeyHex);
+      if (mounted) Navigator.of(context).pop();
+    } on AiFailure catch (e) {
+      if (mounted) _setNotice(e.message, _NoticeTone.error);
+    }
   }
 
   Widget _field(
@@ -413,381 +1002,477 @@ class _BotEditorState extends ConsumerState<_BotEditor> {
     applyThemePalette(ref);
     final prefs = ref.watch(uiPrefsProvider);
     final eligible = ref.watch(botChatsProvider);
-    final saved = bot.config;
+    final appLockEnabled = ref.watch(botAppLockEnabledProvider);
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
-    final displayName = _name.text.trim().isNotEmpty
-        ? _name.text.trim()
-        : saved.name;
-    final advancedSummary = <String>[
-      '${_seconds.text.trim().isEmpty ? "90" : _seconds.text.trim()}s',
-      if (!_localPreset)
-        (_proxy.text.trim().isEmpty ? '直连' : _proxy.text.trim()),
-    ].join(' · ');
 
-    final bannerText = _notice ?? bot.error ?? bot.activity;
-    final bannerTone = _notice != null
-        ? _noticeTone
-        : bot.error != null
-            ? _NoticeTone.error
-            : _NoticeTone.info;
-
-    return Scaffold(
-      backgroundColor: TelegramColors.bgApp,
-      body: Column(
-        children: <Widget>[
-          TgActionBar(
+    return ListenableBuilder(
+      listenable: manager,
+      builder: (_, _) {
+        final saved = _saved;
+        if (saved == null) {
+          return _BotStateScaffold(
             topInset: topInset,
-            title: '我的 Bot',
-            subtitle: saved.enabled
-                ? '@${saved.name} · 本机运行中'
-                : '本机客户端 AI 自动回复',
-            onBack: () => Navigator.of(context).pop(),
-            actions: <Widget>[
-              if (bot.running)
-                TgActionBar.iconButton(
-                  icon: Icons.stop_circle_outlined,
-                  tooltip: '停止当前生成并清空队列',
-                  onPressed: bot.stop,
-                ),
-              if (bot.saving)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 12),
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                )
-              else
-                TgActionBar.iconButton(
-                  icon: Icons.check_rounded,
-                  tooltip: '保存 Bot',
-                  onPressed: () => _submit(),
-                ),
-            ],
-          ),
-          Container(height: 0.7, color: TelegramColors.divider),
-          Expanded(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680),
-                child: ListView(
-                  padding: EdgeInsets.only(top: 16, bottom: 28 + bottomInset),
-                  children: <Widget>[
-                    // 1. Telegram 风格居中 Bot 头部名片与快捷操作
-                    _BotHeroHeader(
-                      displayName: displayName,
-                      enabled: saved.enabled,
-                      running: bot.running,
-                      saving: bot.saving,
-                      chatCount: saved.chats.length,
-                      providerLabel: _provider.label,
-                      avatarCorners: prefs.avatarCorners,
-                      onTest: () => _submit(test: true),
-                      onCopyUsage: saved.enabled ? _copyUsage : null,
-                      onPause: saved.enabled ? _pause : null,
-                      onStop: bot.running ? bot.stop : null,
-                    ),
+            child: const _CenteredMessage(
+              icon: Icons.smart_toy_outlined,
+              title: '该 Bot 已被删除',
+              subtitle: '请返回上一页查看其他 Bot。',
+            ),
+          );
+        }
 
-                    if (bannerText != null) ...<Widget>[
-                      const SizedBox(height: 12),
-                      _StatusBanner(
-                        text: bannerText,
-                        tone: bannerTone,
-                        onDismiss: _notice != null
-                            ? () => _setNotice(null)
-                            : null,
+        final running = manager.isRunning(saved.pubkeyHex);
+        final botError = manager.errorOf(saved.pubkeyHex);
+        final botActivity = manager.activityOf(saved.pubkeyHex);
+        final displayName =
+            _name.text.trim().isNotEmpty ? _name.text.trim() : saved.name;
+        final advancedSummary = <String>[
+          '${_seconds.text.trim().isEmpty ? "90" : _seconds.text.trim()}s',
+          if (!_localPreset)
+            (_proxy.text.trim().isEmpty ? '直连' : _proxy.text.trim()),
+        ].join(' · ');
+
+        final bannerText = _notice ?? botError ?? botActivity;
+        final bannerTone = _notice != null
+            ? _noticeTone
+            : botError != null
+                ? _NoticeTone.error
+                : _NoticeTone.info;
+
+        void openDirectChat() {
+          final cb = widget.onOpenConversation;
+          if (cb == null) return;
+          Navigator.of(context).pop();
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+          cb(saved.dmConversationId);
+        }
+
+        return Scaffold(
+          backgroundColor: TelegramColors.bgApp,
+          body: Column(
+            children: <Widget>[
+              TgActionBar(
+                topInset: topInset,
+                title: displayName,
+                subtitle: saved.enabled
+                    ? '独立 Bot · 今日 ${saved.usedToday}/${saved.dailyLimit > 0 ? saved.dailyLimit : "∞"}'
+                    : '独立 Bot · 已暂停',
+                onBack: () => Navigator.of(context).pop(),
+                actions: <Widget>[
+                  if (running)
+                    TgActionBar.iconButton(
+                      icon: Icons.stop_circle_outlined,
+                      tooltip: '停止当前生成并清空队列',
+                      onPressed: () => manager.stopBot(saved.pubkeyHex),
+                    ),
+                  if (manager.saving)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 12),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
                       ),
-                    ],
-
-                    const SizedBox(height: 14),
-
-                    // 2. 自动回复总开关
-                    TelegramTileGroup(
-                      children: <Widget>[
-                        TgSettingRow(
-                          icon: Icons.bolt_rounded,
-                          iconGradient: _enabled
-                              ? TgIconGradients.green
-                              : TgIconGradients.gray,
-                          title: '启用自动回复',
-                          subtitle: _enabled
-                              ? '保存后响应已选会话中的点名消息'
-                              : '关闭时仅保存配置，不响应点名',
-                          trailing: Switch(
-                            value: _enabled,
-                            onChanged: bot.saving
-                                ? null
-                                : (v) => setState(() => _enabled = v),
-                          ),
-                          onTap: bot.saving
-                              ? null
-                              : () => setState(() => _enabled = !_enabled),
-                        ),
-                      ],
+                    )
+                  else
+                    TgActionBar.iconButton(
+                      icon: Icons.check_rounded,
+                      tooltip: '保存 Bot',
+                      onPressed: () => _submit(),
                     ),
+                ],
+              ),
+              Container(height: 0.7, color: TelegramColors.divider),
+              Expanded(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 680),
+                    child: ListView(
+                      padding: EdgeInsets.only(
+                        top: 16,
+                        bottom: 28 + bottomInset,
+                      ),
+                      children: <Widget>[
+                        _BotHeroHeader(
+                          displayName: displayName,
+                          npub: saved.npub,
+                          enabled: saved.enabled,
+                          running: running,
+                          saving: manager.saving,
+                          providerLabel: _provider.label,
+                          avatarCorners: prefs.avatarCorners,
+                          onCopyNpub: () async {
+                            await Clipboard.setData(
+                              ClipboardData(text: saved.npub),
+                            );
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('已复制 Bot npub')),
+                              );
+                            }
+                          },
+                          onOpenChat: widget.onOpenConversation != null
+                              ? openDirectChat
+                              : null,
+                          onShowQr: () => _showBotCardDialog(saved),
+                          onTest: () => _submit(test: true),
+                          onPause: saved.enabled ? _pause : null,
+                          onStop: running
+                              ? () => manager.stopBot(saved.pubkeyHex)
+                              : null,
+                        ),
 
-                    // 3. 身份与角色设定
-                    const TelegramSectionHeader(text: '身份与角色'),
-                    TgCard(
-                      child: Column(
-                        children: <Widget>[
-                          _field(
-                            _name,
-                            'Bot 名字',
-                            prefixText: '@',
-                            hint: '例如 小白',
-                          ),
+                        if (bannerText != null) ...<Widget>[
                           const SizedBox(height: 12),
-                          _field(
-                            _role,
-                            '角色设定（可选）',
-                            minLines: 2,
-                            maxLines: 4,
-                            hint: '例如 你是群里的翻译与摘要助手，回答简洁明了',
+                          _StatusBanner(
+                            text: bannerText,
+                            tone: bannerTone,
+                            onDismiss: _notice != null
+                                ? () => _setNotice(null)
+                                : null,
                           ),
                         ],
-                      ),
-                    ),
-                    const TgSectionFooter(
-                      text:
-                          '好友发送「@名字 问题」触发。仅发送点名后的单条文字，不读取历史、附件或其他聊天；不占用群人数名额。',
-                    ),
 
-                    // 4. 模型服务（Telegram 分组选择行 + 凭据表单 + 折叠高级网络）
-                    const TelegramSectionHeader(text: '模型服务'),
-                    TelegramTileGroup(
-                      children: <Widget>[
-                        TgSettingRow(
-                          icon: Icons.hub_outlined,
-                          iconGradient: TgIconGradients.blue,
-                          title: '模型服务商',
-                          subtitle: _localPreset ? '本机接口，无需 API Key' : null,
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 168,
-                                ),
-                                child: Text(
-                                  _provider.label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 14.5,
-                                    color: TelegramColors.accent,
-                                  ),
-                                ),
+                        const SizedBox(height: 14),
+
+                        // 1. 启用总开关
+                        TelegramTileGroup(
+                          children: <Widget>[
+                            TgSettingRow(
+                              icon: Icons.bolt_rounded,
+                              iconGradient: _enabled
+                                  ? TgIconGradients.green
+                                  : TgIconGradients.gray,
+                              title: '启用此 Bot',
+                              subtitle: _enabled
+                                  ? '在线监听 Nostr 与本机私聊/群聊触发'
+                                  : '暂停时仅保存配置，不自动回复',
+                              trailing: Switch(
+                                value: _enabled,
+                                onChanged: manager.saving
+                                    ? null
+                                    : (v) => setState(() => _enabled = v),
                               ),
-                              const SizedBox(width: 2),
-                              Icon(
-                                Icons.chevron_right_rounded,
-                                size: 20,
-                                color: TelegramColors.textMuted,
+                              onTap: manager.saving
+                                  ? null
+                                  : () => setState(() => _enabled = !_enabled),
+                            ),
+                          ],
+                        ),
+
+                        // 2. 身份与角色
+                        const TelegramSectionHeader(text: '身份与角色'),
+                        TgCard(
+                          child: Column(
+                            children: <Widget>[
+                              _field(
+                                _name,
+                                'Bot 名字',
+                                prefixText: '@',
+                                hint: '例如 翻译助手',
+                              ),
+                              const SizedBox(height: 12),
+                              _field(
+                                _bio,
+                                '简介（可选）',
+                                hint: '例如 简洁精准的编程与翻译机器人',
+                              ),
+                              const SizedBox(height: 12),
+                              _field(
+                                _role,
+                                '角色设定（系统提示词）',
+                                minLines: 2,
+                                maxLines: 4,
+                                hint: '例如 你是一个专业、礼貌的群聊助手，回答尽量简短',
                               ),
                             ],
                           ),
-                          onTap: _pickProvider,
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    TgCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          _field(
-                            _base,
-                            '接口地址',
-                            hint: 'https://example.com/v1',
-                            keyboardType: TextInputType.url,
-                          ),
-                          const SizedBox(height: 12),
-                          _field(
-                            _model,
-                            _provider == AiProvider.doubao
-                                ? '模型 ID 或接入点 ID'
-                                : '模型名称',
-                            hint: '填写实际可用的模型 ID',
-                          ),
-                          const SizedBox(height: 12),
-                          _field(
-                            _key,
-                            _keepKey
-                                ? 'API Key（已加密保存，留空沿用）'
-                                : (_localPreset
-                                    ? 'API Key（本机可留空）'
-                                    : 'API Key'),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TelegramTileGroup(
-                      children: <Widget>[
-                        TgSettingRow(
-                          icon: Icons.tune_rounded,
-                          iconGradient: TgIconGradients.gray,
-                          title: '高级网络设置',
-                          subtitle: advancedSummary,
-                          trailing: Icon(
-                            _showAdvanced
-                                ? Icons.expand_less_rounded
-                                : Icons.expand_more_rounded,
-                            size: 20,
-                            color: TelegramColors.textMuted,
-                          ),
-                          onTap: () =>
-                              setState(() => _showAdvanced = !_showAdvanced),
+                        const TgSectionFooter(
+                          text:
+                              '私聊直接发文字触发；群聊遵循 Privacy Mode，仅响应「@名字 问题」或「/ask@名字 问题」。',
                         ),
-                        if (_showAdvanced)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-                            child: Column(
-                              children: <Widget>[
-                                if (!_localPreset) ...<Widget>[
-                                  _field(
-                                    _proxy,
-                                    'HTTP 代理（选填）',
-                                    hint: '127.0.0.1:7890',
-                                    keyboardType: TextInputType.url,
+
+                        // 3. 模型服务
+                        const TelegramSectionHeader(text: '模型服务'),
+                        TelegramTileGroup(
+                          children: <Widget>[
+                            TgSettingRow(
+                              icon: Icons.hub_outlined,
+                              iconGradient: TgIconGradients.blue,
+                              title: '模型服务商',
+                              subtitle:
+                                  _localPreset ? '本机接口，无需 API Key，可离线对话' : null,
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 168,
+                                    ),
+                                    child: Text(
+                                      _provider.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        color: TelegramColors.accent,
+                                      ),
+                                    ),
                                   ),
-                                  const SizedBox(height: 12),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 20,
+                                    color: TelegramColors.textMuted,
+                                  ),
                                 ],
-                                _field(
-                                  _seconds,
-                                  '请求超时（10～300 秒）',
+                              ),
+                              onTap: _pickProvider,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TgCard(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              _field(
+                                _base,
+                                '接口地址',
+                                hint: 'https://example.com/v1',
+                                keyboardType: TextInputType.url,
+                              ),
+                              const SizedBox(height: 12),
+                              _field(
+                                _model,
+                                _provider == AiProvider.doubao
+                                    ? '模型 ID 或接入点 ID'
+                                    : '模型名称',
+                                hint: '填写实际可用的模型 ID',
+                              ),
+                              const SizedBox(height: 12),
+                              _field(
+                                _key,
+                                _keepKey
+                                    ? 'API Key（已加密保存，留空沿用）'
+                                    : (_localPreset
+                                        ? 'API Key（本机可留空）'
+                                        : 'API Key'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        TelegramTileGroup(
+                          children: <Widget>[
+                            TgSettingRow(
+                              icon: Icons.tune_rounded,
+                              iconGradient: TgIconGradients.gray,
+                              title: '高级网络设置',
+                              subtitle: advancedSummary,
+                              trailing: Icon(
+                                _showAdvanced
+                                    ? Icons.expand_less_rounded
+                                    : Icons.expand_more_rounded,
+                                size: 20,
+                                color: TelegramColors.textMuted,
+                              ),
+                              onTap: () => setState(
+                                () => _showAdvanced = !_showAdvanced,
+                              ),
+                            ),
+                            if (_showAdvanced)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  10,
+                                  16,
+                                  14,
+                                ),
+                                child: Column(
+                                  children: <Widget>[
+                                    if (!_localPreset) ...<Widget>[
+                                      _field(
+                                        _proxy,
+                                        'HTTP 代理（选填）',
+                                        hint: '127.0.0.1:7890',
+                                        keyboardType: TextInputType.url,
+                                      ),
+                                      const SizedBox(height: 12),
+                                    ],
+                                    _field(
+                                      _seconds,
+                                      '请求超时（10～300 秒）',
+                                      keyboardType: TextInputType.number,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
+
+                        // 4. 权限与额度控制
+                        const TelegramSectionHeader(text: '访问权限与额度'),
+                        TelegramTileGroup(
+                          children: <Widget>[
+                            TgSettingRow(
+                              icon: Icons.shield_outlined,
+                              iconGradient: TgIconGradients.orange,
+                              title: '触发权限',
+                              subtitle: _accessMode.description,
+                              value: _accessMode.label,
+                              onTap: _pickAccessMode,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TgCard(
+                          child: Row(
+                            children: <Widget>[
+                              Expanded(
+                                child: _field(
+                                  _dailyLimit,
+                                  '每日额度（0 不限）',
                                   keyboardType: TextInputType.number,
                                 ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: _field(
+                                  _perMinuteLimit,
+                                  '每分钟限流/人',
+                                  keyboardType: TextInputType.number,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (_accessMode == BotAccessMode.allowlist) ...<Widget>[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 12, 12, 2),
+                            child: Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: Text(
+                                    '白名单会话 · ${_chats.length}',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.bold,
+                                      color: TelegramColors.accent,
+                                    ),
+                                  ),
+                                ),
+                                if (eligible.length > 1)
+                                  TextButton(
+                                    onPressed: () => setState(() {
+                                      final all = eligible.every(
+                                        (c) => _chats.contains(c.id),
+                                      );
+                                      for (final c in eligible) {
+                                        if (all) {
+                                          _chats.remove(c.id);
+                                        } else {
+                                          _chats.add(c.id);
+                                        }
+                                      }
+                                    }),
+                                    child: Text(
+                                      eligible.every(
+                                        (c) => _chats.contains(c.id),
+                                      )
+                                          ? '取消全选'
+                                          : '全选',
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
-                      ],
-                    ),
-                    const TgSectionFooter(
-                      text:
-                          '预设模型可按需修改。自定义地址默认走 Chat Completions，使用 Responses 请填以 /responses 结尾的完整地址。远程仅支持 HTTPS，密钥仅在本机加密存储，不进 .qqebackup 备份。',
-                    ),
-
-                    // 5. 允许调用的会话（真实头像 + 分组勾选 + 全选/清空）
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 10, 12, 2),
-                      child: Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              '允许调用的会话 · ${_chats.length}',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.bold,
-                                color: TelegramColors.accent,
-                              ),
-                            ),
+                          _ChatAccessList(
+                            eligible: eligible,
+                            chats: _chats,
+                            avatarCorners: prefs.avatarCorners,
+                            onToggle: (id) => setState(() {
+                              if (!_chats.remove(id)) _chats.add(id);
+                            }),
                           ),
-                          if (eligible.length > 1)
-                            TextButton(
-                              onPressed: () => setState(() {
-                                final allSelected = eligible.every(
-                                  (c) => _chats.contains(c.id),
-                                );
-                                if (allSelected) {
-                                  for (final c in eligible) {
-                                    _chats.remove(c.id);
-                                  }
-                                } else {
-                                  for (final c in eligible) {
-                                    _chats.add(c.id);
-                                  }
-                                }
-                              }),
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
+                        ],
+                        const TgSectionFooter(
+                          text:
+                              '创建者本人始终可与自己的 Bot 对话。Bot 回复仅通过 Nostr 端到端加密发出，绝不触发邮箱发送，且自动屏蔽其他 Bot 防止无限循环。',
+                        ),
+
+                        // 5. 保存按钮
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
+                          child: SizedBox(
+                            height: 48,
+                            child: FilledButton.icon(
+                              onPressed:
+                                  manager.saving ? null : () => _submit(),
+                              style: FilledButton.styleFrom(
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
                                 ),
                               ),
-                              child: Text(
-                                eligible.every((c) => _chats.contains(c.id))
-                                    ? '取消全选'
-                                    : '全选',
-                                style: const TextStyle(fontSize: 13),
+                              icon: manager.saving
+                                  ? const SizedBox(
+                                      width: 17,
+                                      height: 17,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(Icons.check_rounded, size: 19),
+                              label: Text(
+                                manager.saving
+                                    ? '正在保存…'
+                                    : (_enabled ? '保存并启用 Bot' : '保存 Bot 配置'),
+                                style: const TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    _ChatAccessList(
-                      eligible: eligible,
-                      chats: _chats,
-                      avatarCorners: prefs.avatarCorners,
-                      onToggle: (id) => setState(() {
-                        if (!_chats.remove(id)) _chats.add(id);
-                      }),
-                    ),
-                    const TgSectionFooter(
-                      text:
-                          '仅限双向加密好友与纯公钥小群。单人间隔 10 秒、每分钟最多 6 次；请仅在一台设备启用，退出应用后无法回复。',
-                    ),
-
-                    // 6. 底部主操作按钮 + 危险操作分组
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
-                      child: SizedBox(
-                        height: 48,
-                        child: FilledButton.icon(
-                          onPressed: bot.saving ? null : () => _submit(),
-                          style: FilledButton.styleFrom(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                          ),
-                          icon: bot.saving
-                              ? const SizedBox(
-                                  width: 17,
-                                  height: 17,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(Icons.check_rounded, size: 19),
-                          label: Text(
-                            bot.saving
-                                ? '正在保存…'
-                                : (_enabled ? '保存并启用 Bot' : '保存 Bot 配置'),
-                            style: const TextStyle(
-                              fontSize: 15.5,
-                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
-                      ),
+
+                        // 6. 账号密钥与危险操作
+                        const TelegramSectionHeader(text: 'Bot 账号安全'),
+                        TelegramTileGroup(
+                          children: <Widget>[
+                            TgSettingRow(
+                              icon: Icons.key_outlined,
+                              iconGradient: TgIconGradients.purple,
+                              title: '导出 Bot 私钥 (nsec)',
+                              subtitle: '仅在需要迁移 Bot 身份时使用，需二次确认',
+                              onTap: manager.saving
+                                  ? null
+                                  : () => _exportNsec(saved, appLockEnabled),
+                            ),
+                            TgSettingRow(
+                              icon: Icons.delete_outline_rounded,
+                              danger: true,
+                              title: '删除此 Bot 账号',
+                              subtitle: '停止运行并移除本机保管的私钥与配置',
+                              onTap: manager.saving
+                                  ? null
+                                  : () => _deleteBot(saved),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                    if (saved.name.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 8),
-                      TelegramTileGroup(
-                        children: <Widget>[
-                          TgSettingRow(
-                            icon: Icons.delete_outline_rounded,
-                            danger: true,
-                            title: '清除本机 Bot 配置',
-                            subtitle: '移除已保存的 API Key、角色与授权列表',
-                            onTap: bot.saving
-                                ? null
-                                : () => _clearBot(context, bot),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -795,178 +1480,217 @@ class _BotEditorState extends ConsumerState<_BotEditor> {
 class _BotHeroHeader extends StatelessWidget {
   const _BotHeroHeader({
     required this.displayName,
+    required this.npub,
     required this.enabled,
     required this.running,
     required this.saving,
-    required this.chatCount,
     required this.providerLabel,
     required this.avatarCorners,
+    required this.onCopyNpub,
+    required this.onShowQr,
     required this.onTest,
-    this.onCopyUsage,
+    this.onOpenChat,
     this.onPause,
     this.onStop,
   });
 
   final String displayName;
+  final String npub;
   final bool enabled;
   final bool running;
   final bool saving;
-  final int chatCount;
   final String providerLabel;
   final double avatarCorners;
+  final VoidCallback onCopyNpub;
+  final VoidCallback onShowQr;
   final VoidCallback onTest;
-  final VoidCallback? onCopyUsage;
+  final VoidCallback? onOpenChat;
   final VoidCallback? onPause;
   final VoidCallback? onStop;
 
   @override
   Widget build(BuildContext context) {
-    final radius = (avatarCorners * 72 / 56.0).clamp(16.0, 36.0);
-    final statusColor = running
-        ? TelegramColors.accent
-        : enabled
-            ? TelegramColors.online
-            : TelegramColors.textSecondary;
-    final statusText = running
+    final statusColor = enabled ? TelegramColors.online : TelegramColors.textMuted;
+    final statusLabel = running
         ? '正在生成回复…'
-        : enabled
-            ? '本机运行中 · $chatCount 个会话 · $providerLabel'
-            : '自动回复未启用 · $providerLabel';
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Column(
-        children: <Widget>[
-          Stack(
-            clipBehavior: Clip.none,
-            children: <Widget>[
-              Container(
-                width: 72,
-                height: 72,
+        : (enabled ? '运行中 · $providerLabel' : '已暂停 · $providerLabel');
+    return Column(
+      children: <Widget>[
+        Stack(
+          clipBehavior: Clip.none,
+          children: <Widget>[
+            TelegramAvatar(
+              name: displayName.isEmpty ? 'Bot' : displayName,
+              size: 74,
+              corners: avatarCorners,
+            ),
+            Positioned(
+              right: -2,
+              bottom: -2,
+              child: Container(
+                width: 24,
+                height: 24,
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(radius),
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: enabled
-                        ? TgIconGradients.purple
-                        : TgIconGradients.blue,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: (enabled
-                              ? const Color(0xFF9F55DF)
-                              : TelegramColors.accent)
-                          .withValues(alpha: TelegramColors.isDark ? 0.28 : 0.22),
-                      blurRadius: 16,
-                      offset: const Offset(0, 6),
-                    ),
-                  ],
+                  color: statusColor,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: TelegramColors.bgApp, width: 2.5),
                 ),
                 child: const Icon(
                   Icons.smart_toy_rounded,
-                  size: 36,
+                  size: 13,
                   color: Colors.white,
                 ),
               ),
-              if (enabled || running)
-                Positioned(
-                  right: -2,
-                  bottom: -2,
-                  child: Container(
-                    width: 22,
-                    height: 22,
-                    decoration: BoxDecoration(
-                      color: running
-                          ? TelegramColors.accent
-                          : TelegramColors.online,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: TelegramColors.bgApp, width: 2.5),
-                    ),
-                    child: running
-                        ? const Padding(
-                            padding: EdgeInsets.all(4),
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Icon(
-                            Icons.check_rounded,
-                            size: 12,
-                            color: Colors.white,
-                          ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Flexible(
+              child: Text(
+                displayName.isEmpty ? '未命名 Bot' : displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w700,
+                  color: TelegramColors.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 7),
+            const TgBotBadge(),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          statusLabel,
+          style: TextStyle(
+            fontSize: 13,
+            color: enabled ? TelegramColors.online : TelegramColors.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        InkWell(
+          onTap: onCopyNpub,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: TelegramColors.accent.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  _shortNpub(npub),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: TelegramColors.accent,
                   ),
                 ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Text(
-            displayName.isEmpty ? '创建个人 Bot' : '@$displayName',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 21,
-              fontWeight: FontWeight.w600,
-              color: TelegramColors.textPrimary,
+                const SizedBox(width: 5),
+                Icon(
+                  Icons.copy_rounded,
+                  size: 13,
+                  color: TelegramColors.accent,
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(
-                alpha: TelegramColors.isDark ? 0.16 : 0.10,
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          alignment: WrapAlignment.center,
+          children: <Widget>[
+            if (onOpenChat != null)
+              _HeroActionPill(
+                icon: Icons.chat_bubble_outline_rounded,
+                label: '发消息',
+                onTap: onOpenChat,
               ),
-              borderRadius: BorderRadius.circular(999),
+            _HeroActionPill(
+              icon: Icons.qr_code_2_rounded,
+              label: '名片码',
+              onTap: onShowQr,
             ),
-            child: Text(
-              statusText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w500,
-                color: statusColor,
+            _HeroActionPill(
+              icon: Icons.science_outlined,
+              label: '测试',
+              onTap: saving || running ? null : onTest,
+            ),
+            if (onStop != null)
+              _HeroActionPill(
+                icon: Icons.stop_rounded,
+                label: '停止',
+                danger: true,
+                onTap: onStop,
+              )
+            else if (onPause != null)
+              _HeroActionPill(
+                icon: Icons.pause_rounded,
+                label: '暂停',
+                onTap: saving ? null : onPause,
               ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Wrap(
-            alignment: WrapAlignment.center,
-            spacing: 8,
-            runSpacing: 8,
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _HeroActionPill extends StatelessWidget {
+  const _HeroActionPill({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.danger = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = onTap == null
+        ? TelegramColors.textMuted
+        : (danger ? TelegramColors.danger : TelegramColors.accent);
+    final bg = TelegramColors.isDark
+        ? TelegramColors.bgHeader
+        : TelegramColors.bgSidebar;
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: SizedBox(
+          width: 74,
+          height: 58,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              TgButton(
-                label: '测试连接',
-                icon: Icons.network_check_rounded,
-                dense: true,
-                onPressed: running || saving ? null : onTest,
+              Icon(icon, size: 21, color: fg),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  color: fg,
+                ),
               ),
-              if (onCopyUsage != null)
-                TgButton(
-                  label: '复制调用说明',
-                  icon: Icons.copy_rounded,
-                  dense: true,
-                  onPressed: onCopyUsage,
-                ),
-              if (onStop != null)
-                TgButton(
-                  label: '停止生成',
-                  icon: Icons.stop_circle_outlined,
-                  dense: true,
-                  onPressed: onStop,
-                )
-              else if (onPause != null)
-                TgButton(
-                  label: '立即停用',
-                  icon: Icons.pause_circle_outline_rounded,
-                  dense: true,
-                  onPressed: saving ? null : onPause,
-                ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -985,7 +1709,7 @@ class _StatusBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (color, icon) = switch (tone) {
+    final (Color accent, IconData icon) = switch (tone) {
       _NoticeTone.success => (
           TelegramColors.online,
           Icons.check_circle_outline_rounded,
@@ -994,33 +1718,27 @@ class _StatusBanner extends StatelessWidget {
           TelegramColors.danger,
           Icons.error_outline_rounded,
         ),
-      _NoticeTone.info => (
-          TelegramColors.accent,
-          Icons.info_outline_rounded,
-        ),
+      _NoticeTone.info => (TelegramColors.accent, Icons.info_outline_rounded),
     };
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
-          color: color.withValues(alpha: TelegramColors.isDark ? 0.16 : 0.10),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(
-            color: color.withValues(alpha: 0.25),
-            width: 0.8,
-          ),
+          color: accent.withValues(alpha: TelegramColors.isDark ? 0.18 : 0.11),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(color: accent.withValues(alpha: 0.35), width: 0.7),
         ),
         child: Row(
           children: <Widget>[
-            Icon(icon, size: 18, color: color),
+            Icon(icon, size: 19, color: accent),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
                 text,
                 style: TextStyle(
-                  fontSize: 13,
-                  height: 1.4,
+                  fontSize: 13.5,
+                  height: 1.35,
                   color: TelegramColors.textPrimary,
                 ),
               ),
@@ -1031,7 +1749,7 @@ class _StatusBanner extends StatelessWidget {
                 visualDensity: VisualDensity.compact,
                 icon: Icon(
                   Icons.close_rounded,
-                  size: 17,
+                  size: 16,
                   color: TelegramColors.textSecondary,
                 ),
                 onPressed: onDismiss,
@@ -1058,145 +1776,55 @@ class _ChatAccessList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final staleIds = chats
-        .where((id) => !eligible.any((c) => c.id == id))
-        .toList(growable: false);
-
-    if (eligible.isEmpty && staleIds.isEmpty) {
-      return TelegramTileGroup(
-        divided: false,
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
-            child: Row(
-              children: <Widget>[
-                Icon(
-                  Icons.chat_bubble_outline_rounded,
-                  size: 22,
-                  color: TelegramColors.textMuted,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    '暂无可授权的双向好友或纯公钥群',
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      color: TelegramColors.textSecondary,
-                    ),
-                  ),
-                ),
-              ],
+    if (eligible.isEmpty) {
+      return TgCard(
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.forum_outlined,
+              size: 22,
+              color: TelegramColors.textMuted,
             ),
-          ),
-        ],
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                '暂无可加入白名单的双向加密好友或纯公钥小群。',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: TelegramColors.textSecondary,
+                ),
+              ),
+            ),
+          ],
+        ),
       );
     }
-
     return TelegramTileGroup(
-      dividerIndent: 68,
+      dividerIndent: 70,
       children: <Widget>[
         for (final c in eligible)
-          InkWell(
+          TgUserRow(
+            compact: true,
+            leading: TelegramAvatar(
+              name: c.title,
+              size: 40,
+              corners: avatarCorners,
+              isGroup: c.kind == ConversationKind.group,
+              imagePath: c.avatarPath,
+            ),
+            title: c.title,
+            subtitle: c.kind == ConversationKind.group
+                ? '加密小群 · ${c.members.length} 位成员'
+                : '双向加密私聊',
+            trailing: Checkbox(
+              value: chats.contains(c.id),
+              onChanged: (_) => onToggle(c.id),
+              activeColor: TelegramColors.accent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(5),
+              ),
+            ),
             onTap: () => onToggle(c.id),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              child: Row(
-                children: <Widget>[
-                  TelegramAvatar(
-                    name: c.title,
-                    size: 40,
-                    corners: avatarCorners,
-                    isGroup: c.kind == ConversationKind.group,
-                    imagePath: c.avatarPath,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          c.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w500,
-                            color: TelegramColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          c.kind == ConversationKind.group
-                              ? '纯公钥加密群 · ${c.members.length} 人'
-                              : '双向加密好友',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: TelegramColors.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Checkbox(
-                    value: chats.contains(c.id),
-                    onChanged: (_) => onToggle(c.id),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        for (final id in staleIds)
-          InkWell(
-            onTap: () => onToggle(id),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Row(
-                children: <Widget>[
-                  CircleAvatar(
-                    radius: 20,
-                    backgroundColor: TelegramColors.danger.withValues(
-                      alpha: 0.14,
-                    ),
-                    child: Icon(
-                      Icons.link_off_rounded,
-                      size: 19,
-                      color: TelegramColors.danger,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Text(
-                          '已不可用的会话',
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: TelegramColors.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '点击取消授权',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: TelegramColors.danger,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Checkbox(
-                    value: true,
-                    onChanged: (_) => onToggle(id),
-                  ),
-                ],
-              ),
-            ),
           ),
       ],
     );
@@ -1208,117 +1836,103 @@ class _ProviderPickerSheet extends StatelessWidget {
 
   final AiProvider current;
 
-  static const _groups = <({String title, List<AiProvider> items})>[
-    (
-      title: '国内模型',
-      items: <AiProvider>[
-        AiProvider.deepseek,
-        AiProvider.qwen,
-        AiProvider.kimi,
-        AiProvider.glm,
-        AiProvider.doubao,
-        AiProvider.hunyuan,
-        AiProvider.minimax,
-      ],
-    ),
-    (
-      title: '海外模型',
-      items: <AiProvider>[
-        AiProvider.openai,
-        AiProvider.gemini,
-        AiProvider.grok,
-        AiProvider.mistral,
-      ],
-    ),
-    (
-      title: '本机免费（无需 Key）',
-      items: <AiProvider>[
-        AiProvider.ollama,
-        AiProvider.lmStudio,
-      ],
-    ),
-    (
-      title: '自定义',
-      items: <AiProvider>[AiProvider.custom],
-    ),
+  static const List<AiProvider> _cloudProviders = <AiProvider>[
+    AiProvider.openai,
+    AiProvider.deepseek,
+    AiProvider.qwen,
+    AiProvider.kimi,
+    AiProvider.glm,
+    AiProvider.doubao,
+    AiProvider.hunyuan,
+    AiProvider.minimax,
+    AiProvider.gemini,
+    AiProvider.grok,
+    AiProvider.mistral,
   ];
 
-  static String _subtitleFor(AiProvider p) {
-    if (p == AiProvider.custom) return '手动填写 OpenAI 兼容或 /responses 地址';
-    final uri = Uri.tryParse(p.base);
-    final host = uri?.host ?? p.base;
-    return p.model.isEmpty ? host : '$host · ${p.model}';
-  }
+  static const List<AiProvider> _localProviders = <AiProvider>[
+    AiProvider.ollama,
+    AiProvider.lmStudio,
+    AiProvider.custom,
+  ];
 
   @override
-  Widget build(BuildContext context) => ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+  Widget build(BuildContext context) {
+    Widget buildItem(AiProvider p) {
+      final selected = p == current;
+      final subtitle = p == AiProvider.custom
+          ? '填写任意 OpenAI Chat Completions 或 Responses 地址'
+          : (p.model.isNotEmpty ? '${p.base} · ${p.model}' : p.base);
+      return ListTile(
+        dense: true,
+        title: Text(
+          p.label,
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            color:
+                selected ? TelegramColors.accent : TelegramColors.textPrimary,
+          ),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Text(
-                '选择模型服务商',
-                style: TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                  color: TelegramColors.textPrimary,
-                ),
-              ),
-            ),
-            Container(height: 0.7, color: TelegramColors.divider),
-            Flexible(
-              child: ListView(
-                shrinkWrap: true,
-                padding: const EdgeInsets.only(bottom: 16),
-                children: <Widget>[
-                  for (final group in _groups) ...<Widget>[
-                    TelegramSectionHeader(text: group.title),
-                    for (final p in group.items)
-                      ListTile(
-                        dense: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                        ),
-                        title: Text(
-                          p.label,
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: p == current
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: p == current
-                                ? TelegramColors.accent
-                                : TelegramColors.textPrimary,
-                          ),
-                        ),
-                        subtitle: Text(
-                          _subtitleFor(p),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: TelegramColors.textSecondary,
-                          ),
-                        ),
-                        trailing: p == current
-                            ? Icon(
-                                Icons.check_rounded,
-                                size: 20,
-                                color: TelegramColors.accent,
-                              )
-                            : null,
-                        onTap: () => Navigator.of(context).pop(p),
-                      ),
-                  ],
-                ],
-              ),
-            ),
-          ],
+        subtitle: Text(
+          subtitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12, color: TelegramColors.textSecondary),
         ),
+        trailing: selected
+            ? Icon(Icons.check_rounded, color: TelegramColors.accent, size: 20)
+            : null,
+        onTap: () => Navigator.pop(context, p),
       );
+    }
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '选择模型服务商',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                      color: TelegramColors.textPrimary,
+                    ),
+                  ),
+                ),
+                Text(
+                  '切换后需重新填 Key',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: TelegramColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: TelegramColors.divider),
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              children: <Widget>[
+                const TelegramSectionHeader(text: '云端模型服务'),
+                for (final p in _cloudProviders) buildItem(p),
+                const TelegramSectionHeader(text: '本机与自定义接口'),
+                for (final p in _localProviders) buildItem(p),
+                const SizedBox(height: 12),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

@@ -705,9 +705,10 @@ class _ChatPaneState extends ConsumerState<ChatPane>
     final p2pPeer = ctrl.p2pStatus.peerStatus(conv?.peerPubkey);
     final p2pConnected = p2pPeer != null && p2pPeer.connected;
     final activeTransfers = ctrl.activeTransfersOf(widget.conversationId);
+    final isBotChat = conv != null && ctrl.isBotConversation(conv);
     final subtitle = p2pConnected
         ? (p2pPeer.rttMs != null ? 'P2P 直连 · ${p2pPeer.rttMs}ms' : 'P2P 直连')
-        : '';
+        : (isBotChat ? '机器人' : '');
 
     return CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
@@ -745,6 +746,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                       keyForMessage: _keyForMessage,
                       shouldAnimate: _shouldAnimate,
                       avatarPathForSender: ctrl.avatarPathForSenderId,
+                      isBotSender: ctrl.isBotSender,
                       onOpenBubbleMenu: (bCtx, cur) =>
                           _openBubbleMenu(bCtx, cur, ctrl),
                     ),
@@ -784,6 +786,7 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               title: conv?.title ?? '对话',
               subtitle: subtitle,
               isGroup: conv?.kind == ConversationKind.group,
+              isBot: isBotChat,
               avatarPath:
                   conv == null ? null : ctrl.avatarPathForConversation(conv),
               avatarCorners: prefs.avatarCorners,

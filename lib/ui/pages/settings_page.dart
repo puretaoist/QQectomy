@@ -22,9 +22,11 @@ class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({
     super.key,
     this.bottomReserve = 80,
+    this.onOpenConversation,
   });
 
   final double bottomReserve;
+  final ValueChanged<String>? onOpenConversation;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -150,14 +152,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     ];
 
     final networkRows = <Widget>[
-      if (_matches(tokens, '我的 Bot AI 人工智能 助手 模型 自动回复'))
+      if (_matches(tokens, '我的 Bot AI 人工智能 助手 模型 自动回复 机器人'))
         TgSettingRow(
           icon: Icons.smart_toy_outlined,
           iconGradient: TgIconGradients.purple,
           title: '我的 Bot',
-          subtitle: '角色、模型与允许调用的会话',
+          subtitle: '管理独立 Bot 账号、权限与模型',
           trailing: _chevron(),
-          onTap: () => _push(const BotPage()),
+          onTap: () => _push(
+            BotPage(onOpenConversation: widget.onOpenConversation),
+          ),
         ),
       if (_matches(tokens, 'nostr 中继 relay 代理 proxy socks5 http'))
         TgSettingRow(

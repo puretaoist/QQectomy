@@ -43,7 +43,7 @@ class _EchoAppState extends ConsumerState<EchoApp> {
     final palette = applyThemePalette(ref);
     final prefs = ref.watch(uiPrefsProvider);
     final ctrl = ref.watch(echoControllerProvider);
-    ref.watch(botSessionProvider);
+    ref.watch(botManagerProvider);
 
     return MaterialApp(
       title: 'QQectomy',

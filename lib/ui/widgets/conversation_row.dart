@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../api/echo_models.dart';
 import '../theme/telegram_theme.dart';
 import 'telegram_avatar.dart';
+import 'telegram_list_item.dart';
 
 /// Telegram 70dp 对话列表行。
 class ConversationRow extends StatelessWidget {
@@ -13,6 +14,7 @@ class ConversationRow extends StatelessWidget {
     required this.avatarPath,
     required this.avatarCorners,
     required this.onTap,
+    this.isBot = false,
   });
 
   final EchoConversation conversation;
@@ -20,6 +22,7 @@ class ConversationRow extends StatelessWidget {
   final String? avatarPath;
   final double avatarCorners;
   final VoidCallback onTap;
+  final bool isBot;
 
   @override
   Widget build(BuildContext context) {
@@ -69,6 +72,11 @@ class ConversationRow extends StatelessWidget {
                                     ),
                                   ),
                                 ),
+                                if (isBot)
+                                  const Padding(
+                                    padding: EdgeInsets.only(left: 5),
+                                    child: TgBotBadge(compact: true),
+                                  ),
                                 if (c.hasNostr)
                                   const Padding(
                                     padding: EdgeInsets.only(left: 4),

@@ -289,6 +289,7 @@ impl Storage {
         self.ensure_column("contacts", "muted", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("contacts", "profile_version", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("contacts", "avatar_sha256", "TEXT")?;
+        self.ensure_column("contacts", "is_bot", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column(
             "conversations",
             "request_state",

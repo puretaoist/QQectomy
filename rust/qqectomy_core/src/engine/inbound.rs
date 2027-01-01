@@ -135,6 +135,7 @@ impl EchoEngine {
     ) {
         let storage = self.storage.clone();
         let keys = self.keys.clone();
+        let hosted_bots = self.hosted_bots.clone();
         let events = self.events.clone();
         let p2p_node = self.p2p_node.clone();
         let pool = self.nostr_pool.clone();
@@ -206,6 +207,19 @@ impl EchoEngine {
                 let expected_media = crate::accounts::account_dir(&root_dir, &my_pk).join("media");
                 // 先核对账号目录再写去重表，避免切号瞬间把旧账号事件写进 seen_wraps 导致切回后永久丢消息
                 if storage.guard().media_dir() != expected_media.as_path() {
+                    continue;
+                }
+                // 优先分流指向本机托管独立 Bot 的 Gift Wrap，不消耗宿主账号解包路径
+                if super::ai::try_handle_bot_wrap(
+                    &hosted_bots,
+                    &storage,
+                    &expected_media,
+                    &events,
+                    &pool,
+                    &my_pk,
+                    &wrap,
+                    is_live,
+                ) {
                     continue;
                 }
                 let wrap_key = (my_pk.clone(), wrap.id.clone());
@@ -549,9 +563,18 @@ impl EchoEngine {
                     } else if let Some(mut c) =
                         st.find_contact_by_pubkey(&dec.sender_pubkey).ok().flatten()
                     {
-                        // 收到已邀请好友发来的 E2EE 私聊即证明双向互通，自动升格为 mutual
+                        // 收到已邀请好友发来的 E2EE 私聊即证明双向互通，自动升格为 mutual；
+                        // 若携带 ["echo-bot", "1"] 标签，同时标记为独立 Bot 账号
+                        let mut changed = false;
                         if conv_kind == ConversationKind::Direct && c.trust_state == "invited" {
                             c.trust_state = "mutual".to_string();
+                            changed = true;
+                        }
+                        if dec.is_bot && !c.is_bot {
+                            c.is_bot = true;
+                            changed = true;
+                        }
+                        if changed {
                             c.updated_at = now_unix_secs();
                             let _ = st.upsert_contact(&c);
                             EchoEngine::push_event(

@@ -236,6 +236,7 @@ class EchoContact {
   final bool muted;
   final String? avatarSha256;
   final String? avatarPath;
+  final bool isBot;
 
   const EchoContact({
     required this.id,
@@ -251,6 +252,7 @@ class EchoContact {
     this.muted = false,
     this.avatarSha256,
     this.avatarPath,
+    this.isBot = false,
   });
 
   bool get hasNostr => pubkeyHex != null && pubkeyHex!.isNotEmpty;
@@ -258,7 +260,7 @@ class EchoContact {
   bool get isBlocked => trustState == 'blocked';
 
   String get trustLabel => switch (trustState) {
-        'mutual' => '双向联系人',
+        'mutual' => isBot ? '独立 Bot 账号' : '双向联系人',
         'invited' => '已发邀请',
         'request' => '消息请求',
         'blocked' => '已拉黑',
@@ -279,6 +281,7 @@ class EchoContact {
         muted: _b(j, 'muted'),
         avatarSha256: j['avatar_sha256'] as String?,
         avatarPath: j['avatar_path'] as String?,
+        isBot: _b(j, 'is_bot'),
       );
 }
 
@@ -747,5 +750,45 @@ class EchoP2pTransferProgress {
         outgoing: _b(j, 'outgoing'),
         status: _s(j, 'status', 'in_progress'),
         error: j['error'] as String?,
+      );
+}
+
+/// Rust 核心向 Flutter 派发的独立 Bot AI 生成请求事件。
+class EchoBotRequest {
+  final String botPubkey;
+  final String conversationId;
+  final String? groupId;
+  final String? groupTitle;
+  final String senderPubkey;
+  final String senderName;
+  final String messageId;
+  final String prompt;
+  final List<String> recipients;
+  final int createdAt;
+
+  const EchoBotRequest({
+    required this.botPubkey,
+    required this.conversationId,
+    this.groupId,
+    this.groupTitle,
+    required this.senderPubkey,
+    required this.senderName,
+    required this.messageId,
+    required this.prompt,
+    required this.recipients,
+    required this.createdAt,
+  });
+
+  factory EchoBotRequest.fromJson(Map<String, dynamic> j) => EchoBotRequest(
+        botPubkey: _s(j, 'bot_pubkey'),
+        conversationId: _s(j, 'conversation_id'),
+        groupId: j['group_id'] as String?,
+        groupTitle: j['group_title'] as String?,
+        senderPubkey: _s(j, 'sender_pubkey'),
+        senderName: _s(j, 'sender_name'),
+        messageId: _s(j, 'message_id'),
+        prompt: _s(j, 'prompt'),
+        recipients: _sl(j, 'recipients'),
+        createdAt: _i(j, 'created_at'),
       );
 }

@@ -7,7 +7,7 @@ import '../../ffi/echo_core_client.dart';
 import 'ai_models.dart';
 import 'ai_session.dart';
 
-final botSessionProvider = Provider<BotSession?>((ref) {
+final botManagerProvider = Provider<BotManager?>((ref) {
   final (account, _) = ref.watch(
     echoControllerProvider.select(
       (c) => (
@@ -17,18 +17,23 @@ final botSessionProvider = Provider<BotSession?>((ref) {
     ),
   );
   if (account == null || account.isEmpty) return null;
-  final session = BotSession(
-    EchoBotGateway(ref.read(echoControllerProvider), account),
+  final manager = BotManager(
+    EchoBotManagerGateway(ref.read(echoControllerProvider), account),
   );
-  ref.onDispose(session.dispose);
-  return session;
+  ref.onDispose(manager.dispose);
+  return manager;
 });
+
+final botAppLockEnabledProvider = Provider<bool>(
+  (ref) => ref.watch(echoControllerProvider.select((c) => c.appLockEnabled)),
+);
 
 final botChatsProvider = Provider.autoDispose<List<EchoConversation>>((ref) {
   final ctrl = ref.watch(echoControllerProvider);
   final friends = {
     for (final c in ctrl.contacts)
-      if (c.trustState == 'mutual' && c.pubkeyHex != null) c.pubkeyHex!,
+      if (!c.isBot && c.trustState == 'mutual' && c.pubkeyHex != null)
+        c.pubkeyHex!,
   };
   return ctrl.acceptedConversations
       .where(
@@ -44,13 +49,13 @@ final botChatsProvider = Provider.autoDispose<List<EchoConversation>>((ref) {
       .toList();
 });
 
-class EchoBotGateway implements BotGateway {
+class EchoBotManagerGateway implements BotManagerGateway {
   final EchoController _ctrl;
   final int _generation;
   @override
   final String account;
 
-  EchoBotGateway(this._ctrl, this.account)
+  EchoBotManagerGateway(this._ctrl, this.account)
     : _generation = _ctrl.accountGeneration;
 
   @override
@@ -58,11 +63,13 @@ class EchoBotGateway implements BotGateway {
       _ctrl.accountGeneration == _generation &&
       _ctrl.identity?.pubkeyHex == account &&
       !_ctrl.appLocked;
+
   @override
   bool get requiresProxy =>
       _ctrl.p2pStatus.strictProxyPrivacy || _ctrl.nostrProxy.isNotEmpty;
+
   @override
-  Stream<EchoMessage> get incoming => _ctrl.incomingMessages;
+  Stream<EchoBotRequest> get requests => _ctrl.botRequests;
 
   Future<dynamic> _command(String command, [CoreArgs args = const {}]) async {
     if (!active) throw const AiFailure('账号不可用');
@@ -75,32 +82,79 @@ class EchoBotGateway implements BotGateway {
   }
 
   @override
-  Future<AiConfig?> load() async {
-    final data = await _command(Cmd.loadAiState) as CoreArgs?;
-    return data == null || data.isEmpty ? null : AiConfig.fromJson(data);
+  Future<List<HostedBot>> listBots() async {
+    final raw = await _command(Cmd.listBots) as List<dynamic>;
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(HostedBot.fromJson)
+        .toList(growable: false);
   }
 
   @override
-  Future<void> save(AiConfig? config) async {
-    await _command(Cmd.saveAiState, {
-      'data': config?.toJson() ?? <String, dynamic>{},
+  Future<HostedBot> createBot({
+    required String name,
+    String bio = '',
+    String role = '',
+    Map<String, dynamic> modelConfig = const <String, dynamic>{},
+  }) async {
+    final raw =
+        await _command(Cmd.createBot, <String, dynamic>{
+              'name': name,
+              'bio': bio,
+              'role': role,
+              'model_config': modelConfig,
+            })
+            as Map<String, dynamic>;
+    return HostedBot.fromJson(raw);
+  }
+
+  @override
+  Future<HostedBot> saveBot(HostedBot bot) async {
+    final raw =
+        await _command(Cmd.saveBot, <String, dynamic>{
+              'bot_pubkey': bot.pubkeyHex,
+              'config': bot.toSavePayload(),
+            })
+            as Map<String, dynamic>;
+    return HostedBot.fromJson(raw);
+  }
+
+  @override
+  Future<void> deleteBot(String botPubkey) async {
+    await _command(Cmd.deleteBot, <String, dynamic>{'bot_pubkey': botPubkey});
+  }
+
+  @override
+  Future<String> exportBotNsec(
+    String botPubkey, {
+    required bool confirm,
+    String? pin,
+  }) async {
+    final raw =
+        await _command(Cmd.exportBotNsec, <String, dynamic>{
+              'bot_pubkey': botPubkey,
+              'confirm': confirm,
+              'pin': ?pin,
+            })
+            as Map<String, dynamic>;
+    return (raw['nsec'] ?? '') as String;
+  }
+
+  @override
+  Future<void> resetBots() async {
+    await _command(Cmd.resetBots);
+  }
+
+  @override
+  Future<void> reply(EchoBotRequest req, String body) async {
+    await _command(Cmd.botReply, <String, dynamic>{
+      'bot_pubkey': req.botPubkey,
+      'conversation_id': req.conversationId,
+      'group_id': ?req.groupId,
+      'group_title': ?req.groupTitle,
+      'message_id': req.messageId,
+      'recipients': req.recipients,
+      'reply': body,
     });
-  }
-
-  Future<dynamic> _message(EchoMessage source, [String? reply]) =>
-      _command(Cmd.botMessage, {
-        'conversation_id': source.conversationId,
-        'message_id': source.id,
-        'reply': ?reply,
-      });
-
-  @override
-  Future<bool> authorize(EchoMessage source) async =>
-      await _message(source) == true;
-
-  @override
-  Future<void> reply(EchoMessage source, String body) async {
-    final result = await _message(source, body) as CoreArgs;
-    _ctrl.recordOutgoing(EchoMessage.fromJson(result), generation: _generation);
   }
 }

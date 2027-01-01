@@ -172,6 +172,7 @@ class ChatsTab extends StatelessWidget {
                               filteredConvs[i],
                             ),
                             avatarCorners: prefs.avatarCorners,
+                            isBot: ctrl.isBotConversation(filteredConvs[i]),
                             onTap: () => onOpenConversation(
                               filteredConvs[i].id,
                             ),

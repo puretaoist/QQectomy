@@ -335,6 +335,10 @@ impl EchoEngine {
             on_status,
             on_sync_cursor,
         );
+        let bot_keys = self.enabled_bot_keypairs();
+        if !bot_keys.is_empty() {
+            pool.set_bot_keys(&bot_keys);
+        }
         *guard = Some(pool);
     }
 }

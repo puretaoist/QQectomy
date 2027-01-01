@@ -8,6 +8,23 @@ class AiFailure implements Exception {
   const AiFailure(this.message);
 }
 
+enum BotAccessMode {
+  ownerOnly('owner_only', '仅自己', '只有创建者本人可触发该 Bot'),
+  allowlist('allowlist', '指定会话白名单', '创建者与勾选的会话可触发'),
+  contacts('contacts', '双向好友与同群', '创建者、双向好友及 Bot 所在群成员可触发'),
+  publicAccess('public', '所有人（受额度限制）', '任何添加该 Bot npub 的用户均可对话');
+
+  const BotAccessMode(this.wire, this.label, this.description);
+  final String wire;
+  final String label;
+  final String description;
+
+  static BotAccessMode fromWire(String? raw) => values.firstWhere(
+    (m) => m.wire == raw,
+    orElse: () => BotAccessMode.ownerOnly,
+  );
+}
+
 class AiConfig {
   final String name;
   final String role;
@@ -56,42 +73,11 @@ class AiConfig {
   bool get usesResponses => endpoint.path.endsWith('/responses');
   String get label => '@$name · ${local ? "本机模型" : endpoint.host} · $model';
 
-  String? question(EchoMessage msg, String account, int now) {
-    if (!enabled ||
-        !chats.contains(msg.conversationId) ||
-        msg.outgoing ||
-        !msg.encrypted ||
-        msg.senderId == account ||
-        msg.attachmentName != null ||
-        msg.transport == TransportKind.email ||
-        msg.createdAt < now - 120 ||
-        msg.createdAt > now + 30) {
-      return null;
-    }
-    final text = msg.body.trim();
-    final prefix = '@$name';
-    if (!text.startsWith(prefix) ||
-        text.length <= prefix.length ||
-        text[prefix.length].trim().isNotEmpty) {
-      return null;
-    }
-    final query = text.substring(prefix.length).trim();
-    if (query.isEmpty ||
-        query.length > aiPromptLimit ||
-        RegExp(
-          r'nsec1[a-z0-9]{40,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN .*PRIVATE KEY',
-          caseSensitive: false,
-        ).hasMatch(query)) {
-      return null;
-    }
-    return query;
-  }
-
   void validate() {
-    if (!RegExp(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,20}$').hasMatch(name)) {
-      throw const AiFailure('名字用 1–20 个汉字、字母、数字、下划线或短横线');
+    if (!RegExp(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$').hasMatch(name)) {
+      throw const AiFailure('名字用 1–32 个汉字、字母、数字、下划线或短横线');
     }
-    if (role.length > 1500 || base.length > 512 || proxy.length > 255) {
+    if (role.length > 2000 || base.length > 512 || proxy.length > 255) {
       throw const AiFailure('角色设定或地址过长');
     }
     if (!local && key.isEmpty) throw const AiFailure('远程模型需要 API Key');
@@ -130,13 +116,198 @@ class AiConfig {
   };
 
   AiConfig.fromJson(Map<String, dynamic> data)
-    : name = data['name'] as String,
-      role = data['role'] as String,
-      enabled = data['enabled'] as bool,
-      chats = (data['chats'] as List).cast<String>().toSet(),
-      base = data['base'] as String,
-      model = data['model'] as String,
-      key = data['key'] as String,
-      proxy = data['proxy'] as String,
-      seconds = data['seconds'] as int;
+    : name = (data['name'] ?? '') as String,
+      role = (data['role'] ?? '') as String,
+      enabled = (data['enabled'] ?? false) as bool,
+      chats = ((data['chats'] as List?) ?? const []).cast<String>().toSet(),
+      base = (data['base'] ?? 'https://api.openai.com/v1') as String,
+      model = (data['model'] ?? '') as String,
+      key = (data['key'] ?? '') as String,
+      proxy = (data['proxy'] ?? '') as String,
+      seconds = (data['seconds'] as num?)?.toInt() ?? 90;
 }
+
+/// Telegram 式独立 Bot 账号（拥有独立 npub/nsec，私钥仅存于本机 Rust 加密保险箱）。
+class HostedBot {
+  final String pubkeyHex;
+  final String npub;
+  final String name;
+  final String bio;
+  final String role;
+  final bool enabled;
+  final BotAccessMode accessMode;
+  final Set<String> allowedChats;
+  final int dailyLimit;
+  final int perMinuteLimit;
+  final int usedToday;
+  final String base;
+  final String model;
+  final String key;
+  final String proxy;
+  final int seconds;
+  final int createdAt;
+
+  const HostedBot({
+    required this.pubkeyHex,
+    required this.npub,
+    required this.name,
+    this.bio = '',
+    this.role = '',
+    this.enabled = false,
+    this.accessMode = BotAccessMode.ownerOnly,
+    this.allowedChats = const {},
+    this.dailyLimit = 200,
+    this.perMinuteLimit = 12,
+    this.usedToday = 0,
+    this.base = 'https://api.openai.com/v1',
+    this.model = '',
+    this.key = '',
+    this.proxy = '',
+    this.seconds = 90,
+    this.createdAt = 0,
+  });
+
+  String get dmConversationId => 'dm:$pubkeyHex';
+
+  AiConfig toAiConfig() => AiConfig(
+    name: name,
+    role: role,
+    enabled: enabled,
+    chats: allowedChats,
+    base: base,
+    model: model,
+    key: key,
+    proxy: proxy,
+    seconds: seconds,
+  );
+
+  bool get local {
+    try {
+      return toAiConfig().local;
+    } on AiFailure {
+      return false;
+    }
+  }
+
+  static final RegExp _secretPattern = RegExp(
+    r'nsec1[a-z0-9]{40,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN .*PRIVATE KEY',
+    caseSensitive: false,
+  );
+
+  /// 过滤含私钥/API Key 特征或超长的内容，防止误把敏感凭据发给外部大模型。
+  static String? sanitizePrompt(String raw) {
+    final query = raw.trim();
+    if (query.isEmpty ||
+        query.length > aiPromptLimit ||
+        _secretPattern.hasMatch(query)) {
+      return null;
+    }
+    return query;
+  }
+
+  void validate({bool requireModel = true}) {
+    if (!RegExp(r'^[a-zA-Z0-9_\u4e00-\u9fff-]{1,32}$').hasMatch(name)) {
+      throw const AiFailure('名字用 1–32 个汉字、字母、数字、下划线或短横线');
+    }
+    if (bio.length > 160) {
+      throw const AiFailure('Bot 简介不能超过 160 个字符');
+    }
+    if (role.length > 2000) {
+      throw const AiFailure('角色设定不能超过 2000 个字符');
+    }
+    if (dailyLimit < 0 || dailyLimit > 5000) {
+      throw const AiFailure('每日额度范围为 0 到 5000（0 表示不限）');
+    }
+    if (perMinuteLimit < 0 || perMinuteLimit > 60) {
+      throw const AiFailure('每分钟限流范围为 0 到 60（0 表示不限）');
+    }
+    if (requireModel || enabled) {
+      toAiConfig().validate();
+    }
+  }
+
+  HostedBot copyWith({
+    String? name,
+    String? bio,
+    String? role,
+    bool? enabled,
+    BotAccessMode? accessMode,
+    Set<String>? allowedChats,
+    int? dailyLimit,
+    int? perMinuteLimit,
+    int? usedToday,
+    String? base,
+    String? model,
+    String? key,
+    String? proxy,
+    int? seconds,
+  }) => HostedBot(
+    pubkeyHex: pubkeyHex,
+    npub: npub,
+    name: name ?? this.name,
+    bio: bio ?? this.bio,
+    role: role ?? this.role,
+    enabled: enabled ?? this.enabled,
+    accessMode: accessMode ?? this.accessMode,
+    allowedChats: allowedChats ?? this.allowedChats,
+    dailyLimit: dailyLimit ?? this.dailyLimit,
+    perMinuteLimit: perMinuteLimit ?? this.perMinuteLimit,
+    usedToday: usedToday ?? this.usedToday,
+    base: base ?? this.base,
+    model: model ?? this.model,
+    key: key ?? this.key,
+    proxy: proxy ?? this.proxy,
+    seconds: seconds ?? this.seconds,
+    createdAt: createdAt,
+  );
+
+  Map<String, dynamic> toSavePayload() => <String, dynamic>{
+    'name': name,
+    'bio': bio,
+    'role': role,
+    'enabled': enabled,
+    'access_mode': accessMode.wire,
+    'allowed_chats': allowedChats.toList(growable: false),
+    'daily_limit': dailyLimit,
+    'per_minute_limit': perMinuteLimit,
+    'model_config': <String, dynamic>{
+      'base': base,
+      'model': model,
+      'key': key,
+      'proxy': proxy,
+      'seconds': seconds,
+    },
+  };
+
+  factory HostedBot.fromJson(Map<String, dynamic> j) {
+    final mc =
+        (j['model_config'] as Map<String, dynamic>?) ??
+        const <String, dynamic>{};
+    return HostedBot(
+      pubkeyHex: (j['pubkey_hex'] ?? '') as String,
+      npub: (j['npub'] ?? '') as String,
+      name: (j['name'] ?? '') as String,
+      bio: (j['bio'] ?? '') as String,
+      role: (j['role'] ?? '') as String,
+      enabled: (j['enabled'] as bool?) ?? false,
+      accessMode: BotAccessMode.fromWire(j['access_mode'] as String?),
+      allowedChats: ((j['allowed_chats'] as List?) ?? const [])
+          .map((e) => e.toString())
+          .toSet(),
+      dailyLimit: (j['daily_limit'] as num?)?.toInt() ?? 200,
+      perMinuteLimit: (j['per_minute_limit'] as num?)?.toInt() ?? 12,
+      usedToday: (j['used_today'] as num?)?.toInt() ?? 0,
+      base: (mc['base'] as String?)?.isNotEmpty == true
+          ? mc['base'] as String
+          : 'https://api.openai.com/v1',
+      model: (mc['model'] ?? '') as String,
+      key: (mc['key'] ?? '') as String,
+      proxy: (mc['proxy'] ?? '') as String,
+      seconds: (mc['seconds'] as num?)?.toInt() ?? 90,
+      createdAt: (j['created_at'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 兼容测试与调用方的请求事件别名导出。
+typedef BotTriggerEvent = EchoBotRequest;

@@ -68,6 +68,7 @@ pub struct EchoEngine {
     storage: Arc<Mutex<Storage>>,
     keys: Arc<Mutex<EchoKeyPair>>,
     secrets: Arc<Mutex<AccountSecrets>>,
+    hosted_bots: Arc<Mutex<ai::HostedBotsState>>,
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
@@ -266,6 +267,7 @@ impl EchoEngine {
             storage,
             keys,
             secrets,
+            hosted_bots: Arc::new(Mutex::new(ai::HostedBotsState::default())),
             events,
             nostr_pool,
             p2p_node,
@@ -281,6 +283,7 @@ impl EchoEngine {
             p2p_fail_cooldown: Arc::new(Mutex::new(HashMap::new())),
         };
 
+        engine.reload_hosted_bots();
         engine.spawn_nostr_consumer(incoming_nostr_live_rx, incoming_nostr_hist_rx);
         engine.spawn_p2p_signal_forwarder(outbound_signal_rx);
         engine.spawn_p2p_consumer(incoming_p2p_rx);
@@ -348,6 +351,7 @@ impl EchoEngine {
         }
 
         self.p2p_fail_cooldown.guard().clear();
+        self.reload_hosted_bots();
         self.restart_nostr_pool();
         self.restart_p2p_node();
         Self::push_event(

@@ -13,30 +13,61 @@ import 'package:qqectomy/features/ai/ai_page.dart';
 import 'package:qqectomy/features/ai/ai_provider.dart';
 import 'package:qqectomy/features/ai/ai_session.dart';
 import 'package:qqectomy/ffi/cmd.dart';
+import 'package:qqectomy/ui/widgets/conversation_row.dart';
+import 'package:qqectomy/ui/widgets/tg_chat_header.dart';
 
 import 'chat_fixture.dart';
 
-const _config = AiConfig(
+final _botA = HostedBot(
+  pubkeyHex: 'aa' * 32,
+  npub: 'npub1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   name: '小白',
-  model: 'test',
-  base: 'http://127.0.0.1:11434/v1',
+  bio: '群聊翻译助手',
+  role: '简短回答',
   enabled: true,
-  chats: {'grp:test', 'dm:alice'},
+  accessMode: BotAccessMode.contacts,
+  dailyLimit: 200,
+  perMinuteLimit: 12,
+  base: 'http://127.0.0.1:11434/v1',
+  model: 'test',
 );
 
-Map<String, dynamic> _event(String id) => {
-  'id': id,
-  'conversation_id': 'grp:test',
-  'sender_id': 'alice',
-  'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
-  'encrypted': true,
-  'transport': 'nostr',
-  'body': '@小白 你好',
-};
+final _botB = HostedBot(
+  pubkeyHex: 'bb' * 32,
+  npub: 'npub1bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+  name: '代码助手',
+  enabled: true,
+  accessMode: BotAccessMode.ownerOnly,
+  base: 'http://127.0.0.1:11434/v1',
+  model: 'coder',
+);
 
-class _MemoryGateway implements BotGateway {
-  final events = StreamController<EchoMessage>();
-  final replies = <String>[];
+EchoBotRequest _botRequest(
+  String id, {
+  String? botPubkey,
+  String prompt = '你好',
+}) => EchoBotRequest(
+  botPubkey: botPubkey ?? _botA.pubkeyHex,
+  conversationId: 'grp:test',
+  groupId: 'test',
+  groupTitle: '测试群',
+  senderPubkey: 'cc' * 32,
+  senderName: 'Alice',
+  messageId: id,
+  prompt: prompt,
+  recipients: <String>['cc' * 32],
+  createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+);
+
+class _MemoryBotGateway implements BotManagerGateway {
+  final controller = StreamController<EchoBotRequest>.broadcast();
+  final List<HostedBot> stored;
+  final List<(EchoBotRequest, String)> replies = <(EchoBotRequest, String)>[];
+  bool failLoad = false;
+
+  _MemoryBotGateway([List<HostedBot>? initial])
+    : stored = List<HostedBot>.from(initial ?? <HostedBot>[_botA]);
+
   @override
   String get account => 'owner';
   @override
@@ -44,30 +75,82 @@ class _MemoryGateway implements BotGateway {
   @override
   bool requiresProxy = false;
   @override
-  Stream<EchoMessage> get incoming => events.stream;
-  AiConfig? saved = _config;
+  Stream<EchoBotRequest> get requests => controller.stream;
+
   @override
-  Future<AiConfig?> load() async => saved;
-  @override
-  Future<void> save(AiConfig? config) async {
-    saved = config;
+  Future<List<HostedBot>> listBots() async {
+    if (failLoad) throw StateError('corrupt vault');
+    return List<HostedBot>.unmodifiable(stored);
   }
 
   @override
-  Future<bool> authorize(EchoMessage source) async => active;
+  Future<HostedBot> createBot({
+    required String name,
+    String bio = '',
+    String role = '',
+    Map<String, dynamic> modelConfig = const <String, dynamic>{},
+  }) async {
+    final created = HostedBot(
+      pubkeyHex: '${stored.length + 1}'.padLeft(64, '0'),
+      npub: 'npub1created${stored.length + 1}',
+      name: name,
+      bio: bio,
+      role: role,
+      base: (modelConfig['base'] as String?) ?? 'https://api.openai.com/v1',
+      model: (modelConfig['model'] as String?) ?? '',
+    );
+    stored.add(created);
+    return created;
+  }
+
   @override
-  Future<void> reply(EchoMessage source, String body) async {
-    replies.add(body);
+  Future<HostedBot> saveBot(HostedBot bot) async {
+    final idx = stored.indexWhere((b) => b.pubkeyHex == bot.pubkeyHex);
+    if (idx >= 0) {
+      stored[idx] = bot;
+    } else {
+      stored.add(bot);
+    }
+    return bot;
+  }
+
+  @override
+  Future<void> deleteBot(String botPubkey) async {
+    stored.removeWhere((b) => b.pubkeyHex == botPubkey);
+  }
+
+  @override
+  Future<String> exportBotNsec(
+    String botPubkey, {
+    required bool confirm,
+    String? pin,
+  }) async {
+    if (!confirm) throw const AiFailure('需二次确认');
+    return 'nsec1mocksecretforkey';
+  }
+
+  @override
+  Future<void> resetBots() async {
+    failLoad = false;
+    stored.clear();
+  }
+
+  @override
+  Future<void> reply(EchoBotRequest req, String body) async {
+    replies.add((req, body));
   }
 }
 
 class _FakeModel implements AiRequest {
   final prompts = <String>[];
+  final models = <String>[];
   final streamController = StreamController<String>();
   bool closed = false;
+
   @override
   Stream<String> stream(AiConfig config, String prompt) {
     prompts.add(prompt);
+    models.add(config.model);
     return streamController.stream;
   }
 
@@ -161,116 +244,29 @@ void main() {
     expect(await decodeAiReply(Stream.value(reason)).join(), '答案');
   });
 
-  test('长回复达到展示上限仍需等待模型完成', () async {
-    final gateway = _MemoryGateway();
-    final model = _FakeModel();
-    final bot = BotSession(gateway, createRequest: () => model);
-    addTearDown(() async {
-      bot.dispose();
-      await gateway.events.close();
-    });
-    await bot.loaded;
-    final failure = expectLater(bot.test(_config), throwsA(isA<AiFailure>()));
-    model.streamController.add('文' * (aiReplyLimit + 1));
-    model.streamController.addError(const AiFailure('断流'));
-    await failure;
-  });
-
-  testWidgets('切换模型服务后清空输入的密钥，不复用已保存密钥', (tester) async {
-    final gateway = _MemoryGateway()
-      ..saved = const AiConfig(
-        name: '小白',
-        model: 'old',
-        key: 'fixture-credential',
-      );
-    final bot = BotSession(gateway);
-    addTearDown(() async {
-      bot.dispose();
-      await gateway.events.close();
-      await tester.binding.setSurfaceSize(null);
-    });
-    await tester.binding.setSurfaceSize(const Size(800, 1500));
-    await bot.loaded;
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [
-          botSessionProvider.overrideWithValue(bot),
-          botChatsProvider.overrideWithValue(const []),
-        ],
-        child: const MaterialApp(home: BotPage()),
+  test('提示词敏感信息过滤阻止向模型发送私钥与 API Key', () {
+    expect(HostedBot.sanitizePrompt('请帮我总结一下'), '请帮我总结一下');
+    expect(HostedBot.sanitizePrompt('   '), isNull);
+    expect(HostedBot.sanitizePrompt('a' * (aiPromptLimit + 1)), isNull);
+    expect(
+      HostedBot.sanitizePrompt(
+        '这是我的密钥 nsec1${'a' * 50}',
       ),
+      isNull,
     );
-    final secret = find.byWidgetPredicate(
-      (w) => w is TextField && w.obscureText,
+    expect(
+      HostedBot.sanitizePrompt('sk-1234567890abcdefghij'),
+      isNull,
     );
-    expect(find.byTooltip('不再使用已存 Key'), findsOneWidget);
-    await tester.enterText(secret, 'new-test-input');
-    await tester.tap(find.text('模型服务商'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(AiProvider.deepseek.label).last);
-    await tester.pumpAndSettle();
-    expect(tester.widget<TextField>(secret).controller!.text, isEmpty);
-    expect(find.byTooltip('不再使用已存 Key'), findsNothing);
-    expect(find.text(AiProvider.deepseek.model), findsOneWidget);
-    expect(find.text(AiProvider.deepseek.base), findsOneWidget);
-    // 折叠的高级网络设置可展开显示 HTTP 代理与超时输入
-    await tester.tap(find.text('高级网络设置'));
-    await tester.pumpAndSettle();
-    expect(find.text('HTTP 代理（选填）'), findsOneWidget);
-    await tester.tap(find.byTooltip('保存 Bot'));
-    await tester.pumpAndSettle();
-    expect(find.text('远程模型需要 API Key'), findsOneWidget);
-    expect(gateway.saved!.model, 'old');
-  });
-
-  test('Bot 会话可独立运行，账号失效后丢弃迟到的模型结果', () async {
-    final gateway = _MemoryGateway();
-    final model = _FakeModel();
-    final bot = BotSession(gateway, createRequest: () => model);
-    addTearDown(() async {
-      bot.dispose();
-      await gateway.events.close();
-    });
-    await bot.loaded;
-    gateway.events.add(EchoMessage.fromJson(_event('isolated')));
-    await Future<void>.delayed(Duration.zero);
-    expect(model.prompts, ['你好']);
-    gateway.active = false;
-    model.streamController.add('不应发送');
-    await model.streamController.close();
-    await Future<void>.delayed(Duration.zero);
-    expect(gateway.replies, isEmpty);
-  });
-
-  test('仅响应授权会话的近期点名，不给模型传递整段聊天或发件人', () {
-    final msg = _event('a');
-    String? question(Map<String, dynamic> patch) => _config.question(
-      EchoMessage.fromJson({...msg, ...patch}),
-      'me',
-      msg['created_at'] as int,
+    expect(
+      HostedBot.sanitizePrompt('-----BEGIN RSA PRIVATE KEY-----'),
+      isNull,
     );
-    expect(question({}), '你好');
-    expect(question({'conversation_id': 'dm:alice'}), '你好');
-    for (final change in <Map<String, dynamic>>[
-      {'body': '请问 @小白 你好'},
-      {'body': '@小白白 你好'},
-      {'body': '@小白'},
-      {'body': '【AI 生成 · @小白】\n@小白 你好'},
-      {'outgoing': true},
-      {'sender_id': 'me'},
-      {'encrypted': false},
-      {'conversation_id': 'dm:other'},
-      {'created_at': 1},
-      {'attachment_name': 'pic.png'},
-      {'transport': 'email'},
-    ]) {
-      expect(question(change), isNull);
-    }
   });
 
   test('仅回环地址可用 HTTP 或无 Key，禁止 URL 内嵌凭据', () {
-    _config.validate();
-    expect(_config.endpoint.path, '/v1/chat/completions');
+    _botA.toAiConfig().validate();
+    expect(_botA.toAiConfig().endpoint.path, '/v1/chat/completions');
     for (final base in [
       'https://example.org',
       'http://example.org',
@@ -278,7 +274,7 @@ void main() {
       'http://user@localhost',
       'http://localhost?key=x',
     ]) {
-      final cfg = AiConfig.fromJson({..._config.toJson(), 'base': base});
+      final cfg = _botA.copyWith(base: base).toAiConfig();
       expect(cfg.validate, throwsA(isA<AiFailure>()));
     }
   });
@@ -296,116 +292,277 @@ void main() {
     expect(await decodeAiReply(Stream.value(json), json: true).join(), '好');
   });
 
-  testWidgets('按账号保存配置，清除后不再接收调用', (tester) async {
+  test('长回复达到展示上限仍需等待模型完成', () async {
+    final gateway = _MemoryBotGateway();
+    final model = _FakeModel();
+    final manager = BotManager(gateway, createRequest: () => model);
+    addTearDown(() async {
+      manager.dispose();
+      await gateway.controller.close();
+    });
+    await manager.loaded;
+    final failure = expectLater(manager.test(_botA), throwsA(isA<AiFailure>()));
+    model.streamController.add('文' * (aiReplyLimit + 1));
+    model.streamController.addError(const AiFailure('断流'));
+    await failure;
+  });
+
+  test('多独立 Bot 按 botPubkey 精准路由、防重复且账号失效后丢弃迟到回复', () async {
+    final gateway = _MemoryBotGateway(<HostedBot>[_botA, _botB]);
+    final createdModels = <_FakeModel>[];
+    final manager = BotManager(
+      gateway,
+      createRequest: () {
+        final m = _FakeModel();
+        createdModels.add(m);
+        return m;
+      },
+    );
+    addTearDown(() async {
+      manager.dispose();
+      await gateway.controller.close();
+    });
+    await manager.loaded;
+
+    // 同一消息重复推送两次只触发一次，且精确命中 botB
+    gateway.controller.add(
+      _botRequest('m1', botPubkey: _botB.pubkeyHex, prompt: '写段代码'),
+    );
+    gateway.controller.add(
+      _botRequest('m1', botPubkey: _botB.pubkeyHex, prompt: '写段代码'),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(createdModels, hasLength(1));
+    expect(createdModels.single.models, <String>['coder']);
+    expect(createdModels.single.prompts, <String>['写段代码']);
+
+    createdModels.single.streamController.add('fn main() {}');
+    await createdModels.single.streamController.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(gateway.replies, hasLength(1));
+    expect(gateway.replies.single.$1.botPubkey, _botB.pubkeyHex);
+    expect(gateway.replies.single.$2, 'fn main() {}');
+    expect(manager.botByPubkey(_botB.pubkeyHex)?.usedToday, 1);
+
+    // 账号切换后丢弃迟到的模型输出
+    gateway.controller.add(_botRequest('m2', botPubkey: _botA.pubkeyHex));
+    await Future<void>.delayed(Duration.zero);
+    expect(createdModels, hasLength(2));
+    gateway.active = false;
+    createdModels.last.streamController.add('不应发送');
+    await createdModels.last.streamController.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(gateway.replies, hasLength(1));
+  });
+
+  testWidgets('多 Bot 列表页与详情页：切换模型服务清空已存 Key 并校验远程凭据', (
+    tester,
+  ) async {
+    final remoteBot = _botA.copyWith(
+      base: 'https://api.openai.com/v1',
+      model: 'old-model',
+      key: 'fixture-credential',
+    );
+    final gateway = _MemoryBotGateway(<HostedBot>[remoteBot]);
+    final manager = BotManager(gateway);
+    addTearDown(() async {
+      manager.dispose();
+      await gateway.controller.close();
+      await tester.binding.setSurfaceSize(null);
+    });
+    await tester.binding.setSurfaceSize(const Size(800, 1500));
+    await manager.loaded;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          botManagerProvider.overrideWithValue(manager),
+          botChatsProvider.overrideWithValue(const <EchoConversation>[]),
+          botAppLockEnabledProvider.overrideWithValue(false),
+        ],
+        child: const MaterialApp(home: BotPage()),
+      ),
+    );
+
+    // 列表页应展示 Bot 名称和 BOT 徽标
+    expect(find.text('小白'), findsOneWidget);
+    expect(find.text('BOT'), findsOneWidget);
+
+    // 点进详情页
+    await tester.tap(find.text('小白'));
+    await tester.pumpAndSettle();
+
+    final secret = find.byWidgetPredicate(
+      (w) => w is TextField && w.obscureText,
+    );
+    expect(find.byTooltip('不再使用已存 Key'), findsOneWidget);
+    await tester.enterText(secret, 'new-test-input');
+    await tester.tap(find.text('模型服务商'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(AiProvider.deepseek.label).last);
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<TextField>(secret).controller!.text, isEmpty);
+    expect(find.byTooltip('不再使用已存 Key'), findsNothing);
+    expect(find.text(AiProvider.deepseek.model), findsOneWidget);
+    expect(find.text(AiProvider.deepseek.base), findsOneWidget);
+
+    // 折叠的高级网络设置可展开
+    await tester.tap(find.text('高级网络设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('HTTP 代理（选填）'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('保存 Bot'));
+    await tester.pumpAndSettle();
+    expect(find.text('远程模型需要 API Key'), findsOneWidget);
+    expect(gateway.stored.single.model, 'old-model');
+  });
+
+  testWidgets('EchoBotManagerGateway 端到端桥接创建、保存、回复、删除与保险箱损坏重置', (
+    tester,
+  ) async {
     final client = ChatFixture();
     final ctrl = EchoController(client);
     await ctrl.bootstrap('/tmp/bot-fixture');
     final account = ctrl.identity!.pubkeyHex;
-    Map<String, dynamic>? saved;
-    client.handlers[Cmd.loadAiState] = (_) => saved;
-    client.handlers[Cmd.saveAiState] = (args) {
-      saved = args['data'] as Map<String, dynamic>;
+
+    var corrupt = false;
+    final stored = <Map<String, dynamic>>[];
+    final replies = <Map<String, dynamic>>[];
+    client.handlers[Cmd.listBots] = (_) {
+      if (corrupt) throw StateError('corrupt');
+      return stored;
+    };
+    client.handlers[Cmd.createBot] = (args) {
+      final bot = <String, dynamic>{
+        'pubkey_hex': 'aa' * 32,
+        'npub': 'npub1testbot',
+        'name': args['name'],
+        'bio': args['bio'] ?? '',
+        'role': args['role'] ?? '',
+        'enabled': false,
+        'access_mode': 'owner_only',
+        'allowed_chats': const <String>[],
+        'daily_limit': 200,
+        'per_minute_limit': 12,
+        'used_today': 0,
+        'model_config': args['model_config'] ?? const <String, dynamic>{},
+        'created_at': 1,
+      };
+      stored.add(bot);
+      return bot;
+    };
+    client.handlers[Cmd.saveBot] = (args) {
+      final cfg = args['config'] as Map<String, dynamic>;
+      final idx = stored.indexWhere(
+        (b) => b['pubkey_hex'] == args['bot_pubkey'],
+      );
+      stored[idx] = <String, dynamic>{...stored[idx], ...cfg};
+      return stored[idx];
+    };
+    client.handlers[Cmd.botReply] = (args) {
+      replies.add(args);
+      return <String, dynamic>{'message_id': 'msg:bot:1', 'transport': 'nostr'};
+    };
+    client.handlers[Cmd.deleteBot] = (args) {
+      stored.removeWhere((b) => b['pubkey_hex'] == args['bot_pubkey']);
       return null;
     };
-    final bot = BotSession(EchoBotGateway(ctrl, account));
-    await bot.loaded;
-    expect(bot.config.enabled, isFalse);
-    await bot.save(_config);
-    expect(saved?['name'], '小白');
-    await bot.clear();
-    expect(saved, isEmpty);
-    expect(
-      client.calls
-          .where((call) => call.cmd == Cmd.saveAiState)
-          .map((call) => call.args['account']),
-      [account, account],
-    );
-    expect(bot.config.enabled, isFalse);
-    bot.dispose();
-    ctrl.dispose();
-  });
+    client.handlers[Cmd.resetBots] = (_) {
+      corrupt = false;
+      stored.clear();
+      return null;
+    };
 
-  testWidgets('保险箱损坏时仍可重置，清空前禁止启用', (tester) async {
-    final client = ChatFixture();
-    final ctrl = EchoController(client);
-    await ctrl.bootstrap('/tmp/bot-fixture');
-    client.handlers[Cmd.loadAiState] = (_) => throw StateError('corrupt');
-    client.handlers[Cmd.saveAiState] = (_) => null;
-    final bot = BotSession(EchoBotGateway(ctrl, ctrl.identity!.pubkeyHex));
-    await bot.loaded;
-    expect(bot.ready, isFalse);
-    expect(bot.error, isNotNull);
-    await expectLater(bot.save(_config), throwsA(isA<AiFailure>()));
-    await bot.clear();
-    expect(bot.ready, isTrue);
-    expect(bot.config.enabled, isFalse);
-    expect(bot.error, isNull);
-    expect(
-      client.calls.where((c) => c.cmd == Cmd.saveAiState).single.args['data'],
-      isEmpty,
+    final model = _FakeModel();
+    final manager = BotManager(
+      EchoBotManagerGateway(ctrl, account),
+      createRequest: () => model,
     );
-    bot.dispose();
-    ctrl.dispose();
-  });
+    await manager.loaded;
 
-  for (final action in ['reply', 'stop', 'switch', 'deny']) {
-    testWidgets('Bot 处理重复新消息 · $action', (tester) async {
-      final client = ChatFixture();
-      client.conversations.add({
-        'id': 'grp:test',
-        'title': 'test',
-        'kind': 'group',
-      });
-      final replies = <String>[];
-      client.handlers[Cmd.loadAiState] = (_) => _config.toJson();
-      client.handlers[Cmd.botMessage] = (args) {
-        if (args['reply'] == null) return action != 'deny';
-        replies.add(args['reply'] as String);
-        return {..._event('reply'), 'outgoing': true, 'body': replies.last};
-      };
-      final ctrl = EchoController(client);
-      await ctrl.bootstrap('/tmp/bot-fixture');
-      final model = _FakeModel();
-      final bot = BotSession(
-        EchoBotGateway(ctrl, ctrl.identity!.pubkeyHex),
-        createRequest: () => model,
-      );
-      await bot.loaded;
-      for (var i = 0; i < 2; i++) {
-        client.events.add({'type': 'new_message', 'message': _event('a')});
-      }
-      await tester.pump(const Duration(milliseconds: 150));
-      final preflight = client.calls
-          .where((c) => c.cmd == Cmd.botMessage)
-          .single;
-      expect(preflight.args, {
-        'conversation_id': 'grp:test',
-        'message_id': 'a',
-        'account': bot.account,
-      });
-      expect(model.prompts, action == 'deny' ? isEmpty : equals(['你好']));
-      if (action == 'switch') ctrl.identity = null;
-      if (action == 'stop') bot.stop();
-      if (!model.closed) {
-        model.streamController.add('回答');
-        unawaited(model.streamController.close());
-      }
-      await tester.pump();
-      final calls = client.calls.where((c) => c.cmd == Cmd.botMessage);
-      expect(calls, hasLength(action == 'reply' ? 2 : 1));
-      if (action == 'reply') {
-        expect(calls.last.args, {...preflight.args, 'reply': replies.single});
-        expect(replies.single, startsWith('【AI 生成 · @小白'));
-        expect(replies.single, endsWith('回答'));
-        expect(
-          ctrl.messagesOf('grp:test').where((m) => m.outgoing),
-          hasLength(1),
-        );
-      } else {
-        expect(replies, isEmpty);
-      }
-      bot.dispose();
-      ctrl.dispose();
+    final created = await manager.createBot(
+      name: '小助手',
+      modelConfig: const <String, dynamic>{
+        'base': 'http://127.0.0.1:11434/v1',
+        'model': 'qwen',
+      },
+    );
+    await manager.saveBot(created.copyWith(enabled: true));
+
+    client.events.add(<String, dynamic>{
+      'type': 'bot_request',
+      'bot_pubkey': created.pubkeyHex,
+      'conversation_id': 'dm:${created.pubkeyHex}',
+      'sender_pubkey': account,
+      'sender_name': '我',
+      'message_id': 'msg:trigger1',
+      'prompt': '你好',
+      'recipients': <String>[account],
+      'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
     });
-  }
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(model.prompts, <String>['你好']);
+    model.streamController.add('你好呀！');
+    await model.streamController.close();
+    await tester.pump();
+
+    expect(replies, hasLength(1));
+    expect(replies.single['bot_pubkey'], created.pubkeyHex);
+    expect(replies.single['reply'], '你好呀！');
+
+    await manager.deleteBot(created.pubkeyHex);
+    expect(manager.bots, isEmpty);
+
+    // 保险箱损坏恢复测试
+    manager.dispose();
+    corrupt = true;
+    final brokenManager = BotManager(EchoBotManagerGateway(ctrl, account));
+    await brokenManager.loaded;
+    expect(brokenManager.ready, isFalse);
+    expect(brokenManager.error, isNotNull);
+    await brokenManager.resetBots();
+    expect(brokenManager.ready, isTrue);
+    expect(brokenManager.error, isNull);
+
+    brokenManager.dispose();
+    ctrl.dispose();
+  });
+
+  testWidgets('独立 Bot 标识徽标在会话行与聊天顶栏正常渲染', (tester) async {
+    const conv = EchoConversation(
+      id: 'dm:bot1',
+      kind: ConversationKind.direct,
+      title: '翻译机器人',
+      peerPubkey: 'aa',
+      lastMessage: '你好',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: <Widget>[
+              TgChatHeader(
+                title: '翻译机器人',
+                subtitle: '机器人',
+                isGroup: false,
+                isBot: true,
+                avatarCorners: 30,
+                currentRoute: RoutePreference.auto,
+              ),
+              ConversationRow(
+                conversation: conv,
+                selected: false,
+                avatarPath: null,
+                avatarCorners: 30,
+                isBot: true,
+                onTap: () {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(find.text('BOT'), findsNWidgets(2));
+  });
 }

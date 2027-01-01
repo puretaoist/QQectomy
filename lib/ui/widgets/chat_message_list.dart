@@ -27,6 +27,7 @@ class ChatMessageList extends StatelessWidget {
     required this.keyForMessage,
     required this.shouldAnimate,
     required this.avatarPathForSender,
+    this.isBotSender,
     required this.onOpenBubbleMenu,
   });
 
@@ -43,6 +44,7 @@ class ChatMessageList extends StatelessWidget {
   final GlobalKey Function(String messageId) keyForMessage;
   final bool Function(EchoMessage message) shouldAnimate;
   final String? Function(String senderId) avatarPathForSender;
+  final bool Function(String senderId)? isBotSender;
   final void Function(BuildContext bubbleCtx, EchoMessage message)
       onOpenBubbleMenu;
 
@@ -132,6 +134,7 @@ class ChatMessageList extends StatelessWidget {
                               message: cur,
                               onLongPress: () => onOpenBubbleMenu(bCtx, cur),
                               showSender: isGroup,
+                              senderIsBot: isBotSender?.call(cur.senderId) ?? false,
                               isFirst: isFirst,
                               isLast: isLast,
                               bubbleRadius: prefs.bubbleRadius,

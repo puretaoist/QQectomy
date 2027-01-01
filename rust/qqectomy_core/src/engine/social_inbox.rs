@@ -230,6 +230,7 @@ pub(super) fn handle_social_control(
             display_name,
             avatar,
             avatar_data_b64,
+            is_bot,
             ts,
             sig_hex,
         } => {
@@ -244,25 +245,31 @@ pub(super) fn handle_social_control(
                 return;
             }
             if let Some(mut c) = st.find_contact_by_pubkey(sender_pk).ok().flatten() {
-                if version <= c.profile_version {
-                    return; // 拒绝旧版本资料回滚
+                let newer_version = version > c.profile_version;
+                if !newer_version && !(is_bot && !c.is_bot) {
+                    return; // 拒绝旧版本资料回滚（但允许补录 Bot 标识）
                 }
-                c.profile_version = version;
-                if !display_name.trim().is_empty() {
-                    c.public_name = display_name.trim().to_string();
+                if is_bot {
+                    c.is_bot = true;
                 }
-                EchoEngine::apply_contact_avatar(
-                    &st,
-                    &mut c,
-                    &avatar,
-                    avatar_data_b64.as_deref(),
-                    now,
-                );
+                if newer_version {
+                    c.profile_version = version;
+                    if !display_name.trim().is_empty() {
+                        c.public_name = display_name.trim().to_string();
+                    }
+                    EchoEngine::apply_contact_avatar(
+                        &st,
+                        &mut c,
+                        &avatar,
+                        avatar_data_b64.as_deref(),
+                        now,
+                    );
+                }
                 c.updated_at = ts.max(now);
                 // upsert_contact 保证永不覆盖用户手改的 local_alias
                 let _ = st.upsert_contact(&c);
                 EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
-                if c.local_alias.is_empty() && !c.public_name.is_empty() {
+                if newer_version && c.local_alias.is_empty() && !c.public_name.is_empty() {
                     if let Some(mut conv) = st.get_conversation(&c.id).ok().flatten() {
                         conv.title = c.public_name.clone();
                         let _ = st.upsert_conversation(&conv);
