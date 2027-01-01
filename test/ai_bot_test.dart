@@ -541,46 +541,51 @@ void main() {
     expect(gateway.stored.single.model, 'old-model');
   });
 
-  testWidgets('远端 Bot 回复等待对应请求的中继结果，不把入队当成功', (tester) async {
+  test('远端 Bot 回复等待对应请求的中继结果，不把入队当成功', () async {
     final client = ChatFixture();
     final ctrl = EchoController(client);
-    await ctrl.bootstrap('/tmp/bot-receipts');
-    final account = ctrl.identity!.pubkeyHex;
-    final gateway = EchoBotManagerGateway(ctrl, account);
-    final request = _botRequest('source');
-    client.handlers[Cmd.botReply] = (args) => {
-      'message_id': args['request_id'],
-      'pending': true,
-    };
-    void receipt(String id, [String? error]) {
-      client.events.add({
-        'type': 'bot_reply_result',
-        'account': account,
-        'bot_pubkey': request.botPubkey,
-        'request_id': id,
-        'error': error,
-      });
-    }
+    try {
+      await ctrl.bootstrap('/tmp/bot-receipts');
+      final account = ctrl.identity!.pubkeyHex;
+      final gateway = EchoBotManagerGateway(ctrl, account);
+      final request = _botRequest('source');
+      client.handlers[Cmd.botReply] = (args) => {
+        'message_id': args['request_id'],
+        'pending': true,
+      };
+      void receipt(String id, [String? error]) {
+        client.events.add({
+          'type': 'bot_reply_result',
+          'account': account,
+          'bot_pubkey': request.botPubkey,
+          'request_id': id,
+          'error': error,
+        });
+      }
 
-    bool? accepted;
-    final pending = gateway
-        .reply(request, 'first', '答复')
-        .then((v) => accepted = v);
-    await tester.pump();
-    receipt('unrelated');
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(accepted, isNull);
-    receipt('first');
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(await pending, isTrue);
-    final failure = expectLater(
-      gateway.reply(request, 'second', '答复'),
-      throwsA(isA<AiFailure>()),
-    );
-    receipt('second', '中继拒收');
-    await tester.pump(const Duration(milliseconds: 500));
-    await failure;
-    ctrl.dispose();
+      bool? accepted;
+      final pending = gateway
+          .reply(request, 'first', '答复')
+          .then((v) => accepted = v);
+      await Future<void>.delayed(Duration.zero);
+      receipt('unrelated');
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(accepted, isNull);
+      receipt('first');
+      expect(
+        await pending.timeout(const Duration(seconds: 2)),
+        isTrue,
+      );
+      final failure = expectLater(
+        gateway.reply(request, 'second', '答复'),
+        throwsA(isA<AiFailure>()),
+      );
+      await Future<void>.delayed(Duration.zero);
+      receipt('second', '中继拒收');
+      await failure.timeout(const Duration(seconds: 2));
+    } finally {
+      ctrl.dispose();
+    }
   });
 
   testWidgets('EchoBotManagerGateway 端到端桥接创建、保存、回复、删除与保险箱损坏重置', (

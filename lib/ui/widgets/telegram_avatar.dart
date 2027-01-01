@@ -31,6 +31,18 @@ class AvatarRepairScope extends InheritedWidget {
   });
   final VoidCallback onRepair;
 
+  static final Map<String, DateTime> _lastRepair = <String, DateTime>{};
+
+  static void requestOnce(String path, VoidCallback onRepair) {
+    final now = DateTime.now();
+    final last = _lastRepair[path];
+    if (last != null && now.difference(last).inSeconds < 20) return;
+    _lastRepair[path] = now;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      onRepair();
+    });
+  }
+
   @override
   bool updateShouldNotify(AvatarRepairScope oldWidget) => false;
 }
@@ -102,9 +114,7 @@ class TelegramAvatar extends StatelessWidget {
               .getInheritedWidgetOfExactType<AvatarRepairScope>()
               ?.onRepair;
           if (repair != null) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (ctx.mounted) repair();
-            });
+            AvatarRepairScope.requestOnce(path, repair);
           }
           return box;
         },
