@@ -347,6 +347,14 @@ impl HostedBotsState {
             .or_insert(0) += 1;
     }
 
+    fn mark_triggered(&mut self, key: (String, String)) -> bool {
+        insert_bounded(&mut self.triggered_ids, &mut self.triggered_order, key)
+    }
+
+    fn mark_replied(&mut self, key: (String, String)) -> bool {
+        insert_bounded(&mut self.replied_ids, &mut self.replied_order, key)
+    }
+
     fn allow_social_reply(&mut self, bot_pubkey: &str, sender_pk: &str, now: i64) -> bool {
         let cutoff = now.saturating_sub(BOT_SOCIAL_COOLDOWN_SECS);
         if self.social_reply_cooldown.len() >= BOT_RATE_KEYS_CAP {
@@ -636,9 +644,7 @@ pub(super) fn try_handle_bot_wrap(
             return true;
         }
         let key = (bot_record.pubkey_hex.clone(), message_id.clone());
-        if state.replied_ids.contains(&key)
-            || !insert_bounded(&mut state.triggered_ids, &mut state.triggered_order, key)
-        {
+        if state.replied_ids.contains(&key) || !state.mark_triggered(key) {
             return true;
         }
         state.record_minute_hit(&bot_record.pubkey_hex, &dec.sender_pubkey, now);
@@ -1359,11 +1365,7 @@ impl EchoEngine {
                     let mut state = self.hosted_bots.guard();
                     let quota_ok = state.check_quota(&bot, &owner_pk, now).is_ok();
                     let accepted = quota_ok
-                        && insert_bounded(
-                            &mut state.triggered_ids,
-                            &mut state.triggered_order,
-                            (bot.pubkey_hex.clone(), msg_id.clone()),
-                        );
+                        && state.mark_triggered((bot.pubkey_hex.clone(), msg_id.clone()));
                     if accepted {
                         state.record_minute_hit(&bot.pubkey_hex, &owner_pk, now);
                     }
@@ -1456,11 +1458,7 @@ impl EchoEngine {
             let should_emit = {
                 let mut state = self.hosted_bots.guard();
                 let accepted = state.check_quota(&bot, &owner_pk, now).is_ok()
-                    && insert_bounded(
-                        &mut state.triggered_ids,
-                        &mut state.triggered_order,
-                        (bot.pubkey_hex.clone(), msg_id.to_owned()),
-                    );
+                    && state.mark_triggered((bot.pubkey_hex.clone(), msg_id.to_owned()));
                 if accepted {
                     state.record_minute_hit(&bot.pubkey_hex, &owner_pk, now);
                 }
@@ -1578,7 +1576,7 @@ impl EchoEngine {
         {
             let mut state = self.hosted_bots.guard();
             let dedup_key = (bot_pubkey.clone(), message_id.clone());
-            if !insert_bounded(&mut state.replied_ids, &mut state.replied_order, dedup_key) {
+            if !state.mark_replied(dedup_key) {
                 return Err("该触发消息已回复，禁止重复发送".into());
             }
             state.record_daily_usage(&bot_pubkey, now);

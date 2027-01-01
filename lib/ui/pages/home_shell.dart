@@ -367,7 +367,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
                     ],
                   ),
                 ),
-                Container(width: 1, color: TelegramColors.divider),
+                const VerticalDivider(),
                 Expanded(
                   child: activeConversationId == null
                       ? _WideChatPlaceholder(

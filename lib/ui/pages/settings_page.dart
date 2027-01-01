@@ -132,7 +132,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           iconGradient: TgIconGradients.purple,
           title: '聊天外观与壁纸',
           subtitle:
-              '${UiPrefs.accentLabel(prefs.accentId)} · ${UiPrefs.wallpaperLabel(prefs.wallpaperId)}',
+              '${UiPrefs.themeLabel(prefs.themeId)} · ${prefs.hasCustomWallpaper ? "本地图片" : UiPrefs.wallpaperLabel(prefs.wallpaperId)}',
           trailing: _chevron(),
           onTap: () => _push(const AppearanceSettingsPage()),
         ),
@@ -248,8 +248,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ],
           ),
-          if (!prefs.disableDividers)
-            Container(height: 0.7, color: TelegramColors.divider),
+          if (!prefs.disableDividers) const Divider(),
           Expanded(
             child: !hasAny
                 ? Center(

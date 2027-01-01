@@ -7,11 +7,13 @@ import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/ffi/cmd.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
+import 'package:qqectomy/ui/pages/appearance_settings_page.dart';
 import 'package:qqectomy/ui/pages/chat_pane.dart';
 import 'package:qqectomy/ui/pages/contacts_page.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
 import 'package:qqectomy/ui/pages/my_profile_page.dart';
 import 'package:qqectomy/ui/pages/settings_page.dart';
+import 'package:qqectomy/ui/prefs/ui_prefs.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/chat_search_bar.dart';
 import 'package:qqectomy/ui/widgets/conversation_row.dart';
@@ -637,5 +639,62 @@ void main() {
     await tester.tap(find.text('Alice'));
     await tester.pumpAndSettle();
     expect(openedId, 'dm:$alicePk');
+  });
+
+  testWidgets('外观与主题页支持 8 套主题卡片切换、暗纹样式切换与旧配置兼容反序列化',
+      (WidgetTester tester) async {
+    // 1. 旧版 ui_prefs.json 向后兼容 + 新字段完整往返
+    final legacy = UiPrefs.fromJson(<String, dynamic>{
+      'dark': false,
+      'accentId': 'violet',
+      'wallpaperId': 'dusk',
+    });
+    expect(legacy.themeId, 'day_night');
+    expect(legacy.bubbleGradient, isTrue);
+    expect(legacy.wallpaperPattern, 'doodle');
+    expect(legacy.dark, isFalse);
+
+    final full = legacy.copyWith(
+      themeId: 'amoled',
+      wallpaperPattern: 'stars',
+      wallpaperPatternOpacity: 0.7,
+      wallpaperBlur: 6.0,
+    );
+    final roundtrip = UiPrefs.fromJson(full.toJson());
+    expect(roundtrip.themeId, 'amoled');
+    expect(roundtrip.wallpaperPattern, 'stars');
+    expect(roundtrip.wallpaperPatternOpacity, 0.7);
+    expect(roundtrip.wallpaperBlur, 6.0);
+
+    // 2. 主题页实时预览、切换「极夜纯黑」与「星空」暗纹
+    final container = ProviderContainer();
+    addTearDown(() async {
+      container.dispose();
+      await tester.binding.setSurfaceSize(null);
+    });
+    await tester.binding.setSurfaceSize(const Size(800, 1400));
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: buildTelegramTheme(palette: TelegramPalette.dark),
+          home: const AppearanceSettingsPage(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('精选主题'), findsOneWidget);
+    expect(find.text('极夜纯黑'), findsOneWidget);
+    await tester.tap(find.text('极夜纯黑'));
+    await tester.pumpAndSettle();
+    expect(container.read(uiPrefsProvider).themeId, 'amoled');
+    expect(container.read(uiPrefsProvider).wallpaperId, 'midnight');
+    expect(TelegramColors.bgApp, const Color(0xFF000000));
+
+    await tester.tap(find.text('星空'));
+    await tester.pumpAndSettle();
+    expect(container.read(uiPrefsProvider).wallpaperPattern, 'stars');
   });
 }

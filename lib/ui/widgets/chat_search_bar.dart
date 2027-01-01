@@ -257,11 +257,7 @@ class TgChatSearchResultList extends StatelessWidget {
       child: ListView.separated(
         padding: EdgeInsets.only(top: topPadding, bottom: bottomPadding),
         itemCount: hits.length,
-        separatorBuilder: (_, _) => Container(
-          height: 0.6,
-          margin: const EdgeInsets.only(left: 72),
-          color: TelegramColors.divider,
-        ),
+        separatorBuilder: (_, _) => const Divider(indent: 70, endIndent: 16),
         itemBuilder: (ctx, i) {
           final m = hits[i];
           final preview = m.body.isNotEmpty

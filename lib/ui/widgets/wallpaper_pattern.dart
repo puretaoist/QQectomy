@@ -1,5 +1,4 @@
-/// Telegram 风格稀疏低对比壁纸涂鸦暗纹（纯矢量，零图片体积）。
-/// 存在感刻意压低，只为了给毛玻璃提供可被虚化的细节纹理。
+/// Telegram 风格低对比矢量壁纸暗纹（支持经典涂鸦 / 星空微尘 / 几何极简 / 纯净无纹，零图片体积）。
 library;
 
 import 'dart:math' as math;
@@ -7,40 +6,138 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 class WallpaperPatternPainter extends CustomPainter {
-  const WallpaperPatternPainter({this.color = const Color(0x0BFFFFFF)});
+  const WallpaperPatternPainter({
+    this.color = const Color(0x0BFFFFFF),
+    this.pattern = 'doodle',
+  });
 
-  static const double _spacing = 108;
+  static const double _doodleSpacing = 108;
+  static const double _starsSpacing = 76;
+  static const double _geoSpacing = 88;
+
   final Color color;
+  final String pattern;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
+    if (size.isEmpty || pattern == 'none' || color.a <= 0.001) return;
     final stroke = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
+      ..strokeWidth = 1.5
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
     final fill = Paint()
-      ..color = stroke.color
+      ..color = color
       ..style = PaintingStyle.fill;
 
-    final cols = (size.width / _spacing).ceil() + 1;
-    final rows = (size.height / _spacing).ceil() + 1;
+    switch (pattern) {
+      case 'stars':
+        _paintStars(canvas, size, stroke, fill);
+      case 'geometry':
+        _paintGeometry(canvas, size, stroke);
+      default:
+        _paintDoodle(canvas, size, stroke, fill);
+    }
+  }
+
+  void _paintDoodle(Canvas canvas, Size size, Paint stroke, Paint fill) {
+    final cols = (size.width / _doodleSpacing).ceil() + 1;
+    final rows = (size.height / _doodleSpacing).ceil() + 1;
     for (var r = 0; r < rows; r++) {
       for (var c = 0; c < cols; c++) {
-        final cx = c * _spacing + (r.isOdd ? _spacing * 0.5 : 0.0) + 30;
-        final cy = r * _spacing + 36;
+        final cx =
+            c * _doodleSpacing + (r.isOdd ? _doodleSpacing * 0.5 : 0.0) + 30;
+        final cy = r * _doodleSpacing + 36;
         canvas.save();
         canvas.translate(cx, cy);
         canvas.rotate(((r * 5 + c * 7) % 5 - 2) * 0.09);
-        _draw(canvas, (r * 3 + c * 5) % 6, stroke, fill);
+        _drawDoodleGlyph(canvas, (r * 3 + c * 5) % 6, stroke, fill);
         canvas.restore();
       }
     }
   }
 
-  void _draw(Canvas canvas, int kind, Paint stroke, Paint fill) {
+  void _paintStars(Canvas canvas, Size size, Paint stroke, Paint fill) {
+    final cols = (size.width / _starsSpacing).ceil() + 1;
+    final rows = (size.height / _starsSpacing).ceil() + 1;
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        final hash = (r * 31 + c * 17) & 0xFF;
+        final dx = ((hash % 19) - 9) * 1.4;
+        final dy = (((hash >> 3) % 19) - 9) * 1.4;
+        final cx = c * _starsSpacing + (r.isOdd ? 34.0 : 12.0) + dx;
+        final cy = r * _starsSpacing + 22.0 + dy;
+        switch (hash % 5) {
+          case 0: // 四角星芒
+            const rad = 7.5;
+            final p = Path()
+              ..moveTo(cx, cy - rad)
+              ..quadraticBezierTo(cx, cy, cx + rad, cy)
+              ..quadraticBezierTo(cx, cy, cx, cy + rad)
+              ..quadraticBezierTo(cx, cy, cx - rad, cy)
+              ..quadraticBezierTo(cx, cy, cx, cy - rad)
+              ..close();
+            canvas.drawPath(p, fill);
+          case 1: // 小圆星点
+            canvas.drawCircle(Offset(cx, cy), 2.1, fill);
+          case 2: // 微十字星
+            canvas.drawLine(Offset(cx - 4.5, cy), Offset(cx + 4.5, cy), stroke);
+            canvas.drawLine(Offset(cx, cy - 4.5), Offset(cx, cy + 4.5), stroke);
+          case 3: // 细环星轨
+            canvas.drawCircle(Offset(cx, cy), 4.2, stroke);
+          default: // 双微尘
+            canvas.drawCircle(Offset(cx, cy), 1.4, fill);
+            canvas.drawCircle(Offset(cx + 12, cy - 8), 1.1, fill);
+        }
+      }
+    }
+  }
+
+  void _paintGeometry(Canvas canvas, Size size, Paint stroke) {
+    final cols = (size.width / _geoSpacing).ceil() + 1;
+    final rows = (size.height / _geoSpacing).ceil() + 1;
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        final cx = c * _geoSpacing + (r.isOdd ? _geoSpacing * 0.5 : 0.0) + 24;
+        final cy = r * _geoSpacing + 28;
+        canvas.save();
+        canvas.translate(cx, cy);
+        canvas.rotate(((r + c * 2) % 4) * (math.pi / 12));
+        switch ((r * 3 + c) % 4) {
+          case 0: // 菱形
+            final p = Path()
+              ..moveTo(0, -11)
+              ..lineTo(11, 0)
+              ..lineTo(0, 11)
+              ..lineTo(-11, 0)
+              ..close();
+            canvas.drawPath(p, stroke);
+          case 1: // 同心弧
+            canvas.drawCircle(Offset.zero, 9.5, stroke);
+            canvas.drawCircle(Offset.zero, 3.5, stroke);
+          case 2: // 圆角胶囊
+            canvas.drawRRect(
+              RRect.fromRectAndRadius(
+                const Rect.fromLTWH(-12, -5, 24, 10),
+                const Radius.circular(5),
+              ),
+              stroke,
+            );
+          default: // 三角
+            final p = Path()
+              ..moveTo(0, -10)
+              ..lineTo(10, 8)
+              ..lineTo(-10, 8)
+              ..close();
+            canvas.drawPath(p, stroke);
+        }
+        canvas.restore();
+      }
+    }
+  }
+
+  void _drawDoodleGlyph(Canvas canvas, int kind, Paint stroke, Paint fill) {
     switch (kind) {
       case 0: // 纸飞机
         final p = Path()
@@ -95,21 +192,15 @@ class WallpaperPatternPainter extends CustomPainter {
         );
         canvas.drawCircle(const Offset(9, -9), 1.3, fill);
       default: // 音符
-        canvas.drawOval(
-          const Rect.fromLTWH(-9, 4, 10, 7),
-          stroke,
-        );
+        canvas.drawOval(const Rect.fromLTWH(-9, 4, 10, 7), stroke);
         canvas.drawLine(const Offset(0, 7), const Offset(0, -12), stroke);
         canvas.drawLine(const Offset(0, -12), const Offset(9, -8), stroke);
         canvas.drawLine(const Offset(9, -8), const Offset(9, 3), stroke);
-        canvas.drawOval(
-          const Rect.fromLTWH(0, 1, 10, 7),
-          stroke,
-        );
+        canvas.drawOval(const Rect.fromLTWH(0, 1, 10, 7), stroke);
     }
   }
 
   @override
   bool shouldRepaint(WallpaperPatternPainter oldDelegate) =>
-      oldDelegate.color != color;
+      oldDelegate.color != color || oldDelegate.pattern != pattern;
 }

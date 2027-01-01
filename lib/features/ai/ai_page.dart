@@ -219,7 +219,7 @@ class BotPage extends ConsumerWidget {
                     ),
                 ],
               ),
-              Container(height: 0.7, color: TelegramColors.divider),
+              const Divider(),
               Expanded(
                 child: bots.isEmpty
                     ? _CenteredMessage(
@@ -445,7 +445,7 @@ class _BotStateScaffold extends StatelessWidget {
               title: '我的 Bot',
               onBack: () => Navigator.of(context).pop(),
             ),
-            Container(height: 0.7, color: TelegramColors.divider),
+            const Divider(),
             Expanded(child: child),
           ],
         ),
@@ -1084,7 +1084,7 @@ class _BotDetailPageState extends ConsumerState<BotDetailPage> {
                     ),
                 ],
               ),
-              Container(height: 0.7, color: TelegramColors.divider),
+              const Divider(),
               Expanded(
                 child: Center(
                   child: ConstrainedBox(
@@ -1918,7 +1918,7 @@ class _ProviderPickerSheet extends StatelessWidget {
               ],
             ),
           ),
-          Divider(height: 1, color: TelegramColors.divider),
+          const Divider(),
           Flexible(
             child: ListView(
               shrinkWrap: true,

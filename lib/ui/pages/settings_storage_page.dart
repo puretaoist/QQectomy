@@ -48,7 +48,7 @@ class _SettingsStoragePageState extends ConsumerState<SettingsStoragePage> {
             title: '数据与存储',
             onBack: () => Navigator.of(context).pop(),
           ),
-          Container(height: 0.7, color: TelegramColors.divider),
+          const Divider(),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.only(top: 10, bottom: 32),
@@ -105,7 +105,7 @@ class _SettingsStoragePageState extends ConsumerState<SettingsStoragePage> {
                 ),
                 const TelegramSectionHeader(text: '媒体缓存上限'),
                 TelegramTileGroup(
-                  dividerIndent: 20,
+                  dividerIndent: 16,
                   children: <Widget>[
                     for (final mb in <int>[32, 64, 128, 256])
                       ListTile(

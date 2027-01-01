@@ -1,4 +1,4 @@
-/// L4 界面偏好持久化（暗/亮模式、强调色、聊天壁纸、字号倍率、气泡圆角、头像圆角）。
+/// L4 界面偏好持久化（主题预设、暗/亮模式、强调色、气泡渐变、壁纸/暗纹/本地图、字号与圆角）。
 library;
 
 import 'dart:convert';
@@ -11,9 +11,15 @@ import '../theme/theme_accent.dart';
 
 class UiPrefs {
   const UiPrefs({
+    this.themeId = 'day_night',
     this.dark = true,
     this.accentId = 'default',
+    this.bubbleGradient = true,
     this.wallpaperId = 'plain',
+    this.wallpaperPattern = 'doodle',
+    this.wallpaperPatternOpacity = 0.45,
+    this.customWallpaperPath = '',
+    this.wallpaperBlur = 0.0,
     this.fontScale = 1.0,
     this.bubbleRadius = 16.0,
     this.avatarCorners = 30.0,
@@ -21,9 +27,15 @@ class UiPrefs {
     this.timeWithSeconds = false,
   });
 
+  final String themeId;
   final bool dark;
   final String accentId;
+  final bool bubbleGradient;
   final String wallpaperId;
+  final String wallpaperPattern;
+  final double wallpaperPatternOpacity;
+  final String customWallpaperPath;
+  final double wallpaperBlur;
   final double fontScale;
   final double bubbleRadius;
   final double avatarCorners;
@@ -34,42 +46,75 @@ class UiPrefs {
   static const double bubbleRadiusMax = 20;
   static const double avatarCornersMin = 0;
   static const double avatarCornersMax = 30;
+  static const double wallpaperBlurMax = 16.0;
+
+  bool get hasCustomWallpaper => customWallpaperPath.trim().isNotEmpty;
+
+  static String themeLabel(String id) => themePresetOf(id).name;
 
   static String accentLabel(String id) => switch (id) {
     'default' => '跟随主题',
-    'violet' => '星云紫',
     'blue' => '电报蓝',
-    'cyan' => '青碧',
-    'green' => '翠绿',
-    'orange' => '暖橙',
-    'pink' => '樱粉',
+    'indigo' => '深靛蓝',
+    'violet' => '星云紫',
+    'orchid' => '兰花紫',
+    'pink' => '樱花粉',
     'red' => '绯红',
+    'orange' => '晚霞橙',
+    'amber' => '琥珀金',
+    'green' => '翠玉绿',
+    'cyan' => '极光青',
     'gray' => '石墨灰',
     _ => '跟随主题',
   };
 
   static String wallpaperLabel(String id) => switch (id) {
-    'plain' => '默认渐变',
-    'dusk' => '暮色紫',
-    'forest' => '深林绿',
-    'ocean' => '深海蓝',
-    'sunset' => '晚霞暖',
-    _ => '默认渐变',
+    'plain' => '蔚蓝星河',
+    'forest' => '经典翠林',
+    'dusk' => '暮色星云',
+    'ocean' => '极光深海',
+    'sunset' => '落日余晖',
+    'blossom' => '樱花微醺',
+    'midnight' => '极夜黑曜',
+    'mint' => '莫兰迪绿',
+    'sand' => '暖沙米白',
+    _ => '蔚蓝星河',
+  };
+
+  static String patternLabel(String id) => switch (id) {
+    'doodle' => '经典涂鸦',
+    'stars' => '星空微尘',
+    'geometry' => '几何极简',
+    'none' => '纯净无纹',
+    _ => '经典涂鸦',
   };
 
   UiPrefs copyWith({
+    String? themeId,
     bool? dark,
     String? accentId,
+    bool? bubbleGradient,
     String? wallpaperId,
+    String? wallpaperPattern,
+    double? wallpaperPatternOpacity,
+    String? customWallpaperPath,
+    double? wallpaperBlur,
     double? fontScale,
     double? bubbleRadius,
     double? avatarCorners,
     bool? disableDividers,
     bool? timeWithSeconds,
   }) => UiPrefs(
+    themeId: themeId ?? this.themeId,
     dark: dark ?? this.dark,
     accentId: accentId ?? this.accentId,
+    bubbleGradient: bubbleGradient ?? this.bubbleGradient,
     wallpaperId: wallpaperId ?? this.wallpaperId,
+    wallpaperPattern: wallpaperPattern ?? this.wallpaperPattern,
+    wallpaperPatternOpacity:
+        wallpaperPatternOpacity ?? this.wallpaperPatternOpacity,
+    customWallpaperPath: customWallpaperPath ?? this.customWallpaperPath,
+    wallpaperBlur: wallpaperBlur ?? this.wallpaperBlur,
     fontScale: fontScale ?? this.fontScale,
     bubbleRadius: bubbleRadius ?? this.bubbleRadius,
     avatarCorners: avatarCorners ?? this.avatarCorners,
@@ -78,9 +123,15 @@ class UiPrefs {
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+    'themeId': themeId,
     'dark': dark,
     'accentId': accentId,
+    'bubbleGradient': bubbleGradient,
     'wallpaperId': wallpaperId,
+    'wallpaperPattern': wallpaperPattern,
+    'wallpaperPatternOpacity': wallpaperPatternOpacity,
+    'customWallpaperPath': customWallpaperPath,
+    'wallpaperBlur': wallpaperBlur,
     'fontScale': fontScale,
     'bubbleRadius': bubbleRadius,
     'avatarCorners': avatarCorners,
@@ -89,10 +140,24 @@ class UiPrefs {
   };
 
   factory UiPrefs.fromJson(Map<String, dynamic> j) => UiPrefs(
+    themeId: j['themeId'] is String ? j['themeId'] as String : 'day_night',
     dark: j['dark'] is bool ? j['dark'] as bool : true,
     accentId: j['accentId'] is String ? j['accentId'] as String : 'default',
+    bubbleGradient:
+        j['bubbleGradient'] is bool ? j['bubbleGradient'] as bool : true,
     wallpaperId:
         j['wallpaperId'] is String ? j['wallpaperId'] as String : 'plain',
+    wallpaperPattern:
+        j['wallpaperPattern'] is String ? j['wallpaperPattern'] as String : 'doodle',
+    wallpaperPatternOpacity: (j['wallpaperPatternOpacity'] is num)
+        ? (j['wallpaperPatternOpacity'] as num).toDouble().clamp(0.0, 1.0)
+        : 0.45,
+    customWallpaperPath: j['customWallpaperPath'] is String
+        ? j['customWallpaperPath'] as String
+        : '',
+    wallpaperBlur: (j['wallpaperBlur'] is num)
+        ? (j['wallpaperBlur'] as num).toDouble().clamp(0.0, wallpaperBlurMax)
+        : 0.0,
     fontScale: (j['fontScale'] is num)
         ? (j['fontScale'] as num).toDouble().clamp(0.85, 1.35)
         : 1.0,
@@ -131,7 +196,6 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
       }
       state = const UiPrefs();
     } catch (_) {
-      // 文件损坏回退默认，不阻断启动
       state = const UiPrefs();
     }
   }
@@ -143,6 +207,19 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
       f.parent.createSync(recursive: true);
       f.writeAsStringSync(jsonEncode(state.toJson()));
     } catch (_) {}
+  }
+
+  /// 一键套用整套 Telegram 主题预设（同步强调色、推荐壁纸，极夜纯黑自动切入暗色）。
+  void applyThemePreset(String themeId) {
+    final preset = themePresetOf(themeId);
+    state = state.copyWith(
+      themeId: preset.id,
+      accentId: 'default',
+      wallpaperId: preset.defaultWallpaperId,
+      customWallpaperPath: '',
+      dark: preset.preferDark ? true : state.dark,
+    );
+    _persist();
   }
 
   void setDark(bool v) {
@@ -157,8 +234,35 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
     _persist();
   }
 
+  void setBubbleGradient(bool v) {
+    state = state.copyWith(bubbleGradient: v);
+    _persist();
+  }
+
   void setWallpaper(String id) {
-    state = state.copyWith(wallpaperId: id);
+    state = state.copyWith(wallpaperId: id, customWallpaperPath: '');
+    _persist();
+  }
+
+  void setWallpaperPattern(String pattern) {
+    state = state.copyWith(wallpaperPattern: pattern);
+    _persist();
+  }
+
+  void setWallpaperPatternOpacity(double v) {
+    state = state.copyWith(wallpaperPatternOpacity: v.clamp(0.0, 1.0));
+    _persist();
+  }
+
+  void setCustomWallpaperPath(String path) {
+    state = state.copyWith(customWallpaperPath: path.trim());
+    _persist();
+  }
+
+  void setWallpaperBlur(double v) {
+    state = state.copyWith(
+      wallpaperBlur: v.clamp(0.0, UiPrefs.wallpaperBlurMax),
+    );
     _persist();
   }
 
@@ -193,6 +297,11 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
     state = state.copyWith(timeWithSeconds: v);
     _persist();
   }
+
+  void resetDefaults() {
+    state = const UiPrefs();
+    _persist();
+  }
 }
 
 final uiPrefsProvider = NotifierProvider<UiPrefsNotifier, UiPrefs>(
@@ -202,10 +311,12 @@ final uiPrefsProvider = NotifierProvider<UiPrefsNotifier, UiPrefs>(
 /// 根据当前 [UiPrefs] 刷新全局 [TelegramColors] 调色板并返回。
 TelegramPalette applyThemePalette(WidgetRef ref) {
   final prefs = ref.watch(uiPrefsProvider);
-  final accent = accentColorOrNull(prefs.accentId);
-  final palette = accent == null
-      ? (prefs.dark ? TelegramPalette.dark : TelegramPalette.light)
-      : paletteWithAccent(dark: prefs.dark, accent: accent);
+  final palette = resolveThemePalette(
+    themeId: prefs.themeId,
+    dark: prefs.dark,
+    accentOverride: accentColorOrNull(prefs.accentId),
+    accentEndOverride: accentSecondaryOrNull(prefs.accentId),
+  );
   TelegramColors.use(palette);
   return palette;
 }

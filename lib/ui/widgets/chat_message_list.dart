@@ -51,6 +51,10 @@ class ChatMessageList extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ChatWallpaperBackground(
         wallpaperId: prefs.wallpaperId,
+        pattern: prefs.wallpaperPattern,
+        patternOpacity: prefs.wallpaperPatternOpacity,
+        customImagePath: prefs.customWallpaperPath,
+        blur: prefs.wallpaperBlur,
         child: messages.isEmpty
             ? Center(
                 child: Container(
@@ -140,6 +144,7 @@ class ChatMessageList extends StatelessWidget {
                               bubbleRadius: prefs.bubbleRadius,
                               avatarCorners: prefs.avatarCorners,
                               timeWithSeconds: prefs.timeWithSeconds,
+                              useGradient: prefs.bubbleGradient,
                               avatarPath: avatarPathForSender(cur.senderId),
                               highlightQuery: highlightQuery,
                               highlighted: highlightMessageId == cur.id,

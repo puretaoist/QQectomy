@@ -393,7 +393,7 @@ class MyProfilePage extends ConsumerWidget {
                 const SizedBox(height: 8),
                 const TelegramSectionHeader(text: '当前账号详情'),
                 TelegramTileGroup(
-                  dividerIndent: 20,
+                  dividerIndent: 16,
                   children: <Widget>[
                     TgTextDetailRow(
                       title: id?.displayName ?? '我',

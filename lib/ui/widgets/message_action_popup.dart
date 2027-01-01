@@ -151,7 +151,7 @@ class _MessageActionPopupState extends State<_MessageActionPopup>
                               i < widget.items.length;
                               i++) ...<Widget>[
                             if (i > 0 && widget.items[i].danger)
-                              Divider(height: 1, color: TelegramColors.divider),
+                              const Divider(),
                             InkWell(
                               onTap: () => _close(widget.items[i].onTap),
                               child: SizedBox(

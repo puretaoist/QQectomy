@@ -132,8 +132,7 @@ class ChatsTab extends StatelessWidget {
               ),
             ],
           ),
-          if (!prefs.disableDividers)
-            Container(height: 0.7, color: TelegramColors.divider),
+          if (!prefs.disableDividers) const Divider(),
           Expanded(
             child: RefreshIndicator(
               onRefresh: ctrl.resumeSync,
@@ -179,11 +178,7 @@ class ChatsTab extends StatelessWidget {
                           ),
                           if (!prefs.disableDividers &&
                               i + 1 < filteredConvs.length)
-                            Container(
-                              height: 0.6,
-                              margin: const EdgeInsets.only(left: 76),
-                              color: TelegramColors.divider,
-                            ),
+                            const Divider(indent: 72, endIndent: 16),
                         ],
                         if (q.isNotEmpty && matchedContacts.isNotEmpty) ...<Widget>[
                           Padding(

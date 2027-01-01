@@ -95,7 +95,7 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
       if (activePeers.isNotEmpty) ...<Widget>[
         TelegramSectionHeader(text: '当前已直连好友 (${activePeers.length})'),
         TelegramTileGroup(
-          dividerIndent: 20,
+          dividerIndent: 16,
           children: <Widget>[
             for (final peer in activePeers)
               TgTextDetailRow(
@@ -179,7 +179,7 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
         text: '公共中继 (${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount})',
       ),
       TelegramTileGroup(
-        dividerIndent: 44,
+        dividerIndent: 38,
         children: <Widget>[
           for (final r in ctrl.relays)
             Padding(
@@ -284,7 +284,7 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
               ),
             ],
           ),
-          Container(height: 0.7, color: TelegramColors.divider),
+          const Divider(),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.only(top: 6, bottom: 32),

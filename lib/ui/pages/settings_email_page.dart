@@ -125,7 +125,7 @@ class _SettingsEmailPageState extends ConsumerState<SettingsEmailPage> {
                 ),
             ],
           ),
-          Container(height: 0.7, color: TelegramColors.divider),
+          const Divider(),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.only(top: 10, bottom: 32),

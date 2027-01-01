@@ -298,8 +298,7 @@ class _ContactsPageState extends ConsumerState<ContactsPage> {
                   ),
                 ],
               ),
-              if (!prefs.disableDividers)
-                Container(height: 0.7, color: TelegramColors.divider),
+              if (!prefs.disableDividers) const Divider(),
               Expanded(
                 child: ListView(
                   padding: EdgeInsets.only(

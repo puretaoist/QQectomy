@@ -1,7 +1,7 @@
 name: qqectomy
 description: "QQectomy — Serverless lightweight IM (Flutter + Rust: Nostr primary + Email/QQ Mail fallback)."
 publish_to: 'none'
-version: 1.0.2+29
+version: 1.0.3+30
 
 environment:
   sdk: '^3.14.0'

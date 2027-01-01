@@ -30,6 +30,7 @@ class MessageBubble extends StatelessWidget {
   final double bubbleRadius;
   final double avatarCorners;
   final bool timeWithSeconds;
+  final bool useGradient;
   final String? avatarPath;
   final VoidCallback? onLongPress;
   final String? highlightQuery;
@@ -45,6 +46,7 @@ class MessageBubble extends StatelessWidget {
     this.bubbleRadius = TelegramMetrics.bubbleRadius,
     this.avatarCorners = 30.0,
     this.timeWithSeconds = false,
+    this.useGradient = true,
     this.avatarPath,
     this.onLongPress,
     this.highlightQuery,
@@ -349,6 +351,9 @@ class MessageBubble extends StatelessWidget {
       ),
     );
 
+    final showGradient = outgoing &&
+        useGradient &&
+        TelegramColors.bubbleOut != TelegramColors.bubbleOutEnd;
     final bubble = GestureDetector(
       onLongPress: onLongPress ??
           (message.body.isEmpty
@@ -365,7 +370,7 @@ class MessageBubble extends StatelessWidget {
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: maxW),
         child: Material(
-          color: bg,
+          color: showGradient ? Colors.transparent : bg,
           shape: TgBubbleShape(
             isOut: outgoing,
             isFirst: isFirst,
@@ -374,7 +379,21 @@ class MessageBubble extends StatelessWidget {
             radius: bubbleRadius,
           ),
           clipBehavior: Clip.antiAlias,
-          child: bubbleContent,
+          child: showGradient
+              ? DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: <Color>[
+                        TelegramColors.bubbleOut,
+                        TelegramColors.bubbleOutEnd,
+                      ],
+                    ),
+                  ),
+                  child: bubbleContent,
+                )
+              : bubbleContent,
         ),
       ),
     );

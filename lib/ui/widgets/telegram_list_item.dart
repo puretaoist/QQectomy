@@ -317,6 +317,7 @@ class TelegramTileGroup extends StatelessWidget {
     required this.children,
     this.divided = true,
     this.dividerIndent = 64,
+    this.dividerEndIndent = 16,
     this.inset = 12,
     this.radius = 14,
   });
@@ -324,6 +325,7 @@ class TelegramTileGroup extends StatelessWidget {
   final List<Widget> children;
   final bool divided;
   final double dividerIndent;
+  final double dividerEndIndent;
   final double inset;
   final double radius;
 
@@ -334,10 +336,9 @@ class TelegramTileGroup extends StatelessWidget {
       rows.add(children[i]);
       if (divided && i != children.length - 1) {
         rows.add(
-          Container(
-            height: 1,
-            margin: EdgeInsets.only(left: dividerIndent),
-            color: TelegramColors.divider,
+          Divider(
+            indent: dividerIndent,
+            endIndent: dividerEndIndent,
           ),
         );
       }
