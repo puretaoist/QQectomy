@@ -4,6 +4,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../theme/telegram_theme.dart';
+import 'search_field_box.dart';
 
 class TgActionBar extends StatelessWidget {
   const TgActionBar({
@@ -14,6 +15,13 @@ class TgActionBar extends StatelessWidget {
     this.onBack,
     this.leading,
     this.subtitle,
+    this.searching = false,
+    this.searchController,
+    this.searchFocus,
+    this.searchHint = '搜索',
+    this.onSearchChanged,
+    this.onSearchCleared,
+    this.onExitSearch,
   });
 
   final String title;
@@ -22,6 +30,13 @@ class TgActionBar extends StatelessWidget {
   final VoidCallback? onBack;
   final Widget? leading;
   final String? subtitle;
+  final bool searching;
+  final TextEditingController? searchController;
+  final FocusNode? searchFocus;
+  final String searchHint;
+  final ValueChanged<String>? onSearchChanged;
+  final VoidCallback? onSearchCleared;
+  final VoidCallback? onExitSearch;
 
   static double heightOf(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
@@ -50,7 +65,8 @@ class TgActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final normalBar = Container(
+      key: const ValueKey<String>('tg-action-normal'),
       color: TelegramColors.bgHeader,
       padding: EdgeInsets.only(top: topInset),
       child: SizedBox(
@@ -110,6 +126,44 @@ class TgActionBar extends StatelessWidget {
           ],
         ),
       ),
+    );
+
+    if (searchController == null || searchFocus == null) {
+      return normalBar;
+    }
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 180),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      child: searching
+          ? Container(
+              key: const ValueKey<String>('tg-action-search'),
+              color: TelegramColors.bgHeader,
+              padding: EdgeInsets.fromLTRB(6, topInset + 6, 12, 8),
+              child: Row(
+                children: <Widget>[
+                  IconButton(
+                    tooltip: '返回',
+                    onPressed: onExitSearch,
+                    icon: Icon(
+                      Icons.arrow_back_rounded,
+                      color: TelegramColors.textSecondary,
+                    ),
+                  ),
+                  Expanded(
+                    child: SearchFieldBox(
+                      controller: searchController!,
+                      focusNode: searchFocus!,
+                      hintText: searchHint,
+                      onChanged: onSearchChanged,
+                      onCleared: onSearchCleared,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          : normalBar,
     );
   }
 }

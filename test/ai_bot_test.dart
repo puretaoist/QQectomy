@@ -1,0 +1,263 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:qqectomy/api/echo_controller.dart';
+import 'package:qqectomy/api/echo_models.dart';
+import 'package:qqectomy/features/ai/ai_binding.dart';
+import 'package:qqectomy/features/ai/ai_client.dart';
+import 'package:qqectomy/features/ai/ai_models.dart';
+import 'package:qqectomy/features/ai/ai_session.dart';
+import 'package:qqectomy/ffi/cmd.dart';
+
+import 'chat_fixture.dart';
+
+const _config = AiConfig(
+  name: '小白',
+  model: 'test',
+  base: 'http://127.0.0.1:11434/v1',
+  enabled: true,
+  chats: {'grp:test', 'dm:alice'},
+);
+
+Map<String, dynamic> _event(String id) => {
+  'id': id,
+  'conversation_id': 'grp:test',
+  'sender_id': 'alice',
+  'created_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+  'encrypted': true,
+  'transport': 'nostr',
+  'body': '@小白 你好',
+};
+
+class _MemoryGateway implements BotGateway {
+  final events = StreamController<EchoMessage>();
+  final replies = <String>[];
+  @override
+  String get account => 'owner';
+  @override
+  bool active = true;
+  @override
+  bool requiresProxy = false;
+  @override
+  Stream<EchoMessage> get incoming => events.stream;
+  AiConfig? saved = _config;
+  @override
+  Future<AiConfig?> load() async => saved;
+  @override
+  Future<void> save(AiConfig? config) async {
+    saved = config;
+  }
+
+  @override
+  Future<bool> authorize(EchoMessage source) async => active;
+  @override
+  Future<void> reply(EchoMessage source, String body) async {
+    replies.add(body);
+  }
+}
+
+class _FakeModel implements AiRequest {
+  final prompts = <String>[];
+  final streamController = StreamController<String>();
+  bool closed = false;
+  @override
+  Stream<String> stream(AiConfig config, String prompt) {
+    prompts.add(prompt);
+    return streamController.stream;
+  }
+
+  @override
+  void close() {
+    closed = true;
+    streamController.close();
+  }
+}
+
+void main() {
+  test('Bot 会话可独立运行，账号失效后丢弃迟到的模型结果', () async {
+    final gateway = _MemoryGateway();
+    final model = _FakeModel();
+    final bot = BotSession(gateway, createRequest: () => model);
+    addTearDown(() async {
+      bot.dispose();
+      await gateway.events.close();
+    });
+    await bot.loaded;
+    gateway.events.add(EchoMessage.fromJson(_event('isolated')));
+    await Future<void>.delayed(Duration.zero);
+    expect(model.prompts, ['你好']);
+    gateway.active = false;
+    model.streamController.add('不应发送');
+    await model.streamController.close();
+    await Future<void>.delayed(Duration.zero);
+    expect(gateway.replies, isEmpty);
+  });
+
+  test('仅响应授权会话的近期点名，不给模型传递整段聊天或发件人', () {
+    final msg = _event('a');
+    String? question(Map<String, dynamic> patch) => _config.question(
+      EchoMessage.fromJson({...msg, ...patch}),
+      'me',
+      msg['created_at'] as int,
+    );
+    expect(question({}), '你好');
+    expect(question({'conversation_id': 'dm:alice'}), '你好');
+    for (final change in <Map<String, dynamic>>[
+      {'body': '请问 @小白 你好'},
+      {'body': '@小白白 你好'},
+      {'body': '@小白'},
+      {'body': '【AI 生成 · @小白】\n@小白 你好'},
+      {'outgoing': true},
+      {'sender_id': 'me'},
+      {'encrypted': false},
+      {'conversation_id': 'dm:other'},
+      {'created_at': 1},
+      {'attachment_name': 'pic.png'},
+      {'transport': 'email'},
+    ]) {
+      expect(question(change), isNull);
+    }
+  });
+
+  test('仅回环地址可用 HTTP 或无 Key，禁止 URL 内嵌凭据', () {
+    _config.validate();
+    expect(_config.endpoint.path, '/v1/chat/completions');
+    for (final base in [
+      'https://example.org',
+      'http://example.org',
+      'http://localhost.example.org',
+      'http://user@localhost',
+      'http://localhost?key=x',
+    ]) {
+      final cfg = AiConfig.fromJson({..._config.toJson(), 'base': base});
+      expect(cfg.validate, throwsA(isA<AiFailure>()));
+    }
+  });
+
+  test('SSE 可跨 UTF-8 边界，断流不发残缺回答，支持普通 JSON', () async {
+    const event = 'data: {"choices":[{"delta":{"content":"你好"}}]}\r\n\r\n';
+    final bytes = utf8.encode('$event\ndata: [DONE]\n');
+    final stream = Stream<List<int>>.fromIterable(bytes.map((b) => [b]));
+    expect(await decodeAiReply(stream).join(), '你好');
+    await expectLater(
+      decodeAiReply(Stream.value(utf8.encode(event))).join(),
+      throwsA(isA<AiFailure>()),
+    );
+    final json = utf8.encode('{"choices":[{"message":{"content":"好"}}]}');
+    expect(await decodeAiReply(Stream.value(json), json: true).join(), '好');
+  });
+
+  testWidgets('按账号保存配置，清除后不再接收调用', (tester) async {
+    final client = ChatFixture();
+    final ctrl = EchoController(client);
+    await ctrl.bootstrap('/tmp/bot-fixture');
+    final account = ctrl.identity!.pubkeyHex;
+    Map<String, dynamic>? saved;
+    client.handlers[Cmd.loadAiState] = (_) => saved;
+    client.handlers[Cmd.saveAiState] = (args) {
+      saved = args['data'] as Map<String, dynamic>;
+      return null;
+    };
+    final bot = BotSession(EchoBotGateway(ctrl, account));
+    await bot.loaded;
+    expect(bot.config.enabled, isFalse);
+    await bot.save(_config);
+    expect(saved?['name'], '小白');
+    await bot.clear();
+    expect(saved, isEmpty);
+    expect(
+      client.calls
+          .where((call) => call.cmd == Cmd.saveAiState)
+          .map((call) => call.args['account']),
+      [account, account],
+    );
+    expect(bot.config.enabled, isFalse);
+    bot.dispose();
+    ctrl.dispose();
+  });
+
+  testWidgets('保险箱损坏时仍可重置，清空前禁止启用', (tester) async {
+    final client = ChatFixture();
+    final ctrl = EchoController(client);
+    await ctrl.bootstrap('/tmp/bot-fixture');
+    client.handlers[Cmd.loadAiState] = (_) => throw StateError('corrupt');
+    client.handlers[Cmd.saveAiState] = (_) => null;
+    final bot = BotSession(EchoBotGateway(ctrl, ctrl.identity!.pubkeyHex));
+    await bot.loaded;
+    expect(bot.ready, isFalse);
+    expect(bot.error, isNotNull);
+    await expectLater(bot.save(_config), throwsA(isA<AiFailure>()));
+    await bot.clear();
+    expect(bot.ready, isTrue);
+    expect(bot.config.enabled, isFalse);
+    expect(bot.error, isNull);
+    expect(
+      client.calls.where((c) => c.cmd == Cmd.saveAiState).single.args['data'],
+      isEmpty,
+    );
+    bot.dispose();
+    ctrl.dispose();
+  });
+
+  for (final action in ['reply', 'stop', 'switch', 'deny']) {
+    testWidgets('Bot 处理重复新消息 · $action', (tester) async {
+      final client = ChatFixture();
+      client.conversations.add({
+        'id': 'grp:test',
+        'title': 'test',
+        'kind': 'group',
+      });
+      final replies = <String>[];
+      client.handlers[Cmd.loadAiState] = (_) => _config.toJson();
+      client.handlers[Cmd.botMessage] = (args) {
+        if (args['reply'] == null) return action != 'deny';
+        replies.add(args['reply'] as String);
+        return {..._event('reply'), 'outgoing': true, 'body': replies.last};
+      };
+      final ctrl = EchoController(client);
+      await ctrl.bootstrap('/tmp/bot-fixture');
+      final model = _FakeModel();
+      final bot = BotSession(
+        EchoBotGateway(ctrl, ctrl.identity!.pubkeyHex),
+        createRequest: () => model,
+      );
+      await bot.loaded;
+      for (var i = 0; i < 2; i++) {
+        client.events.add({'type': 'new_message', 'message': _event('a')});
+      }
+      await tester.pump(const Duration(milliseconds: 150));
+      final preflight = client.calls
+          .where((c) => c.cmd == Cmd.botMessage)
+          .single;
+      expect(preflight.args, {
+        'conversation_id': 'grp:test',
+        'message_id': 'a',
+        'account': bot.account,
+      });
+      expect(model.prompts, action == 'deny' ? isEmpty : equals(['你好']));
+      if (action == 'switch') ctrl.identity = null;
+      if (action == 'stop') bot.stop();
+      if (!model.closed) {
+        model.streamController.add('回答');
+        unawaited(model.streamController.close());
+      }
+      await tester.pump();
+      final calls = client.calls.where((c) => c.cmd == Cmd.botMessage);
+      expect(calls, hasLength(action == 'reply' ? 2 : 1));
+      if (action == 'reply') {
+        expect(calls.last.args, {...preflight.args, 'reply': replies.single});
+        expect(replies.single, startsWith('【AI 生成 · @小白'));
+        expect(replies.single, endsWith('回答'));
+        expect(
+          ctrl.messagesOf('grp:test').where((m) => m.outgoing),
+          hasLength(1),
+        );
+      } else {
+        expect(replies, isEmpty);
+      }
+      bot.dispose();
+      ctrl.dispose();
+    });
+  }
+}

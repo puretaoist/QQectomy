@@ -1,5 +1,8 @@
 abstract final class Cmd {
   static const getIdentity = 'get_identity';
+  static const loadAiState = 'load_ai_state';
+  static const saveAiState = 'save_ai_state';
+  static const botMessage = 'bot_message';
   static const exportNsec = 'export_nsec';
   static const listAccounts = 'list_accounts';
   static const createAccount = 'create_account';

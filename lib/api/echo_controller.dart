@@ -89,6 +89,8 @@ String stickerPreviewText(String? body, String? attachmentName) {
 
 abstract class _EchoState extends ChangeNotifier {
   final EchoCoreClient client;
+  final _incoming = StreamController<EchoMessage>.broadcast();
+  Stream<EchoMessage> get incomingMessages => _incoming.stream;
 
   bool initialized = false;
   String? bootError;
@@ -534,7 +536,13 @@ class EchoController extends _EchoState
       'route_override': routeOverride?.wire,
       if (sendOriginal) 'send_original': true,
     });
-    final msg = EchoMessage.fromJson(raw as Map<String, dynamic>);
+    return recordOutgoing(
+      EchoMessage.fromJson(raw as CoreArgs),
+      generation: generation,
+    );
+  }
+
+  EchoMessage recordOutgoing(EchoMessage msg, {required int generation}) {
     if (_disposed || _accountGeneration != generation) return msg;
     _insertMessageInMemory(msg);
     _applyPreviews([msg]);
@@ -633,10 +641,45 @@ class EchoController extends _EchoState
     }
   }
 
-  Future<List<EchoMessage>> searchMessages(String query) async {
+  /// 加载目标消息前后上下文窗口（供搜索命中跨历史定位），若已在当前内存窗口则直接复用。
+  Future<bool> loadMessagesAround(
+    String conversationId,
+    String targetMessageId,
+  ) async {
+    final existing = messagesOf(conversationId);
+    if (existing.any((m) => m.id == targetMessageId)) {
+      return true;
+    }
+    final account = _accountGeneration;
+    final raw = (await client.command(Cmd.listMessages, <String, dynamic>{
+      'conversation_id': conversationId,
+      'around_id': targetMessageId,
+      'limit': 60,
+    })) as List<dynamic>;
+    if (_disposed || _accountGeneration != account) return false;
+    final loaded = _decodeRows(raw, EchoMessage.fromJson);
+    if (loaded.isEmpty) return false;
+    final prevTailId = existing.isNotEmpty ? existing.last.id : null;
+    if (prevTailId != null && loaded.last.id != prevTailId) {
+      _tailDropped.add(conversationId);
+    } else {
+      _tailDropped.remove(conversationId);
+    }
+    _renderedIds.remove(conversationId);
+    _messages[conversationId] = loaded;
+    notifyListeners();
+    return loaded.any((m) => m.id == targetMessageId);
+  }
+
+  Future<List<EchoMessage>> searchMessages(
+    String query, {
+    String? conversationId,
+    int limit = 60,
+  }) async {
     final raw = (await client.command(Cmd.searchMessages, <String, dynamic>{
       'query': query,
-      'limit': 40,
+      'limit': limit,
+      'conversation_id': ?conversationId,
     })) as List<dynamic>;
     return _decodeRows(raw, EchoMessage.fromJson);
   }
@@ -714,6 +757,7 @@ class EchoController extends _EchoState
     _stickerRefresh?.cancel();
     _avatarRetry?.cancel();
     _pollTimer?.cancel();
+    _incoming.close();
     _recorder?.dispose();
     client.shutdown();
     super.dispose();

@@ -142,7 +142,10 @@ mixin _EchoEvents on _EchoAccounts {
                   ev['message'] as Map<String, dynamic>,
                 );
                 if (msg.id.isEmpty || msg.conversationId.isEmpty) continue;
-                if (_insertMessageInMemory(msg)) previews.add(msg);
+                if (_insertMessageInMemory(msg)) {
+                  previews.add(msg);
+                  if (!msg.outgoing && !appLocked) _incoming.add(msg);
+                }
                 if (!msg.outgoing &&
                     msg.attachmentPath != null &&
                     isStickerFileName(msg.attachmentName)) {

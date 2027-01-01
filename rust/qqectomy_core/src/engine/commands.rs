@@ -26,6 +26,14 @@ macro_rules! commands {
 
 commands! {
     GetIdentity => cmd_get_identity,
+    LoadAiState { account: String } => cmd_load_ai_state,
+    SaveAiState { account: String, data: Value } => cmd_save_ai_state,
+    BotMessage {
+        account: String,
+        conversation_id: String,
+        message_id: String,
+        reply: Option<String>,
+    } => cmd_bot_message,
     ExportNsec { confirm: bool, pin: Option<String> } => cmd_export_nsec,
     ListAccounts => cmd_list_accounts,
 
@@ -113,8 +121,15 @@ commands! {
         #[serde(default)]
         before_id: Option<String>,
         limit: Option<usize>,
+        #[serde(default)]
+        around_id: Option<String>,
     } => cmd_list_messages,
-    SearchMessages { query: String, limit: Option<usize> } => cmd_search_messages,
+    SearchMessages {
+        query: String,
+        limit: Option<usize>,
+        #[serde(default)]
+        conversation_id: Option<String>,
+    } => cmd_search_messages,
     MarkRead {
         conversation_id: String,
         #[serde(default)]

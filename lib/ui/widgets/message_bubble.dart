@@ -14,6 +14,7 @@ import '../../api/lottie_catalog.dart';
 import '../platform/app_breakpoints.dart';
 import '../theme/telegram_theme.dart';
 import 'bubble_text_layout.dart';
+import 'chat_search_bar.dart';
 import 'media_viewers.dart';
 import 'telegram_avatar.dart';
 import 'tg_bubble_shape.dart';
@@ -29,6 +30,8 @@ class MessageBubble extends StatelessWidget {
   final bool timeWithSeconds;
   final String? avatarPath;
   final VoidCallback? onLongPress;
+  final String? highlightQuery;
+  final bool highlighted;
 
   const MessageBubble({
     super.key,
@@ -41,6 +44,8 @@ class MessageBubble extends StatelessWidget {
     this.timeWithSeconds = false,
     this.avatarPath,
     this.onLongPress,
+    this.highlightQuery,
+    this.highlighted = false,
   });
 
   static final RegExp _urlRegex = RegExp(r'https?://[^\s<>]+');
@@ -288,13 +293,29 @@ class MessageBubble extends StatelessWidget {
               style: bodyStyle,
               metadata: metaWidget,
               metadataWidth: metaWidth,
-              textWidget: hasUrls
-                  ? _buildRichText(context, bodyStyle)
-                  : Text(
-                      message.body,
-                      style: bodyStyle,
+              textWidget: (highlightQuery != null &&
+                      highlightQuery!.trim().isNotEmpty)
+                  ? Text.rich(
+                      TextSpan(
+                        children: buildHighlightSpans(
+                          text: message.body,
+                          query: highlightQuery!,
+                          baseStyle: bodyStyle,
+                          highlightBg: TelegramColors.isDark
+                              ? const Color(0x88FFD54F)
+                              : const Color(0x99FFEB3B),
+                          highlightFg: fg,
+                        ),
+                      ),
                       textWidthBasis: TextWidthBasis.longestLine,
-                    ),
+                    )
+                  : hasUrls
+                      ? _buildRichText(context, bodyStyle)
+                      : Text(
+                          message.body,
+                          style: bodyStyle,
+                          textWidthBasis: TextWidthBasis.longestLine,
+                        ),
             )
           else
             Align(alignment: Alignment.centerRight, child: metaWidget),
@@ -342,7 +363,16 @@ class MessageBubble extends StatelessWidget {
       ),
     );
 
-    return Padding(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+      decoration: BoxDecoration(
+        color: highlighted
+            ? TelegramColors.accent
+                .withValues(alpha: TelegramColors.isDark ? 0.24 : 0.16)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+      ),
       padding: EdgeInsets.only(
         left: outgoing ? 44 : 6,
         right: outgoing ? 6 : 44,

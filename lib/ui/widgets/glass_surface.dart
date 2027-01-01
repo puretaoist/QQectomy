@@ -128,29 +128,32 @@ class GlassSurface extends StatelessWidget {
   }
 }
 
-/// 底部弹层：TG 弹层圆角 14dp，暗色不透明底色保证表单可读性。
+/// 底部弹层：复用 Flutter 原生 `showModalBottomSheet`（20dp 圆角、原生拖动手柄与软键盘避让）。
 Future<T?> showGlassSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool isScrollControlled = false,
-  double radius = 14,
-  Color barrierColor = const Color(0x59000000),
-}) =>
-    showModalBottomSheet<T>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: isScrollControlled,
-      barrierColor: barrierColor,
-      builder: (ctx) {
-        final br = BorderRadius.vertical(top: Radius.circular(radius));
-        return ClipRRect(
-          borderRadius: br,
-          child: Material(
-            color: TelegramColors.bgGlassPanel,
-            clipBehavior: Clip.antiAlias,
-            shape: RoundedRectangleBorder(borderRadius: br),
-            child: SafeArea(top: false, child: builder(ctx)),
-          ),
-        );
-      },
-    );
+  bool showDragHandle = true,
+  double radius = 20,
+  Color barrierColor = const Color(0x52000000),
+}) {
+  final rimColor = TelegramColors.isDark
+      ? Colors.white.withValues(alpha: 0.09)
+      : Colors.black.withValues(alpha: 0.06);
+  return showModalBottomSheet<T>(
+    context: context,
+    backgroundColor: TelegramColors.bgGlassPanel,
+    isScrollControlled: isScrollControlled,
+    showDragHandle: showDragHandle,
+    barrierColor: barrierColor,
+    clipBehavior: Clip.antiAlias,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(radius)),
+      side: BorderSide(color: rimColor, width: 0.7),
+    ),
+    builder: (ctx) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
+      child: SafeArea(top: false, child: builder(ctx)),
+    ),
+  );
+}

@@ -27,6 +27,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, Notify};
 
 mod accounts;
+mod ai;
 mod avatar;
 mod commands;
 mod connections;

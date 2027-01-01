@@ -267,6 +267,14 @@ impl Storage {
         )?;
         // 兼容老数据库：安全补充缺失列（messages / contacts / conversations）
         self.ensure_column("messages", "fallback_reason", "TEXT")?;
+        self.ensure_column("messages", "bot_source_id", "TEXT")?;
+        // 旧库的 bot_source_id 继续作为唯一回复索引；通道限制单独存储。
+        self.ensure_column("messages", "no_email", "INTEGER")?;
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_source ON messages(bot_source_id)
+             WHERE bot_source_id IS NOT NULL",
+            [],
+        )?;
         self.ensure_column(
             "attachment_manifests",
             "fetch_until",
@@ -376,6 +384,42 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("echo_im_test_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn delivery_policy_and_reply_dedup_are_independent() {
+        use crate::models::{DeliveryOptions, DeliveryPolicy};
+        let store = Storage::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages(id, conversation_id, sender_id, sender_name, body,
+                transport, encrypted, outgoing, status, created_at, bot_source_id)
+             VALUES('legacy', 'chat', 'me', 'Me', '', 'nostr', 1, 1, 'failed', 1, 'old')",
+                [],
+            )
+            .unwrap();
+        let old = store.delivery_options("legacy").unwrap();
+        assert_eq!(old.policy, DeliveryPolicy::NoEmail);
+        assert_eq!(old.unique_reply_to.as_deref(), Some("old"));
+        let mut msg = store.message_by_id("legacy").unwrap().unwrap();
+        for (id, policy, source) in [
+            ("limited", DeliveryPolicy::NoEmail, None),
+            ("unique", DeliveryPolicy::Standard, Some("another")),
+            ("normal", DeliveryPolicy::Standard, None),
+        ] {
+            msg.id = id.to_owned();
+            let options = DeliveryOptions {
+                policy,
+                unique_reply_to: source.map(str::to_owned),
+            };
+            store
+                .insert_with_recipients(&msg, &[], &[], &options)
+                .unwrap();
+            assert_eq!(store.delivery_options(id).unwrap(), options);
+        }
+        assert_eq!(store.delivery_overrides().unwrap().len(), 3);
+        assert!(store.has_unique_reply("another").unwrap());
     }
 
     #[test]
@@ -549,9 +593,45 @@ mod tests {
         assert_eq!(page2[0].id, "m2");
         assert_eq!(page2[1].id, "m3");
 
-        let hits = s.search_messages("第 3 条", 10).unwrap();
+        let hits = s.search_messages("第 3 条", None, 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m3");
+
+        // 多关键词 AND、会话范围过滤、附件文件名大小写无关搜索与上下文定位
+        let multi = s.search_messages("第 3", Some(&conv.id), 10).unwrap();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].id, "m3");
+        assert!(s
+            .search_messages("第 3", Some("dm:other"), 10)
+            .unwrap()
+            .is_empty());
+
+        let file_msg = Message {
+            id: "m_pdf".to_string(),
+            conversation_id: conv.id.clone(),
+            sender_id: "alice".to_string(),
+            sender_name: "Alice".to_string(),
+            body: "季度材料".to_string(),
+            transport: TransportKind::Nostr,
+            encrypted: true,
+            outgoing: false,
+            status: MessageStatus::Sent,
+            created_at: 1700000006,
+            attachment_name: Some("Report_Q4.PDF".to_string()),
+            attachment_path: None,
+            attachment_size: 128,
+            error: None,
+            fallback_reason: None,
+        };
+        assert!(s.insert_message(&file_msg).unwrap());
+        let file_hits = s.search_messages("季度 pdf", Some(&conv.id), 10).unwrap();
+        assert_eq!(file_hits.len(), 1);
+        assert_eq!(file_hits[0].id, "m_pdf");
+
+        let around = s.list_messages_around(&conv.id, "m3", 10).unwrap();
+        assert!(around.iter().any(|m| m.id == "m3"));
+        assert_eq!(around.first().unwrap().id, "m1");
+        assert_eq!(around.last().unwrap().id, "m_pdf");
 
         // 媒体 LRU 淘汰测试
         s.media_quota_bytes = 100;

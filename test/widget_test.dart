@@ -8,14 +8,18 @@ import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/ffi/cmd.dart';
 import 'package:qqectomy/ffi/echo_core_client.dart';
 import 'package:qqectomy/ui/pages/chat_pane.dart';
+import 'package:qqectomy/ui/pages/contacts_page.dart';
 import 'package:qqectomy/ui/pages/home_shell.dart';
 import 'package:qqectomy/ui/pages/my_profile_page.dart';
+import 'package:qqectomy/ui/pages/settings_page.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
+import 'package:qqectomy/ui/widgets/chat_search_bar.dart';
 import 'package:qqectomy/ui/widgets/conversation_row.dart';
 import 'package:qqectomy/ui/widgets/main_tab_bar.dart';
 import 'package:qqectomy/ui/widgets/media_viewers.dart';
 import 'package:qqectomy/ui/widgets/message_requests_banner.dart';
 import 'package:qqectomy/ui/widgets/telegram_list_item.dart';
+import 'package:qqectomy/ui/widgets/tg_chat_header.dart';
 import 'package:qqectomy/ui/widgets/tg_chat_input_bar.dart';
 
 import 'chat_fixture.dart';
@@ -432,5 +436,206 @@ void main() {
     final aliceAfter = ctrl.contacts.firstWhere((c) => c.id == conv.id);
     expect(aliceAfter.name, 'Alice 备注');
     expect(aliceAfter.favorite, isTrue);
+  });
+
+  testWidgets('聊天顶栏右上角三点菜单正常展开且不被压扁裁切', (WidgetTester tester) async {
+    RoutePreference? picked;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTelegramTheme(palette: TelegramPalette.dark),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topCenter,
+            child: TgChatHeader(
+              title: 'Alice',
+              subtitle: 'P2P 直连 · 28ms',
+              isGroup: false,
+              avatarCorners: 18,
+              currentRoute: RoutePreference.auto,
+              onStartSearch: () {},
+              onShowInfo: () {},
+              onSelectRoute: (r) => picked = r,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.byIcon(Icons.more_vert_rounded));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final infoItem = find.text('会话与加密信息');
+    final routeItem = find.text('通道：${RoutePreference.forceNostr.label}');
+    expect(infoItem, findsOneWidget);
+    expect(routeItem, findsOneWidget);
+    // 菜单宽度应按内容自然展开，而非被 46×46 按钮尺寸锁死
+    expect(tester.getSize(find.byType(PopupMenuItem<String>).first).width,
+        greaterThan(120));
+
+    await tester.tap(
+      find.ancestor(
+        of: routeItem,
+        matching: find.byType(CheckedPopupMenuItem<String>),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(picked, RoutePreference.forceNostr);
+  });
+
+  testWidgets('聊天内搜索按 Telegram 规范展开宽搜索框、保留上下文并支持上下跳转与列表视图',
+      (WidgetTester tester) async {
+    final spans = buildHighlightSpans(
+      text: '明天下午 3 点在 Report.PDF 开会',
+      query: '明天 pdf',
+      baseStyle: const TextStyle(color: Colors.white),
+      highlightBg: Colors.amber,
+      highlightFg: Colors.black,
+    );
+    expect(spans.length, greaterThanOrEqualTo(4));
+
+    final searchCtl = TextEditingController();
+    final searchFocus = FocusNode();
+    addTearDown(() {
+      searchCtl.dispose();
+      searchFocus.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTelegramTheme(palette: TelegramPalette.dark),
+        home: Scaffold(
+          body: SizedBox(
+            width: 400,
+            child: Column(
+              children: <Widget>[
+                TgChatHeader(
+                  title: 'Alice',
+                  subtitle: '',
+                  isGroup: false,
+                  avatarCorners: 18,
+                  currentRoute: RoutePreference.auto,
+                  onBack: () {},
+                  onStartSearch: () {},
+                  onExitSearch: () {},
+                  searching: true,
+                  searchController: searchCtl,
+                  searchFocus: searchFocus,
+                ),
+                TgChatSearchBottomBar(
+                  query: '开会',
+                  loading: false,
+                  totalHits: 3,
+                  currentIndex: 0,
+                  listMode: false,
+                  onPrevOlder: () {},
+                  onNextNewer: null,
+                  onToggleListMode: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 搜索态铺满右侧空间：400 - leftBound(58) - rightPad(6) = 336dp，输入框远超旧版被挤占后的宽度
+    expect(tester.getSize(find.byType(TextField)).width, greaterThan(260));
+    expect(find.text('1 / 3'), findsOneWidget);
+    expect(find.text('列表视图'), findsOneWidget);
+    expect(find.byIcon(Icons.keyboard_arrow_up_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
+  });
+
+  testWidgets('设置页目录式子页跳转与原地搜索过滤、联系人页分组与 P2P 在线态正常渲染',
+      (WidgetTester tester) async {
+    final fakeClient = ChatFixture();
+    final alicePk = 'aa' * 32;
+    fakeClient.contacts.add(<String, dynamic>{
+      'id': 'dm:$alicePk',
+      'name': 'Alice',
+      'public_name': 'Alice',
+      'local_alias': '',
+      'pubkey_hex': alicePk,
+      'trust_state': 'mutual',
+      'favorite': true,
+    });
+    fakeClient.handlers[Cmd.getP2pStatus] = (_) => <String, dynamic>{
+          'enabled': true,
+          'nat_type': 'cone',
+          'active_peers': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'peer_pubkey': alicePk,
+              'session_id': 'sid1',
+              'remote_addr': '192.168.1.8:40000',
+              'connected': true,
+              'last_seen_at': 1700000000,
+              'path_kind': 'lan',
+              'rtt_ms': 24,
+            },
+          ],
+        };
+    final ctrl = EchoController(fakeClient);
+    await ctrl.bootstrap('/tmp/tg_settings_contacts');
+
+    // 1. 设置页：目录式呈现 + 搜索过滤 + 点击进入数据与存储子页
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          echoCoreClientProvider.overrideWithValue(fakeClient),
+          echoControllerProvider.overrideWith((_) => ctrl),
+        ],
+        child: MaterialApp(
+          theme: buildTelegramTheme(palette: TelegramPalette.dark),
+          home: const Scaffold(body: SettingsPage()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Nostr 中继与代理'), findsOneWidget);
+    expect(find.text('数据与存储'), findsOneWidget);
+    await tester.tap(find.byTooltip('搜索设置'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '存储');
+    await tester.pumpAndSettle();
+    expect(find.text('数据与存储'), findsOneWidget);
+    expect(find.text('聊天外观与壁纸'), findsNothing);
+
+    await tester.tap(find.text('数据与存储'));
+    await tester.pumpAndSettle();
+    expect(find.text('媒体缓存占用'), findsOneWidget);
+
+    // 2. 联系人页：分组卡片、原地搜索与无异常渲染
+    String? openedId;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          echoCoreClientProvider.overrideWithValue(fakeClient),
+          echoControllerProvider.overrideWith((_) => ctrl),
+        ],
+        child: MaterialApp(
+          key: const ValueKey<String>('contacts-test-app'),
+          theme: buildTelegramTheme(palette: TelegramPalette.dark),
+          home: Scaffold(
+            body: ContactsPage(
+              onOpenConversation: (id) => openedId = id,
+              onAddDirect: () {},
+              onCreateGroup: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('新建加密小群'), findsOneWidget);
+    expect(find.text('星标联系人'), findsOneWidget);
+    expect(find.text('Alice'), findsOneWidget);
+    expect(find.text('P2P 直连 · 24ms'), findsOneWidget);
+    await tester.tap(find.text('Alice'));
+    await tester.pumpAndSettle();
+    expect(openedId, 'dm:$alicePk');
   });
 }

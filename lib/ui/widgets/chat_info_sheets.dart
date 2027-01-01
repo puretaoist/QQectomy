@@ -126,14 +126,13 @@ void showConversationInfoSheet(
             const SizedBox(height: 10),
             Wrap(
               spacing: 8,
-              runSpacing: 6,
+              runSpacing: 8,
               children: <Widget>[
                 if (isOwner && !conv.leftOrRemoved) ...<Widget>[
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.image_outlined, size: 17),
-                    label: Text(
-                      conv.avatarSha256 == null ? '设置群头像' : '更换群头像',
-                    ),
+                  TgButton(
+                    icon: Icons.image_outlined,
+                    label: conv.avatarSha256 == null ? '设置群头像' : '更换群头像',
+                    dense: true,
                     onPressed: () {
                       Navigator.of(context).pop();
                       runWithErrorSnackBar(
@@ -143,9 +142,10 @@ void showConversationInfoSheet(
                     },
                   ),
                   if (conv.avatarSha256 != null)
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.hide_image_outlined, size: 17),
-                      label: const Text('移除群头像'),
+                    TgButton(
+                      icon: Icons.hide_image_outlined,
+                      label: '移除群头像',
+                      dense: true,
                       onPressed: () {
                         Navigator.of(context).pop();
                         runWithErrorSnackBar(
@@ -154,23 +154,25 @@ void showConversationInfoSheet(
                         );
                       },
                     ),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.group_outlined, size: 17),
-                    label: const Text('管理成员'),
+                  TgButton(
+                    icon: Icons.group_outlined,
+                    label: '管理成员',
+                    dense: true,
                     onPressed: () async {
                       Navigator.of(context).pop();
                       await showManageGroupMembersDialog(context, ctrl, conv);
                     },
                   ),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.edit_outlined, size: 17),
-                    label: const Text('修改群名'),
+                  TgButton(
+                    icon: Icons.edit_outlined,
+                    label: '修改群名',
+                    dense: true,
                     onPressed: () async {
                       Navigator.of(context).pop();
                       await showRenameGroupDialog(context, ctrl, conv);
                     },
                   ),
-                  OutlinedButton.icon(
+                  TextButton.icon(
                     icon: Icon(
                       Icons.delete_forever_outlined,
                       size: 17,
@@ -191,9 +193,16 @@ void showConversationInfoSheet(
                   ),
                 ],
                 if (!conv.leftOrRemoved && !isOwner)
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.exit_to_app_rounded, size: 17),
-                    label: const Text('退出群聊'),
+                  TextButton.icon(
+                    icon: Icon(
+                      Icons.exit_to_app_rounded,
+                      size: 17,
+                      color: TelegramColors.danger,
+                    ),
+                    label: Text(
+                      '退出群聊',
+                      style: TextStyle(color: TelegramColors.danger),
+                    ),
                     onPressed: () {
                       Navigator.of(context).pop();
                       runWithErrorSnackBar(
@@ -227,9 +236,11 @@ void showConversationInfoSheet(
                     const SizedBox(height: 8),
                     Row(
                       children: <Widget>[
-                        FilledButton.tonalIcon(
-                          icon: const Icon(Icons.swap_horiz_rounded, size: 18),
-                          label: Text(connected ? 'P2P 已直连' : '尝试 P2P 直连'),
+                        TgButton(
+                          icon: Icons.swap_horiz_rounded,
+                          label: connected ? 'P2P 已直连' : '尝试 P2P 直连',
+                          primary: !connected,
+                          dense: true,
                           onPressed: () => runWithErrorSnackBar(
                             messenger,
                             () => ctrl.connectP2pPeer(conv.peerPubkey!),

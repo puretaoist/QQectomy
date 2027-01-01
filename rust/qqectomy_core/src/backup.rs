@@ -7,7 +7,8 @@
 use crate::accounts::{account_dir, save_registry, AccountsRegistry};
 use crate::crypto::{sha256_hex, EchoKeyPair};
 use crate::models::{
-    AccountSummary, BackupPreview, Contact, Conversation, EmailConfig, Message, RelayStatus,
+    AccountSummary, BackupPreview, Contact, Conversation, DeliveryOptions, DeliveryPolicy,
+    EmailConfig, Message, RelayStatus,
 };
 use crate::nostr::now_unix_secs;
 use crate::storage::Storage;
@@ -77,6 +78,11 @@ struct BackupPayload {
     contacts: Vec<Contact>,
     conversations: Vec<Conversation>,
     messages: Vec<Message>,
+    // 旧客户端可识别的禁止邮件且唯一回复的记录仍用旧格式。
+    #[serde(default)]
+    bot_sources: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    delivery_options: std::collections::BTreeMap<String, DeliveryOptions>,
     relays: Vec<RelayStatus>,
     email_config: EmailConfig,
     nostr_proxy: String,
@@ -239,6 +245,21 @@ pub fn export_account_backup(
     let header_bytes =
         serde_json::to_vec(&header).map_err(|e| BackupError::Internal(e.to_string()))?;
 
+    let mut bot_sources = std::collections::BTreeMap::new();
+    let mut delivery_options = std::collections::BTreeMap::new();
+    for (id, options) in storage
+        .delivery_overrides()
+        .map_err(|e| BackupError::Internal(e.to_string()))?
+    {
+        match (options.policy, &options.unique_reply_to) {
+            (DeliveryPolicy::NoEmail, Some(source)) => {
+                bot_sources.insert(id, source.clone());
+            }
+            _ => {
+                delivery_options.insert(id, options);
+            }
+        }
+    }
     let payload = BackupPayload {
         secrets: secrets.clone(),
         display_name: display_name.to_string(),
@@ -246,6 +267,8 @@ pub fn export_account_backup(
         contacts,
         conversations,
         messages,
+        bot_sources,
+        delivery_options,
         relays,
         email_config: email_cfg,
         nostr_proxy,
@@ -447,6 +470,16 @@ pub fn import_account_backup(
                 let _ = st.set_media_pinned(sha, true, now);
             }
         }
+        let mut delivery_options = payload.delivery_options;
+        for (id, source) in payload.bot_sources {
+            delivery_options.insert(
+                id,
+                DeliveryOptions {
+                    policy: DeliveryPolicy::NoEmail,
+                    unique_reply_to: Some(source),
+                },
+            );
+        }
         for mut m in payload.messages {
             // 将旧路径重定向到最终目标目录（跨平台/换机导入依然可打开本地媒体）
             if let Some(ref old_p) = m.attachment_path {
@@ -456,7 +489,12 @@ pub fn import_account_backup(
                     }
                 }
             }
-            let _ = st.insert_message(&m);
+            if let Some(options) = delivery_options.get(&m.id) {
+                st.insert_with_recipients(&m, &[], &[], options)
+                    .map_err(|e| BackupError::Internal(e.to_string()))?;
+            } else {
+                let _ = st.insert_message(&m);
+            }
         }
         // 还原各会话原始未读数与已读水位（避免历史入站消息重新插入导致未读数虚增）
         for conv in &payload.conversations {
@@ -620,6 +658,36 @@ mod tests {
         .unwrap();
         fs::write(acc_dir.join("ui_prefs.json"), r#"{"dark":true,"accentId":"violet"}"#).unwrap();
 
+        let reply = Message {
+            id: "msg:bot-reply".into(),
+            sender_id: kp.pubkey_hex(),
+            sender_name: "bot".into(),
+            body: "【AI 生成 · @helper · local · test】\nhello".into(),
+            outgoing: true,
+            status: MessageStatus::Unconfirmed,
+            created_at: 1700000007,
+            attachment_name: None,
+            attachment_path: None,
+            attachment_size: 0,
+            ..st.message_by_id("msg:bak-1").unwrap().unwrap()
+        };
+        let reply_options = DeliveryOptions {
+            policy: DeliveryPolicy::NoEmail,
+            unique_reply_to: Some("msg:bak-1".into()),
+        };
+        st.insert_with_recipients(&reply, &[], &[], &reply_options)
+            .unwrap();
+        let restricted = Message {
+            id: "msg:restricted".into(),
+            body: "普通受限消息".into(),
+            ..reply.clone()
+        };
+        let restricted_options = DeliveryOptions {
+            policy: DeliveryPolicy::NoEmail,
+            unique_reply_to: None,
+        };
+        st.insert_with_recipients(&restricted, &[], &[], &restricted_options)
+            .unwrap();
         let bak_file = src_root.join("my_account.qqebackup");
         let prev = export_account_backup(
             &acc_dir,
@@ -633,7 +701,7 @@ mod tests {
             &bak_file,
         )
         .unwrap();
-        assert_eq!(prev.message_count, 1);
+        assert_eq!(prev.message_count, 3);
         assert!(prev.includes_media);
 
         // 1. 备份文件原始内容不得包含任何明文 nsec / secret_hex / auth_code / ai_api_key
@@ -697,7 +765,20 @@ mod tests {
         assert_eq!(restored_sec.email_auth_code, "my_secret_qq_auth_16");
         let restored_st = Storage::open(&restored_dir).unwrap();
         let restored_msgs = restored_st.list_messages("dm:alice", None, 10).unwrap();
-        assert_eq!(restored_msgs.len(), 1);
+        assert_eq!(restored_msgs.len(), 3);
+        assert_eq!(
+            restored_st.delivery_options(&reply.id).unwrap(),
+            reply_options
+        );
+        assert!(restored_st.has_unique_reply("msg:bak-1").unwrap());
+        assert_eq!(
+            restored_st.delivery_options(&restricted.id).unwrap(),
+            restricted_options
+        );
+        assert_eq!(
+            restored_st.delivery_options("msg:bak-1").unwrap(),
+            DeliveryOptions::default()
+        );
         assert_eq!(restored_msgs[0].body, "备份恢复验证消息");
         assert_eq!(
             restored_st.get_meta("avatar_sha256").unwrap().as_deref(),

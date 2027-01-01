@@ -1,5 +1,21 @@
 use super::*;
-use crate::models::is_sticker_attachment_name;
+use crate::models::{is_sticker_attachment_name, DeliveryOptions, DeliveryPolicy};
+
+fn read_delivery_options(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryOptions> {
+    let unique_reply_to: Option<String> = row.get(0)?;
+    // 旧版没有独立策略字段，只有旧 Bot 回复需继承禁止邮件的限制。
+    let restricted = row
+        .get::<_, Option<bool>>(1)?
+        .unwrap_or(unique_reply_to.is_some());
+    Ok(DeliveryOptions {
+        policy: if restricted {
+            DeliveryPolicy::NoEmail
+        } else {
+            DeliveryPolicy::Standard
+        },
+        unique_reply_to,
+    })
+}
 
 const MSG_COLS: &str = "id, conversation_id, sender_id, sender_name, body, \
     transport, encrypted, outgoing, status, created_at, \
@@ -373,9 +389,57 @@ impl Storage {
         peers: &[String],
         emails: &[String],
     ) -> Result<bool, StorageError> {
+        self.insert_with_recipients(message, peers, emails, &DeliveryOptions::default())
+    }
+
+    pub(crate) fn has_unique_reply(&self, source: &str) -> Result<bool, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE bot_source_id = ?1)",
+            [source],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn delivery_overrides(
+        &self,
+    ) -> Result<Vec<(String, DeliveryOptions)>, StorageError> {
+        self.query_all(
+            "SELECT bot_source_id, no_email, id FROM messages
+             WHERE bot_source_id IS NOT NULL OR no_email = 1",
+            [],
+            |row| Ok((row.get(2)?, read_delivery_options(row)?)),
+        )
+    }
+
+    pub(crate) fn delivery_options(&self, id: &str) -> Result<DeliveryOptions, StorageError> {
+        Ok(self.conn.query_row(
+            "SELECT bot_source_id, no_email FROM messages WHERE id = ?1",
+            [id],
+            read_delivery_options,
+        )?)
+    }
+
+    pub(crate) fn insert_with_recipients(
+        &self,
+        message: &Message,
+        peers: &[String],
+        emails: &[String],
+        options: &DeliveryOptions,
+    ) -> Result<bool, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
         if !self.insert_message(message)? {
             return Ok(false);
+        }
+        // 唯一索引冲突时回滚整条回复，网络任务只在事务提交后启动。
+        if options != &DeliveryOptions::default() {
+            tx.execute(
+                "UPDATE messages SET bot_source_id = ?1, no_email = ?2 WHERE id = ?3",
+                params![
+                    options.unique_reply_to,
+                    !options.policy.allows_email(),
+                    message.id
+                ],
+            )?;
         }
         for pk in peers.iter().chain(emails) {
             tx.execute(
@@ -454,29 +518,103 @@ impl Storage {
         Ok(out)
     }
 
-    /// 本地 FTS5 全文搜索。
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<Message>, StorageError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let lim = limit.clamp(1, 100) as i64;
-        let escaped = trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let like = format!("%{escaped}%");
-        self.query_all(
+    /// 以目标消息为中心加载前后各 `half_window` 条上下文（供搜索结果跨历史定位）。
+    pub fn list_messages_around(
+        &self,
+        conversation_id: &str,
+        target_id: &str,
+        half_window: usize,
+    ) -> Result<Vec<Message>, StorageError> {
+        let half = half_window.clamp(10, 100) as i64;
+        let anchor: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT created_at FROM messages WHERE conversation_id = ?1 AND id = ?2",
+                params![conversation_id, target_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(anchor_ts) = anchor else {
+            return self.list_messages_page(conversation_id, None, None, (half * 2) as usize);
+        };
+        let mut older = self.query_all(
             &format!(
                 "SELECT {MSG_COLS}
                  FROM messages
-                 WHERE body LIKE ?1 ESCAPE '\\'
+                 WHERE conversation_id = ?1
+                   AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
                  ORDER BY created_at DESC, id DESC
-                 LIMIT ?2"
+                 LIMIT ?4"
             ),
-            params![like, lim],
+            params![conversation_id, anchor_ts, target_id, half],
             row_to_message,
-        )
+        )?;
+        older.reverse();
+        let newer = self.query_all(
+            &format!(
+                "SELECT {MSG_COLS}
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND (created_at > ?2 OR (created_at = ?2 AND id >= ?3))
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?4"
+            ),
+            params![conversation_id, anchor_ts, target_id, half + 1],
+            row_to_message,
+        )?;
+        older.extend(newer);
+        Ok(older)
+    }
+
+    /// 本地多关键词搜索：支持可选会话范围过滤、空格分词 AND 匹配以及正文与附件文件名联合检索。
+    pub fn search_messages(
+        &self,
+        query: &str,
+        conversation_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, StorageError> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .take(6)
+            .map(|t| {
+                let escaped = t
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            })
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 200) as i64;
+        let mut clauses: Vec<String> = Vec::with_capacity(tokens.len() + 1);
+        let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(tokens.len() + 2);
+        if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+            values.push(rusqlite::types::Value::Text(cid.to_owned()));
+            clauses.push(format!("conversation_id = ?{}", values.len()));
+        }
+        for like in tokens {
+            values.push(rusqlite::types::Value::Text(like));
+            let idx = values.len();
+            clauses.push(format!(
+                "((body NOT LIKE char(30) || '%' AND LOWER(body) LIKE ?{idx} ESCAPE '\\') \
+                 OR (COALESCE(attachment_name, '') NOT LIKE 'sticker\\_%' ESCAPE '\\' AND LOWER(COALESCE(attachment_name, '')) LIKE ?{idx} ESCAPE '\\'))"
+            ));
+        }
+        values.push(rusqlite::types::Value::Integer(lim));
+        let lim_idx = values.len();
+        let sql = format!(
+            "SELECT {MSG_COLS}
+             FROM messages
+             WHERE {}
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?{lim_idx}",
+            clauses.join(" AND ")
+        );
+        self.query_all(&sql, rusqlite::params_from_iter(values.iter()), row_to_message)
     }
 }
 

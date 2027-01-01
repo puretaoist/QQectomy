@@ -1,4 +1,4 @@
-use super::{EchoEngine, EngineLock};
+use super::{delivery::SendIntent, EchoEngine, EngineLock};
 use crate::models::{MessageStatus, RoutePreference};
 use crate::nostr::now_unix_secs;
 use serde_json::Value;
@@ -96,13 +96,13 @@ impl EchoEngine {
                         continue;
                     }
                     // 自动重试固定走 Nostr，避免超时边界自动转邮箱造成重复邮件；手动重试才重新评估全路由。
-                    let retry = sender.send_with_id(
+                    let retry = sender.send_with_intent(
                         msg.conversation_id.clone(),
                         msg.body.clone(),
                         msg.attachment_path.clone(),
                         msg.attachment_name.clone(),
                         Some(RoutePreference::ForceNostr),
-                        Some(msg.id.clone()),
+                        SendIntent::Retry(msg.id.clone()),
                         Some(&expected_media),
                         true,
                     );
@@ -169,13 +169,13 @@ impl EchoEngine {
         if msg.attachment_name.is_some() && msg.attachment_path.is_none() {
             return Err("原附件已被缓存清理，无法重新发送文件（文字也不会重复发出）".to_string());
         }
-        self.send_context().send_with_id(
+        self.send_context().send_with_intent(
             msg.conversation_id,
             msg.body,
             msg.attachment_path,
             msg.attachment_name,
             Some(RoutePreference::Auto),
-            Some(msg.id),
+            SendIntent::Retry(msg.id),
             Some(&account_media),
             true,
         )

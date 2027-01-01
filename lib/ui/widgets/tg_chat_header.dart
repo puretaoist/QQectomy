@@ -33,6 +33,7 @@ class TgChatHeader extends StatelessWidget {
     this.searchController,
     this.searchFocus,
     this.onSearchChanged,
+    this.onSearchSubmitted,
     this.searchMatchLabel,
   });
 
@@ -57,6 +58,7 @@ class TgChatHeader extends StatelessWidget {
   final TextEditingController? searchController;
   final FocusNode? searchFocus;
   final ValueChanged<String>? onSearchChanged;
+  final ValueChanged<String>? onSearchSubmitted;
   final String? searchMatchLabel;
 
   @override
@@ -84,6 +86,9 @@ class TgChatHeader extends StatelessWidget {
           final leftBound = hasLeft ? _p + _s + _p : _p;
           final rightBound = math.max(leftBound, maxW - _p - rightPodW - _p);
           final availW = math.max(0.0, rightBound - leftBound);
+          // 对齐 Telegram ActionBar.java (searchFactor 0→1)：搜索态右侧菜单胶囊归零，
+          // 中间搜索胶囊平滑扩展铺满至右边界（仅留 6dp 边距），不再浪费右侧 104dp 空间。
+          final searchW = math.max(availW, maxW - leftBound - _p);
           final textW = math.max(
             _measure(ctx, title, titleStyle),
             _measure(ctx, subtitle, subStyle),
@@ -92,6 +97,7 @@ class TgChatHeader extends StatelessWidget {
             availW,
             math.max(_s, _p + _avatar + 9 + textW + 16),
           );
+          final normalMidLeft = leftBound + (availW - naturalW) / 2;
 
           return TweenAnimationBuilder<double>(
             tween: Tween<double>(begin: 0, end: searching ? 1 : 0),
@@ -100,8 +106,8 @@ class TgChatHeader extends StatelessWidget {
             builder: (ctx, raw, _) {
               final t = raw.clamp(0.0, 1.0);
               final o = 1.0 - t;
-              final midW = lerpDouble(naturalW, availW, t)!;
-              final midLeft = leftBound + (availW - midW) / 2;
+              final midW = lerpDouble(naturalW, searchW, t)!;
+              final midLeft = lerpDouble(normalMidLeft, leftBound, t)!;
 
               return Stack(
                 clipBehavior: Clip.none,
@@ -207,7 +213,7 @@ class TgChatHeader extends StatelessWidget {
                             if ((searching || t > 0.01) &&
                                 searchController != null &&
                                 searchFocus != null &&
-                                availW > 80)
+                                searchW > 80)
                               Positioned.fill(
                                 child: IgnorePointer(
                                   ignoring: !searching,
@@ -220,11 +226,13 @@ class TgChatHeader extends StatelessWidget {
                                           child: TextField(
                                             controller: searchController,
                                             focusNode: searchFocus,
+                                            textInputAction:
+                                                TextInputAction.search,
                                             cursorColor: TelegramColors.accent,
                                             cursorWidth: 1.5,
                                             style: TextStyle(
                                               color: TelegramColors.textPrimary,
-                                              fontSize: 16.5,
+                                              fontSize: 16,
                                             ),
                                             decoration: InputDecoration(
                                               filled: false,
@@ -233,11 +241,12 @@ class TgChatHeader extends StatelessWidget {
                                               hintText: '搜索聊天记录…',
                                               hintStyle: TextStyle(
                                                 color: TelegramColors.textMuted,
-                                                fontSize: 16.5,
+                                                fontSize: 16,
                                               ),
                                               contentPadding: EdgeInsets.zero,
                                             ),
                                             onChanged: onSearchChanged,
+                                            onSubmitted: onSearchSubmitted,
                                           ),
                                         ),
                                         if (searchMatchLabel != null)
@@ -255,7 +264,7 @@ class TgChatHeader extends StatelessWidget {
                                             ),
                                           ),
                                         IconButton(
-                                          tooltip: '清空',
+                                          tooltip: '清空或退出搜索',
                                           iconSize: 18,
                                           padding: EdgeInsets.zero,
                                           constraints:
@@ -264,9 +273,13 @@ class TgChatHeader extends StatelessWidget {
                                                 height: 36,
                                               ),
                                           onPressed: () {
-                                            searchController!.clear();
-                                            onSearchChanged?.call('');
-                                            searchFocus!.requestFocus();
+                                            if (searchController!.text.isNotEmpty) {
+                                              searchController!.clear();
+                                              onSearchChanged?.call('');
+                                              searchFocus!.requestFocus();
+                                            } else {
+                                              onExitSearch?.call();
+                                            }
                                           },
                                           icon: Icon(
                                             Icons.close_rounded,
@@ -323,10 +336,15 @@ class TgChatHeader extends StatelessWidget {
                                 child: PopupMenuButton<String>(
                                   tooltip: '更多与通道切换',
                                   padding: EdgeInsets.zero,
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: _s,
-                                    height: _s,
+                                  // 注意：PopupMenuButton.constraints 约束的是弹出菜单本身而非按钮；
+                                  // 按钮尺寸须通过 style/SizedBox 控制，避免菜单被压成 46×46 裁切溢出。
+                                  style: IconButton.styleFrom(
+                                    fixedSize: const Size(_s, _s),
+                                    minimumSize: const Size(_s, _s),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
                                   ),
+                                  offset: const Offset(0, 6),
                                   position: PopupMenuPosition.under,
                                   icon: Icon(
                                     Icons.more_vert_rounded,

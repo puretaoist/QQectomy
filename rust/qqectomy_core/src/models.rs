@@ -20,6 +20,27 @@ pub enum ContentKind {
     LargeFile,
 }
 
+/// 单条消息的通道上限，优先于会话偏好，重试不可放宽。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeliveryPolicy {
+    #[default]
+    Standard,
+    NoEmail,
+}
+
+impl DeliveryPolicy {
+    pub(crate) fn allows_email(self) -> bool {
+        self == Self::Standard
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeliveryOptions {
+    pub policy: DeliveryPolicy,
+    pub unique_reply_to: Option<String>,
+}
+
 /// 会话发送路由偏好。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

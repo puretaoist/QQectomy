@@ -13,18 +13,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../../features/ai/ai_page.dart';
 import '../platform/app_breakpoints.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/contact_group_dialogs.dart';
-import '../widgets/conversation_row.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/main_tab_bar.dart';
-import '../widgets/message_requests_banner.dart';
-import '../widgets/search_field_box.dart';
 import '../widgets/tg_action_bar.dart';
 import 'chat_pane.dart';
+import 'chats_tab.dart';
 import 'contacts_page.dart';
 import 'my_profile_page.dart';
 import 'settings_page.dart';
@@ -46,7 +45,12 @@ class _HomeShellState extends ConsumerState<HomeShell>
   final TextEditingController _searchCtl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   String _searchQuery = '';
-  Future<List<EchoMessage>>? _msgSearchFuture;
+  Timer? _searchDebounce;
+  int _searchSeq = 0;
+  bool _msgSearching = false;
+  List<EchoMessage> _msgSearchHits = const <EchoMessage>[];
+  String? _jumpMessageId;
+  int _jumpNonce = 0;
 
   @override
   void initState() {
@@ -63,6 +67,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _pageCtl.dispose();
     _chatsScroll.dispose();
@@ -118,13 +123,19 @@ class _HomeShellState extends ConsumerState<HomeShell>
     }
   }
 
-  void _openConversation(String convId) {
+  void _openConversation(String convId, {String? jumpMessageId}) {
     ref.read(echoControllerProvider).setPrimaryConversation(convId);
+    _searchDebounce?.cancel();
+    _searchSeq++;
     setState(() {
       _selectedConversationId = convId;
+      _jumpMessageId = jumpMessageId;
+      if (jumpMessageId != null) _jumpNonce++;
       _tab = 0;
       _searchOpen = false;
       _searchQuery = '';
+      _msgSearching = false;
+      _msgSearchHits = const <EchoMessage>[];
       _searchCtl.clear();
     });
     if (_pageCtl.hasClients && _pageCtl.page?.round() != 0) {
@@ -134,16 +145,22 @@ class _HomeShellState extends ConsumerState<HomeShell>
 
   void _closeChat() {
     ref.read(echoControllerProvider).setPrimaryConversation(null);
-    setState(() => _selectedConversationId = null);
+    setState(() {
+      _selectedConversationId = null;
+      _jumpMessageId = null;
+    });
   }
 
   void _toggleSearch(bool open) {
+    _searchDebounce?.cancel();
+    _searchSeq++;
     setState(() {
       _searchOpen = open;
       if (!open) {
         _searchQuery = '';
+        _msgSearching = false;
+        _msgSearchHits = const <EchoMessage>[];
         _searchCtl.clear();
-        _msgSearchFuture = null;
       }
     });
     if (open) {
@@ -155,11 +172,37 @@ class _HomeShellState extends ConsumerState<HomeShell>
     }
   }
 
+  /// 对齐 Telegram `DialogsSearchAdapter.searchDialogs`：200ms 防抖 + 代次防乱序覆盖。
   void _onSearchChanged(String raw, EchoController ctrl) {
+    _searchDebounce?.cancel();
     final q = raw.trim();
     setState(() {
       _searchQuery = q;
-      _msgSearchFuture = q.isEmpty ? null : ctrl.searchMessages(q);
+      if (q.isEmpty) {
+        _searchSeq++;
+        _msgSearching = false;
+        _msgSearchHits = const <EchoMessage>[];
+      } else {
+        _msgSearching = true;
+      }
+    });
+    if (q.isEmpty) return;
+    final seq = ++_searchSeq;
+    _searchDebounce = Timer(const Duration(milliseconds: 200), () async {
+      try {
+        final hits = await ctrl.searchMessages(q, limit: 60);
+        if (!mounted || seq != _searchSeq || _searchQuery != q) return;
+        setState(() {
+          _msgSearching = false;
+          _msgSearchHits = hits;
+        });
+      } on Object {
+        if (!mounted || seq != _searchSeq) return;
+        setState(() {
+          _msgSearching = false;
+          _msgSearchHits = const <EchoMessage>[];
+        });
+      }
     });
   }
 
@@ -234,12 +277,25 @@ class _HomeShellState extends ConsumerState<HomeShell>
       },
       children: <Widget>[
         _KeepAlivePage(
-          child: _buildChatsTab(
-            context: context,
+          child: ChatsTab(
             ctrl: ctrl,
             prefs: prefs,
             wide: wide,
             bottomReserve: listBottomReserve,
+            scrollController: _chatsScroll,
+            selectedConversationId: _selectedConversationId,
+            searchOpen: _searchOpen,
+            searchController: _searchCtl,
+            searchFocus: _searchFocus,
+            searchQuery: _searchQuery,
+            msgSearching: _msgSearching,
+            msgSearchHits: _msgSearchHits,
+            onToggleSearch: _toggleSearch,
+            onSearchChanged: (v) => _onSearchChanged(v, ctrl),
+            onToggleDark: () =>
+                ref.read(uiPrefsProvider.notifier).toggleDark(),
+            onNewChat: () => _showNewChatSheet(context, ctrl),
+            onOpenConversation: _openConversation,
           ),
         ),
         _KeepAlivePage(
@@ -317,6 +373,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
                       : ChatPane(
                           key: ValueKey<String>(activeConversationId),
                           conversationId: activeConversationId,
+                          initialJumpMessageId: _jumpMessageId,
+                          jumpNonce: _jumpNonce,
                         ),
                 ),
               ],
@@ -384,6 +442,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
                           ),
                           conversationId: _selectedConversationId!,
                           onBack: _closeChat,
+                          initialJumpMessageId: _jumpMessageId,
+                          jumpNonce: _jumpNonce,
                         )
                       : const SizedBox.shrink(),
                 ),
@@ -410,251 +470,15 @@ class _HomeShellState extends ConsumerState<HomeShell>
         ),
       );
 
-  Widget _buildChatsTab({
-    required BuildContext context,
-    required EchoController ctrl,
-    required UiPrefs prefs,
-    required bool wide,
-    required double bottomReserve,
-  }) {
-    final topInset = MediaQuery.viewPaddingOf(context).top;
-    final q = _searchQuery.toLowerCase();
-    final acceptedConvs = ctrl.acceptedConversations;
-    final pendingReqs = ctrl.pendingRequests;
-    final filteredConvs = q.isEmpty
-        ? acceptedConvs
-        : acceptedConvs
-            .where(
-              (c) =>
-                  c.title.toLowerCase().contains(q) ||
-                  c.lastMessage.toLowerCase().contains(q) ||
-                  (c.peerEmail?.toLowerCase().contains(q) ?? false),
-            )
-            .toList();
-
-    return ColoredBox(
-      color: TelegramColors.bgApp,
-      child: Column(
-        children: <Widget>[
-          // 顶栏：常态干净展示标题+搜索/日夜/新建图标；点搜索原地平滑切入搜索框
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 180),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            child: _searchOpen
-                ? Container(
-                    key: const ValueKey<String>('chats-search-header'),
-                    color: TelegramColors.bgHeader,
-                    padding: EdgeInsets.fromLTRB(6, topInset + 6, 12, 8),
-                    child: Row(
-                      children: <Widget>[
-                        IconButton(
-                          tooltip: '返回',
-                          onPressed: () => _toggleSearch(false),
-                          icon: Icon(
-                            Icons.arrow_back_rounded,
-                            color: TelegramColors.textSecondary,
-                          ),
-                        ),
-                        Expanded(
-                          child: SearchFieldBox(
-                            controller: _searchCtl,
-                            focusNode: _searchFocus,
-                            hintText: '搜索对话或本地消息',
-                            onChanged: (v) => _onSearchChanged(v, ctrl),
-                            onCleared: () => _onSearchChanged('', ctrl),
-                          ),
-                        ),
-                      ],
-                    ),
-                  )
-                : TgActionBar(
-                    key: const ValueKey<String>('chats-normal-header'),
-                    topInset: topInset,
-                    title: 'QQectomy',
-                    subtitle:
-                        'Nostr ${ctrl.connectedRelayCount}/${ctrl.enabledRelayCount}'
-                        '  ·  ${ctrl.emailConfig.enabled ? (ctrl.emailConnected ? "邮箱已连" : "邮箱待机") : "邮箱未配"}',
-                    actions: <Widget>[
-                      TgActionBar.iconButton(
-                        icon: Icons.search_rounded,
-                        tooltip: '搜索',
-                        onPressed: () => _toggleSearch(true),
-                      ),
-                      TgActionBar.iconButton(
-                        icon: prefs.dark
-                            ? Icons.light_mode_outlined
-                            : Icons.dark_mode_outlined,
-                        tooltip: prefs.dark ? '切换浅色模式' : '切换夜间模式',
-                        onPressed: () =>
-                            ref.read(uiPrefsProvider.notifier).toggleDark(),
-                      ),
-                      TgActionBar.iconButton(
-                        icon: Icons.edit_outlined,
-                        tooltip: '新建私聊或加密小群',
-                        onPressed: () => _showNewChatSheet(context, ctrl),
-                      ),
-                    ],
-                  ),
-          ),
-          if (!prefs.disableDividers)
-            Container(height: 0.7, color: TelegramColors.divider),
-          Expanded(
-            child: RefreshIndicator(
-              onRefresh: ctrl.resumeSync,
-              color: TelegramColors.accent,
-              backgroundColor: TelegramColors.bgHeader,
-              child: acceptedConvs.isEmpty && pendingReqs.isEmpty && q.isEmpty
-                  ? ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: EdgeInsets.only(top: 100, bottom: bottomReserve),
-                      children: <Widget>[
-                        _EmptyConversations(
-                          onAdd: () => _showNewChatSheet(context, ctrl),
-                        ),
-                      ],
-                    )
-                  : ListView(
-                      controller: _chatsScroll,
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: EdgeInsets.only(bottom: bottomReserve),
-                      children: <Widget>[
-                        if (pendingReqs.isNotEmpty && q.isEmpty)
-                          MessageRequestsBanner(
-                            requests: pendingReqs,
-                            onRespond: (cid, action) =>
-                                ctrl.respondMessageRequest(
-                              conversationId: cid,
-                              action: action,
-                            ),
-                          ),
-                        for (int i = 0;
-                            i < filteredConvs.length;
-                            i++) ...<Widget>[
-                          ConversationRow(
-                            conversation: filteredConvs[i],
-                            selected: wide &&
-                                filteredConvs[i].id == _selectedConversationId,
-                            avatarPath: ctrl.avatarPathForConversation(
-                              filteredConvs[i],
-                            ),
-                            avatarCorners: prefs.avatarCorners,
-                            onTap: () => _openConversation(filteredConvs[i].id),
-                          ),
-                          if (!prefs.disableDividers &&
-                              i + 1 < filteredConvs.length)
-                            Container(
-                              height: 0.6,
-                              margin: const EdgeInsets.only(left: 76),
-                              color: TelegramColors.divider,
-                            ),
-                        ],
-                        if (q.isNotEmpty && _msgSearchFuture != null)
-                          FutureBuilder<List<EchoMessage>>(
-                            future: _msgSearchFuture,
-                            builder: (ctx, snap) {
-                              final hits = snap.data;
-                              if (hits == null || hits.isEmpty) {
-                                if (filteredConvs.isEmpty &&
-                                    snap.connectionState ==
-                                        ConnectionState.done) {
-                                  return Padding(
-                                    padding: const EdgeInsets.all(32),
-                                    child: Center(
-                                      child: Text(
-                                        '没有匹配的对话或消息',
-                                        style: TextStyle(
-                                          color: TelegramColors.textSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                  );
-                                }
-                                return const SizedBox.shrink();
-                              }
-                              return Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      16,
-                                      14,
-                                      16,
-                                      6,
-                                    ),
-                                    child: Text(
-                                      '本地消息记录 (${hits.length})',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
-                                        color: TelegramColors.accent,
-                                      ),
-                                    ),
-                                  ),
-                                  for (final m in hits)
-                                    ListTile(
-                                      dense: true,
-                                      title: Text(
-                                        m.senderName,
-                                        style: TextStyle(
-                                          color: TelegramColors.textPrimary,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      subtitle: Text(
-                                        m.body,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: TelegramColors.textSecondary,
-                                        ),
-                                      ),
-                                      trailing: Text(
-                                        switch (m.transport) {
-                                          TransportKind.p2p => 'P2P',
-                                          TransportKind.nostr => 'Nostr',
-                                          TransportKind.email => '邮箱',
-                                        },
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          color: TelegramColors.textMuted,
-                                        ),
-                                      ),
-                                      onTap: () =>
-                                          _openConversation(m.conversationId),
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Future<void> _showNewChatSheet(
     BuildContext context,
     EchoController ctrl,
   ) async {
     await showGlassSheet<void>(
       context: context,
-      builder: (sheetCtx) => Column(
-        mainAxisSize: MainAxisSize.min,
+      builder: (sheetCtx) => ListView(
+        shrinkWrap: true,
         children: <Widget>[
-          const SizedBox(height: 6),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: TelegramColors.textMuted.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          const SizedBox(height: 6),
           ListTile(
             leading: Icon(Icons.person_add_alt_1, color: TelegramColors.accent),
             title: Text(
@@ -683,6 +507,17 @@ class _HomeShellState extends ConsumerState<HomeShell>
             onTap: () {
               Navigator.pop(sheetCtx);
               _showCreateGroupDialog(context, ctrl);
+            },
+          ),
+          ListTile(
+            leading: Icon(Icons.smart_toy_outlined, color: TelegramColors.accent),
+            title: const Text('我的 Bot'),
+            subtitle: const Text('创建和管理个人 AI 自动回复'),
+            onTap: () {
+              Navigator.pop(sheetCtx);
+              Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const BotPage(),
+              ));
             },
           ),
           ListTile(
@@ -747,48 +582,6 @@ class _KeepAlivePageState extends State<_KeepAlivePage>
     super.build(context);
     return widget.child;
   }
-}
-
-class _EmptyConversations extends StatelessWidget {
-  const _EmptyConversations({required this.onAdd});
-  final VoidCallback onAdd;
-
-  @override
-  Widget build(BuildContext context) => Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.bolt, size: 54, color: TelegramColors.accent),
-              const SizedBox(height: 12),
-              Text(
-                '零服务器轻量 IM',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w600,
-                  color: TelegramColors.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Nostr 主力秒级端到端加密聊天，\n大附件或离线兜底自动走 QQ 邮箱 / 标准邮箱。',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  color: TelegramColors.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 18),
-              FilledButton.icon(
-                onPressed: onAdd,
-                icon: const Icon(Icons.person_add_alt_1),
-                label: const Text('添加第一位联系人'),
-              ),
-            ],
-          ),
-        ),
-      );
 }
 
 class _WideChatPlaceholder extends StatelessWidget {

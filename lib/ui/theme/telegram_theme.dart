@@ -407,11 +407,19 @@ ThemeData buildTelegramTheme({required TelegramPalette palette}) {
     ),
     popupMenuTheme: PopupMenuThemeData(
       color: palette.bgGlassPanel,
-      elevation: 0,
-      shadowColor: Colors.transparent,
+      elevation: 6,
+      shadowColor: Colors.black.withValues(alpha: dark ? 0.36 : 0.14),
       surfaceTintColor: Colors.transparent,
       textStyle: TextStyle(color: palette.textPrimary, fontSize: 15),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.09)
+              : Colors.black.withValues(alpha: 0.07),
+          width: 0.7,
+        ),
+      ),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: palette.bgGlassPanel,
@@ -420,11 +428,38 @@ ThemeData buildTelegramTheme({required TelegramPalette palette}) {
       shadowColor: Colors.transparent,
       surfaceTintColor: Colors.transparent,
       modalBackgroundColor: palette.bgGlassPanel,
+      dragHandleColor: palette.textMuted.withValues(alpha: 0.45),
+      dragHandleSize: const Size(36, 4),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
     ),
     dialogTheme: DialogThemeData(
-      elevation: 0,
-      shadowColor: Colors.transparent,
+      backgroundColor: palette.bgGlassPanel,
+      elevation: 8,
+      shadowColor: Colors.black.withValues(alpha: dark ? 0.42 : 0.16),
       surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+      actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+      titleTextStyle: TextStyle(
+        fontSize: 18,
+        fontWeight: FontWeight.w700,
+        color: palette.textPrimary,
+      ),
+      contentTextStyle: TextStyle(
+        fontSize: 14.5,
+        height: 1.42,
+        color: palette.textSecondary,
+      ),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(
+          color: dark
+              ? Colors.white.withValues(alpha: 0.09)
+              : Colors.black.withValues(alpha: 0.06),
+          width: 0.7,
+        ),
+      ),
     ),
     menuTheme: const MenuThemeData(
       style: MenuStyle(

@@ -30,19 +30,26 @@ impl EchoEngine {
         before_ts: Option<i64>,
         before_id: Option<String>,
         limit: Option<usize>,
+        around_id: Option<String>,
     ) -> Result<Value, String> {
+        let around = around_id.as_deref().filter(|s| !s.trim().is_empty());
         let (list, prewarm_peer) = {
             let st = self.storage.guard();
-            let list = st
-                .list_messages_page(
+            let list = if let Some(target_id) = around {
+                let half = (limit.unwrap_or(60) / 2).max(15);
+                st.list_messages_around(&conversation_id, target_id, half)
+                    .map_err(|e| e.to_string())?
+            } else {
+                st.list_messages_page(
                     &conversation_id,
                     before_ts,
                     before_id.as_deref(),
                     limit.unwrap_or(50),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            };
             // 打开私聊窗口最新一页时，若为已接受好友会话则静默预热 P2P（有 60s 冷却）
-            let prewarm_peer = if before_ts.is_none() {
+            let prewarm_peer = if before_ts.is_none() && around.is_none() {
                 conversation_id
                     .strip_prefix("dm:")
                     .and_then(|pk| {
@@ -67,11 +74,12 @@ impl EchoEngine {
         &self,
         query: String,
         limit: Option<usize>,
+        conversation_id: Option<String>,
     ) -> Result<Value, String> {
         let list = self
             .storage
             .guard()
-            .search_messages(&query, limit.unwrap_or(40))
+            .search_messages(&query, conversation_id.as_deref(), limit.unwrap_or(60))
             .map_err(|e| e.to_string())?;
         Ok(serde_json::to_value(list).unwrap())
     }

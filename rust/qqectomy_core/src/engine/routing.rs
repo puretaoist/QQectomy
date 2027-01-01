@@ -1,5 +1,37 @@
-use crate::models::{ContentKind, RoutePreference, TransportKind};
+use crate::models::{
+    ContentKind, ConversationKind, DeliveryPolicy, RoutePreference, TransportKind,
+};
 use crate::p2p::SMALL_MEDIA_NOSTR_LIMIT_BYTES;
+
+/// 私聊邮箱只是备用地址，群聊中的邮箱则可能是独立成员，不能静默丢弃。
+pub(super) fn apply_recipient_policy(
+    policy: DeliveryPolicy,
+    preference: RoutePreference,
+    kind: ConversationKind,
+    peers: &mut Vec<String>,
+    emails: &mut Vec<String>,
+) -> Result<(), String> {
+    if !policy.allows_email() {
+        if preference == RoutePreference::ForceEmail {
+            return Err("此消息不允许通过邮箱发送".into());
+        }
+        if kind == ConversationKind::Group
+            && preference == RoutePreference::Auto
+            && !emails.is_empty()
+        {
+            return Err("此消息禁止邮件投递，无法覆盖群内邮箱成员".into());
+        }
+        emails.clear();
+    }
+    if kind == ConversationKind::Group {
+        match preference {
+            RoutePreference::ForceNostr => emails.clear(),
+            RoutePreference::ForceEmail => peers.clear(),
+            RoutePreference::Auto => {}
+        }
+    }
+    Ok(())
+}
 
 /// 内容类型感知的路由计划（供单测与执行器共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +148,27 @@ pub fn plan_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipient_policy_preserves_direct_fallbacks_and_group_coverage() {
+        use ConversationKind::{Direct, Group};
+        use DeliveryPolicy::{NoEmail, Standard};
+        use RoutePreference::{Auto, ForceEmail, ForceNostr};
+        let recipients = |policy, pref, kind| {
+            let mut peers = vec!["peer".to_owned()];
+            let mut emails = vec!["mail@example.invalid".to_owned()];
+            apply_recipient_policy(policy, pref, kind, &mut peers, &mut emails)
+                .map(|_| (peers.len(), emails.len()))
+        };
+        assert_eq!(recipients(Standard, Auto, Direct).unwrap(), (1, 1));
+        assert_eq!(recipients(Standard, Auto, Group).unwrap(), (1, 1));
+        assert_eq!(recipients(Standard, ForceEmail, Group).unwrap(), (0, 1));
+        assert_eq!(recipients(NoEmail, Auto, Direct).unwrap(), (1, 0));
+        assert_eq!(recipients(NoEmail, ForceNostr, Group).unwrap(), (1, 0));
+        assert!(recipients(NoEmail, Auto, Group).is_err());
+        assert!(recipients(NoEmail, ForceEmail, Direct).is_err());
+        assert!(recipients(NoEmail, ForceEmail, Group).is_err());
+    }
 
     #[test]
     fn offline_text_and_media_keep_distinct_fallbacks() {

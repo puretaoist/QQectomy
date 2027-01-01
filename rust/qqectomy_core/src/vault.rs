@@ -320,8 +320,19 @@ impl SecretVault {
         account_dir: &Path,
         secrets: &AccountSecrets,
     ) -> Result<(), VaultError> {
-        fs::create_dir_all(account_dir).map_err(|e| VaultError::Io(e.to_string()))?;
-        let plain = serde_json::to_vec(secrets).map_err(|e| VaultError::Serde(e.to_string()))?;
+        self.save_record(&Self::vault_file(account_dir), &VAULT_MAGIC, secrets)
+    }
+
+    pub(crate) fn save_record(
+        &self,
+        target: &Path,
+        scope: &[u8],
+        record: &impl Serialize,
+    ) -> Result<(), VaultError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| VaultError::Io(e.to_string()))?;
+        }
+        let plain = serde_json::to_vec(record).map_err(|e| VaultError::Serde(e.to_string()))?;
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
         let cipher = XChaCha20Poly1305::new((&self.master_key).into());
@@ -330,22 +341,26 @@ impl SecretVault {
                 XNonce::from_slice(&nonce),
                 Payload {
                     msg: &plain,
-                    aad: &VAULT_MAGIC,
+                    aad: scope,
                 },
             )
-            .map_err(|_| VaultError::Crypto("加密 secrets.vault 失败".to_string()))?;
+            .map_err(|_| VaultError::Crypto("保险箱记录加密失败".to_string()))?;
 
         let mut blob = Vec::with_capacity(VAULT_MAGIC.len() + 24 + ct.len());
         blob.extend_from_slice(&VAULT_MAGIC);
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ct);
 
-        let target = Self::vault_file(account_dir);
-        let tmp = account_dir.join("secrets.vault.tmp");
-        fs::write(&tmp, &blob).map_err(|e| VaultError::Io(e.to_string()))?;
-        restrict_file_permissions(&tmp);
-        fs::rename(&tmp, &target).map_err(|e| VaultError::Io(e.to_string()))?;
-        restrict_file_permissions(&target);
+        let tmp = target.with_extension("vault.tmp");
+        let write = fs::write(&tmp, &blob).and_then(|_| {
+            restrict_file_permissions(&tmp);
+            fs::rename(&tmp, target)
+        });
+        if let Err(e) = write {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Io(e.to_string()));
+        }
+        restrict_file_permissions(target);
         Ok(())
     }
 
@@ -353,13 +368,21 @@ impl SecretVault {
         &self,
         account_dir: &Path,
     ) -> Result<Option<AccountSecrets>, VaultError> {
-        let target = Self::vault_file(account_dir);
-        if !target.exists() {
-            return Ok(None);
-        }
-        let blob = fs::read(&target).map_err(|e| VaultError::Io(e.to_string()))?;
+        self.load_record(&Self::vault_file(account_dir), &VAULT_MAGIC)
+    }
+
+    pub(crate) fn load_record<T: serde::de::DeserializeOwned>(
+        &self,
+        target: &Path,
+        scope: &[u8],
+    ) -> Result<Option<T>, VaultError> {
+        let blob = match fs::read(target) {
+            Ok(blob) => blob,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(VaultError::Io(e.to_string())),
+        };
         if blob.len() < VAULT_MAGIC.len() + 24 + 16 || blob[..8] != VAULT_MAGIC {
-            return Err(VaultError::Crypto("secrets.vault 文件头无效或已损坏".to_string()));
+            return Err(VaultError::Crypto("保险箱文件头无效或已损坏".to_string()));
         }
         let nonce = &blob[8..32];
         let ct = &blob[32..];
@@ -369,11 +392,11 @@ impl SecretVault {
                 XNonce::from_slice(nonce),
                 Payload {
                     msg: ct,
-                    aad: &VAULT_MAGIC,
+                    aad: scope,
                 },
             )
-            .map_err(|_| VaultError::Crypto("secrets.vault 解密或完整性校验失败".to_string()))?;
-        let secrets: AccountSecrets =
+            .map_err(|_| VaultError::Crypto("保险箱解密或完整性校验失败".to_string()))?;
+        let secrets: T =
             serde_json::from_slice(&plain).map_err(|e| VaultError::Serde(e.to_string()))?;
         Ok(Some(secrets))
     }
@@ -443,6 +466,33 @@ mod tests {
         let p = std::env::temp_dir().join(format!("qqectomy_vault_{tag}_{nanos}"));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn bot_record_is_encrypted_and_bound_to_account() {
+        let dir = tmp_dir("bot");
+        let vault = SecretVault::open(&dir).unwrap();
+        let file = dir.join("account").join("assistant.vault");
+        let value = serde_json::json!({"key":"fictional-test-value", "enabled":true});
+        vault.save_record(&file, b"bot:alice", &value).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&fs::read(&file).unwrap()).contains("fictional-test-value")
+        );
+        assert!(vault
+            .load_record::<serde_json::Value>(&file, b"bot:bob")
+            .is_err());
+        assert_eq!(
+            vault
+                .load_record::<serde_json::Value>(&file, b"bot:alice")
+                .unwrap(),
+            Some(value)
+        );
+        assert!(vault.load_account_secrets(&dir).unwrap().is_none());
+        let target = dir.join("occupied.vault");
+        fs::create_dir(&target).unwrap();
+        assert!(vault.save_record(&target, b"bot", &true).is_err());
+        assert!(!target.with_extension("vault.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

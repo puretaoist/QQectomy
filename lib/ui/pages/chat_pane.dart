@@ -16,11 +16,11 @@ import '../../api/lottie_catalog.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_info_sheets.dart';
-import '../widgets/chat_wallpaper.dart';
+import '../widgets/chat_message_list.dart';
+import '../widgets/chat_search_bar.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/media_viewers.dart';
 import '../widgets/message_action_popup.dart';
-import '../widgets/message_bubble.dart';
 import '../widgets/sticker_panel.dart';
 import '../widgets/tg_animations.dart';
 import '../widgets/tg_chat_header.dart';
@@ -32,11 +32,15 @@ class ChatPane extends ConsumerStatefulWidget {
     required this.conversationId,
     this.onBack,
     this.active = true,
+    this.initialJumpMessageId,
+    this.jumpNonce = 0,
   });
 
   final String conversationId;
   final VoidCallback? onBack;
   final bool active;
+  final String? initialJumpMessageId;
+  final int jumpNonce;
 
   @override
   ConsumerState<ChatPane> createState() => _ChatPaneState();
@@ -79,6 +83,15 @@ class _ChatPaneState extends ConsumerState<ChatPane>
   bool _appInForeground = true;
   bool _searching = false;
   String _searchQuery = '';
+  Timer? _searchDebounce;
+  int _searchReqId = 0;
+  bool _searchLoading = false;
+  List<EchoMessage> _searchHits = const <EchoMessage>[];
+  int _searchHitIdx = 0;
+  bool _searchListMode = false;
+  String? _highlightMessageId;
+  Timer? _highlightTimer;
+  final Map<String, GlobalKey> _msgKeys = <String, GlobalKey>{};
   Timer? _draftTimer;
   late final EchoController _controller;
   late final String _draftAccount;
@@ -127,6 +140,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         widget.conversationId != cid ||
         _controller.identity?.pubkeyHex != _draftAccount) {
       return;
+    }
+    if (widget.initialJumpMessageId != null) {
+      unawaited(_jumpToMessage(widget.initialJumpMessageId!));
     }
     final draft = await _controller.getDraft(cid);
     if (!mounted ||
@@ -190,8 +206,17 @@ class _ChatPaneState extends ConsumerState<ChatPane>
       _showStickers = false;
       _oldestId = null;
       _loadingOlder = false;
+      _searchDebounce?.cancel();
+      _searchReqId++;
       _searching = false;
       _searchQuery = '';
+      _searchLoading = false;
+      _searchHits = const <EchoMessage>[];
+      _searchHitIdx = 0;
+      _searchListMode = false;
+      _highlightTimer?.cancel();
+      _highlightMessageId = null;
+      _msgKeys.clear();
       _searchCtl.clear();
       _seenIds.clear();
       _atBottom = true;
@@ -201,13 +226,154 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         if (!mounted) return;
         unawaited(_initConversation(widget.conversationId));
       });
+    } else if (widget.initialJumpMessageId != null &&
+        widget.jumpNonce != oldWidget.jumpNonce) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_jumpToMessage(widget.initialJumpMessageId!));
+      });
     }
+  }
+
+  GlobalKey _keyForMessage(String id) {
+    if (_msgKeys.length > 320) {
+      _msgKeys.clear();
+    }
+    return _msgKeys.putIfAbsent(id, GlobalKey.new);
+  }
+
+  void _onSearchChanged(String raw) {
+    _searchDebounce?.cancel();
+    final q = raw.trim();
+    setState(() {
+      _searchQuery = raw;
+      if (q.isEmpty) {
+        _searchReqId++;
+        _searchLoading = false;
+        _searchHits = const <EchoMessage>[];
+        _searchHitIdx = 0;
+        _searchListMode = false;
+      } else {
+        _searchLoading = true;
+      }
+    });
+    if (q.isEmpty) return;
+    final reqId = ++_searchReqId;
+    _searchDebounce = Timer(const Duration(milliseconds: 180), () {
+      unawaited(_runChatSearch(q, reqId));
+    });
+  }
+
+  Future<void> _runChatSearch(String q, int reqId) async {
+    final cid = widget.conversationId;
+    try {
+      final hits = await _controller.searchMessages(
+        q,
+        conversationId: cid,
+        limit: 120,
+      );
+      if (!mounted ||
+          widget.conversationId != cid ||
+          !_searching ||
+          reqId != _searchReqId) {
+        return;
+      }
+      setState(() {
+        _searchLoading = false;
+        _searchHits = hits;
+        _searchHitIdx = 0;
+        if (hits.isEmpty) _searchListMode = false;
+      });
+      if (hits.isNotEmpty && !_searchListMode) {
+        unawaited(_jumpToMessage(hits.first.id));
+      }
+    } on Object {
+      if (!mounted || reqId != _searchReqId) return;
+      setState(() {
+        _searchLoading = false;
+        _searchHits = const <EchoMessage>[];
+      });
+    }
+  }
+
+  void _jumpToHitIndex(int index) {
+    if (_searchHits.isEmpty) return;
+    final clamped = index.clamp(0, _searchHits.length - 1);
+    setState(() {
+      _searchHitIdx = clamped;
+      _searchListMode = false;
+    });
+    unawaited(_jumpToMessage(_searchHits[clamped].id));
+  }
+
+  Future<void> _jumpToMessage(String targetId) async {
+    final cid = widget.conversationId;
+    final ok = await _controller.loadMessagesAround(cid, targetId);
+    if (!mounted || widget.conversationId != cid || !ok) return;
+    _highlightTimer?.cancel();
+    setState(() => _highlightMessageId = targetId);
+    _highlightTimer = Timer(const Duration(milliseconds: 1800), () {
+      if (mounted && _highlightMessageId == targetId) {
+        setState(() => _highlightMessageId = null);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || widget.conversationId != cid) return;
+      _scrollToLoadedMessage(targetId, 0);
+    });
+  }
+
+  void _scrollToLoadedMessage(String targetId, int attempt) {
+    if (!mounted || !_scroll.hasClients) return;
+    final ctx = _msgKeys[targetId]?.currentContext;
+    if (ctx != null) {
+      unawaited(
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.45,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+      return;
+    }
+    if (attempt >= 4) return;
+    final msgs = _controller.messagesOf(widget.conversationId);
+    final idx = msgs.indexWhere((m) => m.id == targetId);
+    if (idx < 0) return;
+    final revIdx = msgs.length - 1 - idx;
+    final maxExt = _scroll.position.maxScrollExtent;
+    final frac = msgs.length <= 1 ? 0.0 : revIdx / (msgs.length - 1);
+    final targetOffset = (frac * maxExt).clamp(0.0, maxExt);
+    _scroll.jumpTo(targetOffset);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollToLoadedMessage(targetId, attempt + 1);
+    });
+  }
+
+  void _exitSearch() {
+    _searchDebounce?.cancel();
+    _searchReqId++;
+    _searchFocus.unfocus();
+    setState(() {
+      _searching = false;
+      _searchQuery = '';
+      _searchLoading = false;
+      _searchHits = const <EchoMessage>[];
+      _searchHitIdx = 0;
+      _searchListMode = false;
+      _searchCtl.clear();
+    });
+    _measureComposer();
+    _reportVisibility();
   }
 
   @override
   void dispose() {
     _flushDraft();
     _draftTimer?.cancel();
+    _searchDebounce?.cancel();
+    _highlightTimer?.cancel();
     _controller.updateConversationVisibility(
       conversationId: widget.conversationId,
       attached: false,
@@ -525,16 +691,11 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         _reportVisibility(allMsgs);
       }
     });
-    final q = _searchQuery.trim().toLowerCase();
-    final msgs = q.isEmpty
-        ? allMsgs
-        : allMsgs
-            .where(
-              (m) =>
-                  m.body.toLowerCase().contains(q) ||
-                  (m.attachmentName?.toLowerCase().contains(q) ?? false),
-            )
-            .toList(growable: false);
+    final msgs = allMsgs;
+    final activeHighlightQuery =
+        _searching && _searchQuery.trim().isNotEmpty ? _searchQuery.trim() : null;
+    final showSearchList =
+        _searching && _searchListMode && _searchHits.isNotEmpty;
 
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final listTopPad = topInset + TgChatHeader.totalHeight + 8;
@@ -548,138 +709,46 @@ class _ChatPaneState extends ConsumerState<ChatPane>
         ? (p2pPeer.rttMs != null ? 'P2P 直连 · ${p2pPeer.rttMs}ms' : 'P2P 直连')
         : '';
 
-    return ColoredBox(
-      color: TelegramColors.bgChat,
-      child: Stack(
-        children: <Widget>[
-          // 1. 全屏铺底聊天壁纸 + 反向消息流（从顶栏和输入栏毛玻璃下方穿过）
-          Positioned.fill(
-            child: ChatWallpaperBackground(
-              wallpaperId: prefs.wallpaperId,
-              child: msgs.isEmpty
-                  ? Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.28),
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        child: Text(
-                          q.isNotEmpty ? '没有匹配的聊天记录' : '暂无消息，输入内容开始加密对话',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                          ),
-                        ),
-                      ),
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_searching) _exitSearch();
+        },
+      },
+      child: ColoredBox(
+        color: TelegramColors.bgChat,
+        child: Stack(
+          children: <Widget>[
+            // 1. 全屏铺底聊天壁纸 + 反向消息流（搜索态保留完整上下文，或切入 Telegram 列表视图）
+            Positioned.fill(
+              child: showSearchList
+                  ? TgChatSearchResultList(
+                      hits: _searchHits,
+                      query: _searchQuery,
+                      topPadding: listTopPad,
+                      bottomPadding: listBottomPad,
+                      avatarCorners: prefs.avatarCorners,
+                      avatarPathForSender: ctrl.avatarPathForSenderId,
+                      onSelectHit: _jumpToHitIndex,
                     )
-                  : NotificationListener<ScrollNotification>(
-                      onNotification: (n) {
-                        if (n is ScrollStartNotification &&
-                            n.dragDetails != null) {
-                          FocusScope.of(context).unfocus();
-                        }
-                        return false;
-                      },
-                      child: ListView.builder(
-                        key: ValueKey<String>(
-                            'msglist-${widget.conversationId}'),
-                        controller: _scroll,
-                        reverse: true,
-                        padding: EdgeInsets.only(
-                          top: listTopPad,
-                          bottom: listBottomPad,
-                        ),
-                        itemCount: msgs.length + (_loadingOlder ? 1 : 0),
-                        itemBuilder: (ctx, revIdx) {
-                          if (_loadingOlder && revIdx == msgs.length) {
-                            return const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 12),
-                              child: Center(
-                                child: SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }
-                          final idx = msgs.length - 1 - revIdx;
-                          final cur = msgs[idx];
-                          final prev = idx > 0 ? msgs[idx - 1] : null;
-                          final next =
-                              idx + 1 < msgs.length ? msgs[idx + 1] : null;
-
-                          final showDateChip = prev == null ||
-                              !_sameDay(prev.createdAt, cur.createdAt);
-                          final isFirst = showDateChip ||
-                              prev.senderId != cur.senderId ||
-                              prev.outgoing != cur.outgoing ||
-                              (cur.createdAt - prev.createdAt).abs() > 180;
-                          final isLast = next == null ||
-                              !_sameDay(cur.createdAt, next.createdAt) ||
-                              next.senderId != cur.senderId ||
-                              next.outgoing != cur.outgoing ||
-                              (next.createdAt - cur.createdAt).abs() > 180;
-
-                          final animate = _shouldAnimate(cur);
-
-                          Widget bubble = Builder(
-                            builder: (bCtx) => PressableScale(
-                              scale: 0.985,
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.translucent,
-                                onTap: () => _openBubbleMenu(bCtx, cur, ctrl),
-                                child: MessageBubble(
-                                  message: cur,
-                                  onLongPress: () =>
-                                      _openBubbleMenu(bCtx, cur, ctrl),
-                                  showSender:
-                                      conv?.kind == ConversationKind.group,
-                                  isFirst: isFirst,
-                                  isLast: isLast,
-                                  bubbleRadius: prefs.bubbleRadius,
-                                  avatarCorners: prefs.avatarCorners,
-                                  timeWithSeconds: prefs.timeWithSeconds,
-                                  avatarPath: ctrl.avatarPathForSenderId(
-                                    cur.senderId,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          );
-
-                          bubble = BubbleEntrance(
-                            key: ValueKey<String>('be-${cur.id}'),
-                            animate: animate,
-                            alignment: cur.outgoing
-                                ? Alignment.bottomRight
-                                : Alignment.centerLeft,
-                            slideBegin: cur.outgoing
-                                ? const Offset(0, 0.16)
-                                : const Offset(0, 0.06),
-                            scaleBegin: cur.outgoing ? 0.78 : 0.9,
-                            child: bubble,
-                          );
-
-                          if (!showDateChip) return bubble;
-                          return Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              _DateChip(unixSecs: cur.createdAt),
-                              bubble,
-                            ],
-                          );
-                        },
-                      ),
+                  : ChatMessageList(
+                      conversationId: widget.conversationId,
+                      messages: msgs,
+                      isGroup: conv?.kind == ConversationKind.group,
+                      prefs: prefs,
+                      scrollController: _scroll,
+                      topPadding: listTopPad,
+                      bottomPadding: listBottomPad,
+                      loadingOlder: _loadingOlder,
+                      highlightQuery: activeHighlightQuery,
+                      highlightMessageId: _highlightMessageId,
+                      keyForMessage: _keyForMessage,
+                      shouldAnimate: _shouldAnimate,
+                      avatarPathForSender: ctrl.avatarPathForSenderId,
+                      onOpenBubbleMenu: (bCtx, cur) =>
+                          _openBubbleMenu(bCtx, cur, ctrl),
                     ),
             ),
-          ),
 
           // 2. 状态栏顶部柔和暗渐变（防止亮壁纸吞掉状态栏图标）
           if (topInset > 0)
@@ -724,27 +793,28 @@ class _ChatPaneState extends ConsumerState<ChatPane>
                   ? null
                   : (r) => ctrl.setRoutePreference(widget.conversationId, r),
               onStartSearch: () {
-                setState(() => _searching = true);
+                setState(() {
+                  _searching = true;
+                  _showStickers = false;
+                });
+                _measureComposer();
                 WidgetsBinding.instance.addPostFrameCallback((_) {
                   if (mounted) _searchFocus.requestFocus();
                 });
               },
-              onExitSearch: () {
-                _searchFocus.unfocus();
-                _searchCtl.clear();
-                setState(() {
-                  _searching = false;
-                  _searchQuery = '';
-                });
-              },
+              onExitSearch: _exitSearch,
               onShowInfo: conv == null
                   ? null
                   : () => showConversationInfoSheet(context, ctrl, conv),
               searching: _searching,
               searchController: _searchCtl,
               searchFocus: _searchFocus,
-              onSearchChanged: (v) => setState(() => _searchQuery = v),
-              searchMatchLabel: q.isEmpty ? null : '${msgs.length} 条',
+              onSearchChanged: _onSearchChanged,
+              onSearchSubmitted: (_) {
+                if (_searchHits.isNotEmpty) {
+                  _jumpToHitIndex((_searchHitIdx + 1) % _searchHits.length);
+                }
+              },
             ),
           ),
 
@@ -765,67 +835,9 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               left: 12,
               right: 70,
               bottom: listBottomPad + 4,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  for (final tr in activeTransfers)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: GlassSurface.capsule(
-                        radius: 16,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: <Widget>[
-                            Icon(
-                              tr.outgoing
-                                  ? Icons.upload_rounded
-                                  : Icons.download_rounded,
-                              size: 18,
-                              color: TelegramColors.accent,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(
-                                    'P2P ${tr.outgoing ? "发送" : "接收"} ${tr.fileName} (${(tr.fraction * 100).round()}%)',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      color: TelegramColors.textPrimary,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  LinearProgressIndicator(
-                                    value: tr.fraction,
-                                    minHeight: 3,
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: '取消 P2P 传输',
-                              visualDensity: VisualDensity.compact,
-                              icon: Icon(
-                                Icons.close_rounded,
-                                size: 17,
-                                color: TelegramColors.textSecondary,
-                              ),
-                              onPressed: () =>
-                                  ctrl.cancelP2pTransfer(tr.transferId),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
+              child: ActiveTransfersOverlay(
+                transfers: activeTransfers,
+                onCancel: ctrl.cancelP2pTransfer,
               ),
             ),
 
@@ -841,7 +853,26 @@ class _ChatPaneState extends ConsumerState<ChatPane>
               },
               child: SizeChangedLayoutNotifier(
                 key: _composerKey,
-                child: conv?.leftOrRemoved == true
+                child: _searching
+                    ? TgChatSearchBottomBar(
+                        query: _searchQuery,
+                        loading: _searchLoading,
+                        totalHits: _searchHits.length,
+                        currentIndex: _searchHitIdx,
+                        listMode: _searchListMode,
+                        onPrevOlder: _searchHits.isNotEmpty &&
+                                _searchHitIdx + 1 < _searchHits.length
+                            ? () => _jumpToHitIndex(_searchHitIdx + 1)
+                            : null,
+                        onNextNewer:
+                            _searchHits.isNotEmpty && _searchHitIdx > 0
+                                ? () => _jumpToHitIndex(_searchHitIdx - 1)
+                                : null,
+                        onToggleListMode: () => setState(
+                          () => _searchListMode = !_searchListMode,
+                        ),
+                      )
+                    : conv?.leftOrRemoved == true
                     ? Padding(
                         padding: EdgeInsets.fromLTRB(
                           12,
@@ -923,52 +954,6 @@ class _ChatPaneState extends ConsumerState<ChatPane>
           ),
         ],
       ),
-    );
-  }
-
-  static bool _sameDay(int a, int b) {
-    final da = DateTime.fromMillisecondsSinceEpoch(a * 1000);
-    final db = DateTime.fromMillisecondsSinceEpoch(b * 1000);
-    return da.year == db.year && da.month == db.month && da.day == db.day;
-  }
-}
-
-class _DateChip extends StatelessWidget {
-  const _DateChip({required this.unixSecs});
-  final int unixSecs;
-
-  @override
-  Widget build(BuildContext context) {
-    final dt = DateTime.fromMillisecondsSinceEpoch(unixSecs * 1000);
-    final now = DateTime.now();
-    final String label;
-    if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-      label = '今天';
-    } else if (dt.year == now.year) {
-      label = '${dt.month}月${dt.day}日';
-    } else {
-      label = '${dt.year}年${dt.month}月${dt.day}日';
-    }
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Center(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 3.5),
-          decoration: BoxDecoration(
-            color: TelegramColors.isDark
-                ? Colors.black.withValues(alpha: 0.36)
-                : Colors.black.withValues(alpha: 0.22),
-            borderRadius: BorderRadius.circular(TelegramMetrics.dateChipRadius),
-          ),
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: TelegramMetrics.fontDateChip,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-        ),
       ),
     );
   }

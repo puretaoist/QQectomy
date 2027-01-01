@@ -25,6 +25,25 @@ class TelegramSectionHeader extends StatelessWidget {
   );
 }
 
+/// 对齐 Telegram `TextInfoPrivacyCell`：分组卡片底部的浅灰说明文字。
+class TgSectionFooter extends StatelessWidget {
+  const TgSectionFooter({super.key, required this.text});
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(20, 7, 20, 4),
+    child: Text(
+      text,
+      style: TextStyle(
+        fontSize: 12.5,
+        height: 1.4,
+        color: TelegramColors.textSecondary,
+      ),
+    ),
+  );
+}
+
 class TgIconGradients {
   const TgIconGradients._();
 
@@ -158,39 +177,65 @@ class TgUserRow extends StatelessWidget {
     super.key,
     required this.leading,
     required this.title,
+    this.titleWidget,
     this.subtitle,
+    this.subtitleColor,
     this.trailing,
     this.onTap,
+    this.onLongPress,
     this.compact = false,
   });
 
   final bool compact;
   final Widget leading;
   final String title;
+  final Widget? titleWidget;
   final String? subtitle;
+  final Color? subtitleColor;
   final Widget? trailing;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) => InkWell(
     onTap: onTap,
+    onLongPress: onLongPress,
     child: Container(
       height: compact ? 58 : 62,
-      padding: const EdgeInsets.only(left: 11, right: 14),
+      padding: const EdgeInsets.only(left: 12, right: 14),
       child: Row(
         children: <Widget>[
           leading,
           const SizedBox(width: 13),
           Expanded(
-            child: _rowLabels(
-              title,
-              subtitle,
-              titleStyle: TextStyle(
-                fontSize: compact ? 15.5 : 16,
-                fontWeight: FontWeight.w600,
-                color: TelegramColors.textPrimary,
-              ),
-              subtitleSize: compact ? 13 : 14,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                titleWidget ??
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: compact ? 15.5 : 16,
+                        fontWeight: FontWeight.w600,
+                        color: TelegramColors.textPrimary,
+                      ),
+                    ),
+                if (subtitle != null && subtitle!.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: compact ? 13 : 14,
+                      color: subtitleColor ?? TelegramColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
           if (trailing != null) ...<Widget>[
@@ -263,17 +308,16 @@ class TelegramTileGroup extends StatelessWidget {
     }
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: inset),
-      child: ClipRRect(
+      child: Material(
+        color: TelegramColors.isDark
+            ? TelegramColors.bgHeader
+            : TelegramColors.bgSidebar,
         borderRadius: BorderRadius.circular(radius),
-        child: ColoredBox(
-          color: TelegramColors.isDark
-              ? TelegramColors.bgHeader
-              : TelegramColors.bgSidebar,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: rows,
-          ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: rows,
         ),
       ),
     );
@@ -380,17 +424,32 @@ List<Widget> tgDialogActions(
   bool danger = false,
 }) => [
   TextButton(
+    style: TextButton.styleFrom(
+      foregroundColor: TelegramColors.textSecondary,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+    ),
     onPressed: () => Navigator.pop(dialogContext, false),
     child: const Text('取消'),
   ),
   FilledButton(
-    style: danger ? FilledButton.styleFrom(backgroundColor: TelegramColors.danger) : null,
+    style: FilledButton.styleFrom(
+      elevation: 0,
+      backgroundColor: danger ? TelegramColors.danger : TelegramColors.accent,
+      foregroundColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+      minimumSize: const Size(0, 36),
+    ),
     onPressed: enabled ? () => Navigator.pop(dialogContext, true) : null,
-    child: Text(confirmLabel),
+    child: Text(
+      confirmLabel,
+      style: const TextStyle(fontWeight: FontWeight.w600),
+    ),
   ),
 ];
 
-/// 通用单输入框确认弹窗（自动管理 controller 生命周期）。
+/// 通用单输入框确认弹窗（自动管理 controller 生命周期，支持回车确认）。
 Future<String?> showTgPromptDialog(
   BuildContext context, {
   required String title,
@@ -412,6 +471,8 @@ Future<String?> showTgPromptDialog(
           autofocus: true,
           obscureText: obscureText,
           keyboardType: keyboardType,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => Navigator.pop(dlgCtx, true),
           decoration: InputDecoration(labelText: label, hintText: hintText),
         ),
         actions: tgDialogActions(dlgCtx, confirmLabel),

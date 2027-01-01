@@ -4,6 +4,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'api/echo_controller.dart';
+import 'features/ai/ai_binding.dart';
 import 'ui/pages/home_shell.dart';
 import 'ui/prefs/ui_prefs.dart';
 import 'ui/theme/telegram_theme.dart';
@@ -42,6 +43,7 @@ class _EchoAppState extends ConsumerState<EchoApp> {
     final palette = applyThemePalette(ref);
     final prefs = ref.watch(uiPrefsProvider);
     final ctrl = ref.watch(echoControllerProvider);
+    ref.watch(botSessionProvider);
 
     return MaterialApp(
       title: 'QQectomy',

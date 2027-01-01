@@ -1,29 +1,32 @@
+mod pipeline;
+mod small_media;
+#[cfg(test)]
+mod tests;
+
+use self::small_media::calc_rumor_overhead_bytes;
+#[cfg(test)]
+pub(super) use self::small_media::encode_small_media_payloads;
+pub(super) use self::small_media::{
+    encode_small_media_payloads_with_overhead, fulfill_media_fetch,
+};
 use super::{classify_content_kind, connections, plan_route, EchoEngine, EngineLock, RoutePlan};
 use crate::crypto::{sha256_hex, EchoKeyPair};
-use crate::email::{send_email, OutgoingEmail};
 use crate::models::{
-    ContentDescriptor, ContentKind, Conversation, ConversationKind, CoreEvent, EmailConfig,
-    Message, MessageStatus, RoutePreference, TransportKind,
+    ContentDescriptor, ContentKind, Conversation, ConversationKind, CoreEvent, DeliveryOptions,
+    EmailConfig, Message, MessageStatus, RoutePreference, TransportKind,
 };
 use crate::nostr::{
     build_nip17_gift_wraps_ext, now_unix_secs, NostrError, NostrEvent, NostrPool, PublishError,
 };
-use crate::p2p::{
-    infer_mime_type, NostrFileManifest, NostrInlineMedia, NostrInlineMediaChunk, NostrMediaRef,
-    P2pChatText, P2pError, P2pFileOffer, P2pNode, NOSTR_FILE_MANIFEST_PREFIX,
-    NOSTR_MEDIA_REF_PREFIX, NOSTR_SMALL_MEDIA_CHUNK_BYTES, NOSTR_SMALL_MEDIA_CHUNK_PREFIX,
-    NOSTR_SMALL_MEDIA_PREFIX, SMALL_MEDIA_NOSTR_LIMIT_BYTES,
-};
+use crate::p2p::{infer_mime_type, P2pChatText, P2pNode};
 use crate::social::{SocialControl, SOCIAL_CTRL_PREFIX};
 use crate::storage::Storage;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 type Attachment = (ContentDescriptor, Vec<u8>, PathBuf);
 type Completion = Box<dyn FnOnce(Result<(), PublishError>) + Send>;
@@ -111,14 +114,20 @@ fn split_completion(completion: Completion) -> (Completion, Completion) {
     (callback(), callback())
 }
 
+pub(super) enum SendIntent {
+    New(DeliveryOptions),
+    Retry(String),
+}
+
 struct Delivery {
+    options: DeliveryOptions,
     storage: Arc<Mutex<Storage>>,
     account_media: PathBuf,
     events: Arc<Mutex<VecDeque<CoreEvent>>>,
     last_smtp: Arc<Mutex<Option<Instant>>>,
     nostr_pool: Arc<Mutex<Option<NostrPool>>>,
     p2p_fail_cooldown: Arc<Mutex<std::collections::HashMap<String, connections::P2pFailureRecord>>>,
-    email_cfg: EmailConfig,
+    email_cfg: Option<EmailConfig>,
     keys: EchoKeyPair,
     conversation: Conversation,
     message_id: String,
@@ -302,35 +311,13 @@ impl EchoEngine {
         route_override: Option<RoutePreference>,
         send_original: bool,
     ) -> Result<Value, String> {
-        self.send_message_with_id(
+        self.send_context().send_with_intent(
             conversation_id,
             body,
             attachment_path,
             attachment_name,
             route_override,
-            None,
-            send_original,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn send_message_with_id(
-        &self,
-        conversation_id: String,
-        body: String,
-        attachment_path: Option<String>,
-        attachment_name: Option<String>,
-        route_override: Option<RoutePreference>,
-        existing_id: Option<String>,
-        send_original: bool,
-    ) -> Result<Value, String> {
-        self.send_context().send_with_id(
-            conversation_id,
-            body,
-            attachment_path,
-            attachment_name,
-            route_override,
-            existing_id,
+            SendIntent::New(DeliveryOptions::default()),
             None,
             send_original,
         )
@@ -368,14 +355,14 @@ pub(super) struct SendContext {
 
 impl SendContext {
     #[allow(clippy::too_many_arguments)]
-    pub fn send_with_id(
+    pub(super) fn send_with_intent(
         &self,
         conversation_id: String,
         body: String,
         attachment_path: Option<String>,
         attachment_name: Option<String>,
         route_override: Option<RoutePreference>,
-        existing_id: Option<String>,
+        intent: SendIntent,
         expected_media: Option<&Path>,
         send_original: bool,
     ) -> Result<Value, String> {
@@ -385,7 +372,17 @@ impl SendContext {
             return Err("消息内容与附件不能同时为空".to_string());
         }
 
-        let (conv, email_cfg, display_name, account_media, kp, pending, original_time) = {
+        let (
+            conv,
+            email_cfg,
+            display_name,
+            account_media,
+            kp,
+            pending,
+            original_time,
+            existing_id,
+            options,
+        ) = {
             let st = self.storage.guard();
             if expected_media.is_some_and(|expected| st.media_dir() != expected) {
                 return Err("账号已切换，停止重试".into());
@@ -394,11 +391,24 @@ impl SendContext {
                 .get_conversation(&conversation_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "会话不存在".to_string())?;
-            let mut cfg = st.load_email_config().map_err(|e| e.to_string())?;
-            let auth = self.secrets.guard().email_auth_code.clone();
-            if !auth.is_empty() {
-                cfg.auth_code = auth;
-            }
+            let (existing_id, options) = match intent {
+                SendIntent::New(options) => (None, options),
+                SendIntent::Retry(id) => {
+                    let saved = st.delivery_options(&id).map_err(|e| e.to_string())?;
+                    (Some(id), saved)
+                }
+            };
+            // 无邮件权限时不加载 SMTP 凭据，所有降级路径复用同一份通道能力。
+            let cfg = if options.policy.allows_email() {
+                let mut cfg = st.load_email_config().map_err(|e| e.to_string())?;
+                let auth = self.secrets.guard().email_auth_code.clone();
+                if !auth.is_empty() {
+                    cfg.auth_code = auth;
+                }
+                (cfg.enabled && !cfg.email.is_empty() && !cfg.auth_code.is_empty()).then_some(cfg)
+            } else {
+                None
+            };
             let dn = st
                 .get_meta("display_name")
                 .ok()
@@ -426,6 +436,8 @@ impl SendContext {
                 keys,
                 pending,
                 original_time,
+                existing_id,
+                options,
             )
         };
 
@@ -599,17 +611,16 @@ impl SendContext {
             restrict_group_retry(&allowed, &mut nostr_recipients, &mut email_recipients)?;
         }
         let preference = route_override.unwrap_or(conv.preferred_route);
-        if conv.kind == ConversationKind::Group {
-            match preference {
-                RoutePreference::ForceNostr => email_recipients.clear(),
-                RoutePreference::ForceEmail => nostr_recipients.clear(),
-                RoutePreference::Auto => {}
-            }
-        }
+        super::routing::apply_recipient_policy(
+            options.policy,
+            preference,
+            conv.kind,
+            &mut nostr_recipients,
+            &mut email_recipients,
+        )?;
         let has_peer_pubkey = !nostr_recipients.is_empty();
         let has_peer_email = !email_recipients.is_empty();
-        let email_enabled =
-            email_cfg.enabled && !email_cfg.email.is_empty() && !email_cfg.auth_code.is_empty();
+        let email_enabled = email_cfg.is_some();
 
         let p2p_node_opt = p2p_node_handle;
         let p2p_status = p2p_node_opt
@@ -666,6 +677,7 @@ impl SendContext {
         let retry = existing_id.is_some();
         let unified_mid = existing_id.unwrap_or_else(|| next_message_id(now));
         let delivery = Delivery {
+            options,
             account_media,
             storage: self.storage.clone(),
             events: self.events.clone(),
@@ -698,1089 +710,6 @@ impl SendContext {
                 );
             }
         }
-        delivery.start(
-            &self.runtime,
-            display_name,
-            p2p_node_opt,
-            email_enabled,
-            mixed,
-            retry,
-        )
-    }
-}
-
-#[test]
-fn email_fallback_uses_structured_publish_error() {
-    use crate::nostr::{RelayFailure, RelayFailureKind};
-    assert!(PublishError::NoConnectedRelay.can_fallback_to_email());
-    assert!(PublishError::AllRelaysRejected {
-        message: "rejected".into(),
-        details: vec![RelayFailure {
-            relay: "wss://a".into(),
-            kind: RelayFailureKind::DefinitiveReject,
-            message: "blocked".into(),
-        }],
-    }
-    .can_fallback_to_email());
-    let unconfirmed = PublishError::Unconfirmed {
-        message: "timeout".into(),
-        details: vec![],
-    };
-    assert!(!unconfirmed.can_fallback_to_email());
-    assert!(unconfirmed.is_unconfirmed());
-    assert!(!PublishError::Failed {
-        message: "interrupted".into()
-    }
-    .can_fallback_to_email());
-}
-
-impl Delivery {
-    fn start(
-        self,
-        runtime: &tokio::runtime::Handle,
-        display_name: String,
-        node: Option<Arc<P2pNode>>,
-        email_enabled: bool,
-        mixed: bool,
-        retry: bool,
-    ) -> Result<Value, String> {
-        let transport = self.plan.primary;
-        let email = transport == TransportKind::Email;
-        let mut message = Message {
-            id: self.message_id.clone(),
-            conversation_id: self.conversation.id.clone(),
-            sender_id: if email {
-                self.email_cfg.email.clone()
-            } else {
-                self.keys.pubkey_hex()
-            },
-            sender_name: display_name,
-            body: self.body.clone(),
-            transport,
-            encrypted: !email
-                || (self.conversation.kind == ConversationKind::Direct
-                    && self.conversation.peer_pubkey.is_some()),
-            outgoing: true,
-            status: MessageStatus::Sending,
-            created_at: self.now,
-            attachment_name: self
-                .attachment
-                .as_ref()
-                .map(|(desc, _, _)| desc.file_name.clone()),
-            attachment_path: self
-                .attachment
-                .as_ref()
-                .map(|(_, _, path)| path.to_string_lossy().into_owned()),
-            attachment_size: self
-                .attachment
-                .as_ref()
-                .map_or(0, |(desc, _, _)| desc.size as i64),
-            error: None,
-            fallback_reason: self.plan.fallback_reason_hint.map(str::to_owned),
-        };
-        if mixed {
-            message.encrypted = false;
-            message.fallback_reason = Some("混合群聊：分别投递公钥成员和邮箱成员".into());
-            self.insert(&message, retry)?;
-            runtime.spawn(self.send_mixed(node, message.fallback_reason.clone()));
-            return Ok(serde_json::to_value(message).unwrap());
-        }
-        match transport {
-            TransportKind::P2p => {
-                let node = node.ok_or_else(|| "P2P 模块未就绪".to_string())?;
-                message.fallback_reason = None;
-                self.insert(&message, retry)?;
-                runtime.spawn(self.send_direct(node, email_enabled));
-            }
-            TransportKind::Nostr => {
-                self.insert(&message, retry)?;
-                let allow_email = self.plan.fallback == Some(TransportKind::Email) && email_enabled;
-                runtime.spawn(self.send_nostr(message.fallback_reason.clone(), allow_email));
-            }
-            TransportKind::Email => {
-                self.insert(&message, retry)?;
-                let manifest = self.plan.send_nostr_manifest_on_email;
-                runtime.spawn(self.send_email_fallback(
-                    message.fallback_reason.clone(),
-                    manifest,
-                    None,
-                ));
-            }
-        }
-        Ok(serde_json::to_value(message).unwrap())
-    }
-
-    // 账号切换或消息已送达时，停止后续降级，避免跨账号写入和重复发送。
-    fn update_status(
-        &self,
-        status: MessageStatus,
-        transport: TransportKind,
-        error: Option<&str>,
-        reason: Option<&str>,
-    ) -> bool {
-        let store = self.storage.guard();
-        if store.media_dir() != self.account_media.as_path() {
-            return false;
-        }
-        let Ok(Some(message)) =
-            store.update_message_status(&self.message_id, status, transport, error, reason)
-        else {
-            return false;
-        };
-        EchoEngine::push_event(&self.events, CoreEvent::MessageUpdated { message });
-        true
-    }
-
-    async fn send_nostr(self, reason: Option<String>, allow_email: bool) {
-        if !allow_email
-            || self.conversation.kind != ConversationKind::Direct
-            || self.email_recipients.is_empty()
-        {
-            self.queue_nostr(self.completion(TransportKind::Nostr, reason.as_deref()))
-                .await;
-            return;
-        }
-        match self.publish_nostr_once().await {
-            Ok(()) => self.finish(TransportKind::Nostr, Ok(()), reason.as_deref()),
-            Err(error) => {
-                // 连接池停止、超时、断线或限流都属于“可能已送达”，禁止自动补邮箱造成重复。
-                // 仅发布前无可用中继或全部中继明确永久拒收时才允许自动降级邮箱。
-                if !error.can_fallback_to_email() {
-                    let status = if error.is_unconfirmed() {
-                        MessageStatus::Unconfirmed
-                    } else {
-                        MessageStatus::Failed
-                    };
-                    self.update_status(
-                        status,
-                        TransportKind::Nostr,
-                        Some(&error.to_string()),
-                        reason.as_deref(),
-                    );
-                    return;
-                }
-                let reason = "Nostr 明确未投递，已自动降级邮箱";
-                if self.update_status(
-                    MessageStatus::Sending,
-                    TransportKind::Email,
-                    None,
-                    Some(reason),
-                ) {
-                    let manifest = self.plan.send_nostr_manifest_on_email;
-                    self.send_email_fallback(Some(reason.to_owned()), manifest, None)
-                        .await;
-                }
-            }
-        }
-    }
-
-    async fn publish_nostr_once(&self) -> Result<(), PublishError> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.queue_nostr(Box::new(move |result| {
-            let _ = tx.send(result);
-        }))
-        .await;
-        tokio::time::timeout(Duration::from_secs(95), rx)
-            .await
-            .map_err(|_| PublishError::Unconfirmed {
-                message: "中继确认超时，消息可能已送达".to_owned(),
-                details: Vec::new(),
-            })?
-            .map_err(|_| PublishError::Unconfirmed {
-                message: "Nostr 发布任务中断".to_owned(),
-                details: vec![],
-            })?
-    }
-
-    fn insert(&self, message: &Message, retry: bool) -> Result<(), String> {
-        let store = self.storage.guard();
-        if store.media_dir() != self.account_media.as_path() {
-            return Err("账号已切换，停止发送".into());
-        }
-        let ready = if retry {
-            store
-                .prepare_message_retry(&message.id, message.transport)
-                .map_err(|e| e.to_string())?
-                .is_some()
-        } else if self.conversation.kind == ConversationKind::Group {
-            store
-                .insert_group_message(message, &self.nostr_recipients, &self.email_recipients)
-                .map_err(|e| e.to_string())?
-        } else {
-            store.insert_message(message).map_err(|e| e.to_string())?
-        };
-        if !ready {
-            return Err("原消息不存在或已在投递，停止重复发送".into());
-        }
-        Ok(())
-    }
-
-    fn group_id(&self) -> Option<&str> {
-        self.conversation.id.strip_prefix("grp:")
-    }
-
-    fn group_title(&self) -> Option<&str> {
-        (self.conversation.kind == ConversationKind::Group)
-            .then_some(self.conversation.title.as_str())
-    }
-
-    fn wraps(&self, content: &str, include_self: bool) -> Result<Vec<NostrEvent>, String> {
-        crate::nostr::build_nip17_gift_wraps_at(
-            &self.keys,
-            &self.nostr_recipients,
-            content,
-            self.group_id(),
-            self.group_title(),
-            Some(&self.message_id),
-            include_self,
-            self.now,
-        )
-        .map(|(_, wraps)| wraps)
-        .map_err(|err| err.to_string())
-    }
-
-    fn rumor_overhead_bytes(&self) -> usize {
-        calc_rumor_overhead_bytes(
-            self.nostr_recipients.len(),
-            self.group_id(),
-            self.group_title(),
-            &self.message_id,
-        )
-    }
-
-    async fn message_wraps(&self) -> Result<Vec<NostrEvent>, String> {
-        let Some((descriptor, bytes, _)) = &self.attachment else {
-            return self.wraps(&self.body, true);
-        };
-        if !self.plan.inline_nostr_media {
-            return Err("大附件禁止经 Nostr 传输".to_string());
-        }
-        // 统一媒体 SHA-256 乐观引用：私聊对端已知持有同哈希资源时，只发 1 条轻量引用消息（对端若清缓存/换机未命中将自动回发 MediaFetch 补发）
-        if self.conversation.kind == ConversationKind::Direct && self.nostr_recipients.len() == 1 {
-            let peer = &self.nostr_recipients[0];
-            let peer_known = {
-                let st = self.storage.guard();
-                st.media_dir() == self.account_media.as_path()
-                    && st.peer_has_media(peer, &descriptor.sha256)
-            };
-            if peer_known {
-                let media_ref = NostrMediaRef {
-                    v: 1,
-                    message_id: self.message_id.clone(),
-                    body: self.body.clone(),
-                    descriptor: descriptor.clone(),
-                };
-                if let Ok(json) = serde_json::to_string(&media_ref) {
-                    let payload = format!("{NOSTR_MEDIA_REF_PREFIX}{json}");
-                    return self.wraps(&payload, true);
-                }
-            }
-        }
-        let payloads = encode_small_media_payloads_with_overhead(
-            &self.message_id,
-            &self.body,
-            descriptor,
-            bytes,
-            self.rumor_overhead_bytes(),
-        )?;
-        // 多片小媒体不再给自己重复发 48 份本体副本（事件数、加密耗时与中继流量直接减半），
-        // 且把密集 NIP-17 加密移入 spawn_blocking，避免阻塞 2 线程 Tokio 异步网络调度。
-        let include_self = payloads.len() == 1;
-        let keys = self.keys.clone();
-        let recipients = self.nostr_recipients.clone();
-        let group_id = self.group_id().map(str::to_owned);
-        let group_title = self.group_title().map(str::to_owned);
-        let message_id = self.message_id.clone();
-        let created_at = self.now;
-        tokio::task::spawn_blocking(move || {
-            let mut all_wraps = Vec::with_capacity(payloads.len() * (recipients.len() + usize::from(include_self)));
-            for payload in payloads {
-                let (_, wraps) = crate::nostr::build_nip17_gift_wraps_at(
-                    &keys,
-                    &recipients,
-                    &payload,
-                    group_id.as_deref(),
-                    group_title.as_deref(),
-                    Some(&message_id),
-                    include_self,
-                    created_at,
-                )
-                .map_err(|err| err.to_string())?;
-                all_wraps.extend(wraps);
-            }
-            Ok(all_wraps)
-        })
-        .await
-        .map_err(|err| format!("加密任务中断: {err}"))?
-    }
-
-    fn completion(&self, transport: TransportKind, reason: Option<&str>) -> Completion {
-        let storage = self.storage.clone();
-        let events = self.events.clone();
-        let message_id = self.message_id.clone();
-        let account_media = self.account_media.clone();
-        let reason = reason.map(str::to_owned);
-        Box::new(move |result| {
-            let status = match (&result, transport) {
-                (Ok(()), TransportKind::Nostr) => MessageStatus::RelayAccepted,
-                (Ok(()), _) => MessageStatus::Sent,
-                (Err(error), _) if error.is_unconfirmed() => MessageStatus::Unconfirmed,
-                (Err(_), _) => MessageStatus::Failed,
-            };
-            let store = storage.guard();
-            if store.media_dir() != account_media.as_path() {
-                return;
-            }
-            let updated = store.update_message_status(
-                &message_id,
-                status,
-                transport,
-                result.err().map(|e| e.to_string()).as_deref(),
-                reason.as_deref(),
-            );
-            if let Ok(Some(message)) = updated {
-                EchoEngine::push_event(&events, CoreEvent::MessageUpdated { message });
-            }
-        })
-    }
-
-    async fn queue_nostr(&self, completion: Completion) {
-        let wraps = self.message_wraps().await;
-        if self.storage.guard().media_dir() != self.account_media.as_path() {
-            return;
-        }
-        publish_tracked(&self.nostr_pool, wraps, completion);
-    }
-
-    fn finish(&self, transport: TransportKind, result: Result<(), String>, reason: Option<&str>) {
-        self.completion(transport, reason)(result.map_err(failed));
-    }
-
-    fn track_channel(&self, email: bool, done: Completion) -> Completion {
-        let storage = self.storage.clone();
-        let media = self.account_media.clone();
-        let id = self.message_id.clone();
-        Box::new(move |result| {
-            let result = result.and_then(|_| {
-                let store = storage.guard();
-                if store.media_dir() != media.as_path() {
-                    return Err(failed("账号已切换".into()));
-                }
-                store
-                    .accept_recipient_channel(&id, email)
-                    .map_err(|e| failed(e.to_string()))
-            });
-            done(result);
-        })
-    }
-
-    async fn send_mixed(mut self, node: Option<Arc<P2pNode>>, reason: Option<String>) {
-        let (peers, mail) = split_completion(self.completion(self.plan.primary, reason.as_deref()));
-        let peers = self.track_channel(false, peers);
-        let mail = self.track_channel(true, mail);
-        if self.plan.primary == TransportKind::P2p {
-            let result = match node {
-                Some(node) => self.send_to_peers(&node).await,
-                None => Err(P2pError::Disabled),
-            };
-            if matches!(result, Err(P2pError::Cancelled)) {
-                drop(peers);
-                drop(mail);
-                self.finish(
-                    TransportKind::P2p,
-                    Err(P2pError::Cancelled.to_string()),
-                    Some("传输已取消"),
-                );
-                return;
-            }
-            if result.is_err() && self.plan.fallback == Some(TransportKind::Nostr) {
-                self.queue_nostr(peers).await;
-            } else {
-                peers(result.map_err(|err| failed(err.to_string())));
-            }
-        } else {
-            self.queue_nostr(peers).await;
-        }
-        self.send_email_fallback(reason, false, Some(mail)).await;
-    }
-
-    async fn send_to_peers(&mut self, node: &P2pNode) -> Result<(), P2pError> {
-        // 群成员较多时使用最多 3 路有界并发，避免单个离线成员串行拖慢整个群发送
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let this = &*self;
-        let mut futs = Vec::with_capacity(this.nostr_recipients.len());
-        for peer in &this.nostr_recipients {
-            let sem = sem.clone();
-            let peer = peer.clone();
-            let had_session = node.has_active_session(&peer);
-            futs.push(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return (peer, Err(P2pError::Cancelled));
-                };
-                let res = if let Some((descriptor, _, path)) = &this.attachment {
-                    let offer = P2pFileOffer {
-                        transfer_id: format!(
-                            "{}:{}",
-                            this.message_id,
-                            &peer[..8.min(peer.len())]
-                        ),
-                        message_id: this.message_id.clone(),
-                        conversation_id: this.conversation.id.clone(),
-                        group_id: this.group_id().map(str::to_owned),
-                        group_title: this.group_title().map(str::to_owned),
-                        body: this.body.clone(),
-                        created_at: this.now,
-                        descriptor: descriptor.clone(),
-                    };
-                    // 仅限制握手和 FileAccept，已开始的数据传输仍按有效进度判断。
-                    let p2p_timeout = if had_session && this.plan.fallback.is_some() {
-                        Duration::from_millis(if this.plan.inline_nostr_media {
-                            1500
-                        } else {
-                            3000
-                        })
-                    } else if had_session {
-                        Duration::from_secs(10)
-                    } else if this.plan.inline_nostr_media {
-                        Duration::from_secs(2)
-                    } else {
-                        Duration::from_secs(8)
-                    };
-                    node.send_file(peer.clone(), offer, path.clone(), p2p_timeout)
-                        .await
-                } else {
-                    let chat = P2pChatText {
-                        message_id: this.message_id.clone(),
-                        conversation_id: this.conversation.id.clone(),
-                        group_id: this.group_id().map(str::to_owned),
-                        group_title: this.group_title().map(str::to_owned),
-                        body: this.body.clone(),
-                        created_at: this.now,
-                    };
-                    node.send_text(peer.clone(), chat).await
-                };
-                match &res {
-                    Ok(()) => {
-                        connections::clear_p2p_failure(&this.p2p_fail_cooldown, &peer);
-                        if let Some((desc, _, _)) = &this.attachment {
-                            let st = this.storage.guard();
-                            if st.media_dir() == this.account_media.as_path() {
-                                let _ = st.mark_peer_has_media(&peer, &desc.sha256, now_unix_secs());
-                            }
-                        }
-                    }
-                    Err(P2pError::Timeout(_) | P2pError::NotConnected | P2pError::Io(_)) => {
-                        connections::record_p2p_failure(&this.p2p_fail_cooldown, &peer);
-                    }
-                    Err(_) => {}
-                }
-                (peer, res)
-            });
-        }
-        let results = futures_util::future::join_all(futs).await;
-        let mut first_err: Option<P2pError> = None;
-        let mut failed_peers = Vec::new();
-        for (peer, res) in results {
-            if let Err(err) = res {
-                // 任意一路收到用户主动取消时优先保留 Cancelled，绝不触发自动降级
-                if matches!(err, P2pError::Cancelled) {
-                    return Err(P2pError::Cancelled);
-                }
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                failed_peers.push(peer);
-            }
-        }
-        if let Some(err) = first_err {
-            // 群聊仅对 P2P 失败的成员降级 Nostr，不再对已直连送达的成员重复发中继
-            if self.conversation.kind == ConversationKind::Group && !failed_peers.is_empty() {
-                self.nostr_recipients = failed_peers;
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    async fn send_direct(mut self, node: Arc<P2pNode>, email_enabled: bool) {
-        let Err(p2p_err) = self.send_to_peers(&node).await else {
-            self.finish(TransportKind::P2p, Ok(()), None);
-            return;
-        };
-        if matches!(p2p_err, P2pError::Cancelled) {
-            self.finish(
-                TransportKind::P2p,
-                Err(p2p_err.to_string()),
-                Some("传输已取消"),
-            );
-            return;
-        }
-        // 仅当对端不在失败冷却期时才后台继续尝试建连，避免小图刚超时又发一轮重复 Offer 轰炸中继
-        if self.attachment.is_some()
-            && self.plan.inline_nostr_media
-            && self.conversation.kind == ConversationKind::Direct
-        {
-            if let Some(peer) = self.nostr_recipients.first().cloned() {
-                if !node.has_active_session(&peer)
-                    && !connections::is_p2p_in_cooldown(&self.p2p_fail_cooldown, &peer)
-                {
-                    let bg_node = node.clone();
-                    tokio::spawn(async move {
-                        let _ = bg_node.connect_peer(peer, Duration::from_secs(8)).await;
-                    });
-                }
-            }
-        }
-        let error = p2p_err.to_string();
-        let has_file = self.attachment.is_some();
-        let reason = if has_file {
-            format!("P2P 直连失败（{error}），已自动降级")
-        } else {
-            format!("P2P 会话断开（{error}），文字已自动降级")
-        };
-        match self.plan.fallback {
-            Some(TransportKind::Nostr) | None if !has_file || self.plan.inline_nostr_media => {
-                if self.update_status(
-                    MessageStatus::Sending,
-                    TransportKind::Nostr,
-                    None,
-                    Some(&reason),
-                ) {
-                    self.send_nostr(Some(reason), email_enabled).await;
-                }
-            }
-            Some(TransportKind::Email) if !self.email_recipients.is_empty() => {
-                let manifest = has_file && self.plan.send_nostr_manifest_on_email;
-                self.send_email_fallback(Some(reason), manifest, None).await;
-            }
-            _ => self.finish(
-                TransportKind::P2p,
-                Err(error),
-                Some(if has_file {
-                    "P2P 失败且无可用降级通道"
-                } else {
-                    &reason
-                }),
-            ),
-        }
-    }
-
-    async fn send_email_fallback(
-        mut self,
-        reason: Option<String>,
-        send_manifest: bool,
-        completion: Option<Completion>,
-    ) {
-        let conv = &self.conversation;
-        let body = &self.body;
-        let last_smtp = &self.last_smtp;
-        let unified_mid = &self.message_id;
-        let email_recipients = std::mem::take(&mut self.email_recipients);
-        let att = self
-            .attachment
-            .take()
-            .map(|(descriptor, bytes, _)| (descriptor, bytes));
-        let subject = if conv.kind == ConversationKind::Group {
-            format!("[QQectomy 群] {}", conv.title)
-        } else {
-            format!("[QQectomy] {}", conv.title)
-        };
-        let manifest_desc = att.as_ref().map(|(d, _)| d.clone());
-        let req = OutgoingEmail {
-            recipients: email_recipients,
-            subject,
-            body: body.clone(),
-            recipient_pubkey_hex: conv.peer_pubkey.clone(),
-            group_id: conv.id.strip_prefix("grp:").map(|s| s.to_string()),
-            group_title: if conv.kind == ConversationKind::Group {
-                Some(conv.title.clone())
-            } else {
-                None
-            },
-            attachment: att.map(|(d, b)| (d.file_name, b)),
-            echo_msg_id: Some(unified_mid.clone()),
-        };
-
-        // QQ 邮箱 SMTP 防反垃圾频控：两次发信至少间隔 1.5s
-        let wait = {
-            let guard = last_smtp.guard();
-            guard.and_then(|t| {
-                let elapsed = t.elapsed();
-                if elapsed < Duration::from_millis(1500) {
-                    Some(Duration::from_millis(1500) - elapsed)
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(d) = wait {
-            tokio::time::sleep(d).await;
-        }
-        {
-            let store = self.storage.guard();
-            if store.media_dir() != self.account_media.as_path() {
-                return;
-            }
-            if completion.is_none() && self.plan.primary != TransportKind::Email {
-                // 经 Nostr 降级时消息已切到邮箱，直接从 P2P 降级时仍为 P2P。
-                let expected = if self.plan.fallback == Some(TransportKind::Nostr)
-                    || self.plan.primary == TransportKind::Nostr
-                {
-                    TransportKind::Email
-                } else {
-                    TransportKind::P2p
-                };
-                match store.awaiting_fallback(unified_mid, expected) {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(error) => {
-                        drop(store);
-                        self.finish(
-                            expected,
-                            Err(error.to_string()),
-                            reason.as_deref(),
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-        let res = send_email(&self.email_cfg, &self.keys, req).await;
-        *last_smtp.guard() = Some(Instant::now());
-        let result = match res {
-            Ok(mid) => {
-                if send_manifest && !self.nostr_recipients.is_empty() {
-                    if let Some(desc) = manifest_desc {
-                        let mf = NostrFileManifest {
-                            v: 1,
-                            message_id: unified_mid.clone(),
-                            body: body.clone(),
-                            descriptor: desc,
-                            delivered_via: "email".to_string(),
-                        };
-                        if let Ok(js) = serde_json::to_string(&mf) {
-                            let content = format!("{NOSTR_FILE_MANIFEST_PREFIX}{js}");
-                            if let Ok(wraps) = self.wraps(&content, false) {
-                                let _ = enqueue(&self.nostr_pool, &wraps, "Nostr 未就绪");
-                            }
-                        }
-                    }
-                }
-                let store = self.storage.guard();
-                if store.media_dir() == self.account_media.as_path() {
-                    let _ = store.record_email_thread(&mid, &conv.id, self.now);
-                }
-                Ok(())
-            }
-            Err(err) => Err(err.to_string()),
-        };
-        if let Some(completion) = completion {
-            completion(result.map_err(failed));
-        } else {
-            self.finish(TransportKind::Email, result, reason.as_deref());
-        }
-    }
-}
-
-/// 供首发与选择性缺片补发共用的 Rumor JSON 固定开销估算，确保两侧分片边界与总片数完全一致。
-fn calc_rumor_overhead_bytes(
-    nostr_recipient_count: usize,
-    group_id: Option<&str>,
-    group_title: Option<&str>,
-    message_id: &str,
-) -> usize {
-    let mut overhead = 280usize;
-    overhead += nostr_recipient_count.saturating_mul(78);
-    if let Some(gid) = group_id {
-        overhead += 24 + gid.len();
-    }
-    if let Some(title) = group_title {
-        let escaped = serde_json::to_string(title)
-            .map(|s| s.len())
-            .unwrap_or(title.len());
-        overhead += 24 + escaped;
-    }
-    overhead += 24 + message_id.len();
-    overhead
-}
-
-/// NIP-17 双层 NIP-44 加密后外层 Gift Wrap 控制在 16384B 以内所允许的内层 Rumor JSON 字节上限。
-/// 推导：rumor_json <= 7168 -> seal_content = 9648 -> seal_json <= 10240 -> wrap.content = 13744 <= 16384。
-const MAX_SMALL_MEDIA_RUMOR_JSON_BYTES: usize = 7_168;
-const MAX_SMALL_MEDIA_CHUNKS: usize = 48;
-#[cfg(test)]
-const DEFAULT_DM_RUMOR_OVERHEAD_BYTES: usize = 380;
-
-/// 响应对端的 `SocialControl::MediaFetch` 请求：
-/// - 严格校验 `message_id` 属于己方已发消息、请求方为该会话合法成员且附件哈希匹配；
-/// - `missing_chunks == Some(indices)` 时仅选择性补发缺失分片；
-/// - `missing_chunks == None` 时（乐观引用未命中）优先走活跃 P2P，否则经 Nostr 补发完整小内容分片。
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn fulfill_media_fetch(
-    storage: Arc<Mutex<Storage>>,
-    expected_media: PathBuf,
-    nostr_pool: Arc<Mutex<Option<NostrPool>>>,
-    p2p_node: Arc<Mutex<Option<Arc<P2pNode>>>>,
-    keys: EchoKeyPair,
-    requester_pk: String,
-    message_id: String,
-    sha256: String,
-    missing_chunks: Option<Vec<u16>>,
-) {
-    let resolved = {
-        let st = storage.guard();
-        if st.media_dir() != expected_media.as_path()
-            || st
-                .is_blocked_sender(Some(&requester_pk), None)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        let Some(msg) = st.message_by_id(&message_id).ok().flatten() else {
-            return;
-        };
-        if !msg.outgoing {
-            return;
-        }
-        // 鉴权：仅允许原消息私聊对象或有效同群成员拉取该消息附件
-        let authorized = if msg.conversation_id == format!("dm:{requester_pk}") {
-            true
-        } else {
-            st.get_conversation(&msg.conversation_id)
-                .ok()
-                .flatten()
-                .is_some_and(|c| {
-                    c.kind == ConversationKind::Group
-                        && c.request_state == "accepted"
-                        && !c.left_or_removed
-                        && c.members.iter().any(|m| m == &requester_pk)
-                })
-        };
-        if !authorized {
-            return;
-        }
-        // 校验请求的 sha256 与该消息真实附件一致，防探测本地无关文件
-        let path_matches = msg.attachment_path.as_deref().is_some_and(|p| {
-            Path::new(p)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|stem| stem == sha256 || stem == format!("sticker_{sha256}"))
-        });
-        if !path_matches {
-            return;
-        }
-        let Some(cas_path) = st.find_media_by_sha256(&sha256).ok().flatten() else {
-            return;
-        };
-        if missing_chunks.is_none() {
-            let _ = st.unmark_peer_has_media(&requester_pk, &sha256);
-        }
-        let conv = st.get_conversation(&msg.conversation_id).ok().flatten();
-        let group_id = msg.conversation_id.strip_prefix("grp:").map(str::to_owned);
-        let my_pk = keys.pubkey_hex();
-        let (group_title, nostr_recipient_count) = match conv {
-            Some(c) if c.kind == ConversationKind::Group => {
-                let count = c
-                    .members
-                    .iter()
-                    .filter(|m| !m.contains('@') && *m != &my_pk)
-                    .count()
-                    .max(1);
-                (Some(c.title), count)
-            }
-            _ => (None, 1usize),
-        };
-        (
-            msg.conversation_id,
-            msg.body,
-            msg.created_at,
-            msg.attachment_name
-                .unwrap_or_else(|| format!("{sha256}.bin")),
-            group_id,
-            group_title,
-            nostr_recipient_count,
-            cas_path,
-        )
-    };
-
-    let (
-        conv_id,
-        body,
-        created_at,
-        file_name,
-        group_id,
-        group_title,
-        nostr_recipient_count,
-        cas_path,
-    ) = resolved;
-    let Ok(bytes) = fs::read(&cas_path) else {
-        return;
-    };
-    if bytes.is_empty() || sha256_hex(&bytes) != sha256 {
-        return;
-    }
-    let desc = ContentDescriptor {
-        sha256: sha256.clone(),
-        mime: infer_mime_type(&file_name),
-        size: bytes.len() as u64,
-        file_name,
-    };
-
-    // 完整媒体补发时若已有活跃 P2P 直连，直接毫秒级秒传
-    if missing_chunks.is_none() {
-        let node_opt = p2p_node.guard().clone();
-        if let Some(node) = node_opt {
-            if node.has_active_session(&requester_pk) {
-                let offer = P2pFileOffer {
-                    transfer_id: format!(
-                        "{}:fetch:{}",
-                        message_id,
-                        &requester_pk[..8.min(requester_pk.len())]
-                    ),
-                    message_id: message_id.clone(),
-                    conversation_id: conv_id,
-                    group_id: group_id.clone(),
-                    group_title: group_title.clone(),
-                    body: body.clone(),
-                    created_at,
-                    descriptor: desc.clone(),
-                };
-                if node
-                    .send_file(requester_pk.clone(), offer, cas_path, Duration::from_secs(6))
-                    .await
-                    .is_ok()
-                {
-                    let st = storage.guard();
-                    if st.media_dir() == expected_media.as_path() {
-                        let _ = st.mark_peer_has_media(&requester_pk, &sha256, now_unix_secs());
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    if bytes.len() as u64 > SMALL_MEDIA_NOSTR_LIMIT_BYTES {
-        return;
-    }
-    let overhead = calc_rumor_overhead_bytes(
-        nostr_recipient_count,
-        group_id.as_deref(),
-        group_title.as_deref(),
-        &message_id,
-    );
-    let Ok(payloads) =
-        encode_small_media_payloads_with_overhead(&message_id, &body, &desc, &bytes, overhead)
-    else {
-        return;
-    };
-    let selected: Vec<String> = match missing_chunks {
-        Some(indices) if !indices.is_empty() => {
-            let want: std::collections::HashSet<usize> =
-                indices.into_iter().take(MAX_SMALL_MEDIA_CHUNKS).map(usize::from).collect();
-            payloads
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, p)| want.contains(&i).then_some(p))
-                .collect()
-        }
-        _ => payloads,
-    };
-    let recipients = [requester_pk];
-    let mut repairs = Vec::new();
-    for payload in selected {
-        if let Ok((_, wraps)) = crate::nostr::build_nip17_gift_wraps_at(
-            &keys,
-            &recipients,
-            &payload,
-            group_id.as_deref(),
-            group_title.as_deref(),
-            Some(&message_id),
-            false,
-            created_at,
-        ) {
-            repairs.extend(wraps);
-        }
-        tokio::task::yield_now().await;
-    }
-    if !repairs.is_empty() && storage.guard().media_dir() == expected_media.as_path() {
-        let _ = enqueue(&nostr_pool, &repairs, "Nostr 未就绪");
-    }
-}
-
-#[cfg(test)]
-pub(super) fn encode_small_media_payloads(
-    message_id: &str,
-    body: &str,
-    descriptor: &ContentDescriptor,
-    bytes: &[u8],
-) -> Result<Vec<String>, String> {
-    encode_small_media_payloads_with_overhead(
-        message_id,
-        body,
-        descriptor,
-        bytes,
-        DEFAULT_DM_RUMOR_OVERHEAD_BYTES,
-    )
-}
-
-pub(super) fn encode_small_media_payloads_with_overhead(
-    message_id: &str,
-    body: &str,
-    descriptor: &ContentDescriptor,
-    bytes: &[u8],
-    rumor_overhead_bytes: usize,
-) -> Result<Vec<String>, String> {
-    if bytes.is_empty() {
-        return Err("附件内容为空".to_owned());
-    }
-    let max_content_json_bytes = MAX_SMALL_MEDIA_RUMOR_JSON_BYTES
-        .saturating_sub(rumor_overhead_bytes)
-        .max(256);
-
-    // 极小附件在满足最终 Rumor JSON 体积预算时保持单事件兼容格式
-    if bytes.len() <= NOSTR_SMALL_MEDIA_CHUNK_BYTES {
-        let inline = NostrInlineMedia {
-            v: 1,
-            message_id: message_id.to_owned(),
-            body: body.to_owned(),
-            descriptor: descriptor.clone(),
-            data_b64: B64.encode(bytes),
-        };
-        let json = serde_json::to_string(&inline).map_err(|err| err.to_string())?;
-        let payload = format!("{NOSTR_SMALL_MEDIA_PREFIX}{json}");
-        let escaped_len = serde_json::to_string(&payload)
-            .map_err(|err| err.to_string())?
-            .len();
-        if escaped_len <= max_content_json_bytes {
-            return Ok(vec![payload]);
-        }
-    }
-
-    // 动态分片：依据每片实际序列化后（含 JSON 转义、附言、群标签）的剩余预算精确计算原始切片大小
-    let calc_raw_budget = |chunk_body: &str| -> Result<usize, String> {
-        let probe = NostrInlineMediaChunk {
-            v: 1,
-            message_id: message_id.to_owned(),
-            body: chunk_body.to_owned(),
-            descriptor: descriptor.clone(),
-            idx: 99,
-            total: 99,
-            data_b64: String::new(),
-        };
-        let probe_json = serde_json::to_string(&probe).map_err(|err| err.to_string())?;
-        let probe_payload = format!("{NOSTR_SMALL_MEDIA_CHUNK_PREFIX}{probe_json}");
-        let probe_escaped_len = serde_json::to_string(&probe_payload)
-            .map_err(|err| err.to_string())?
-            .len();
-        let avail_b64 = max_content_json_bytes.saturating_sub(probe_escaped_len);
-        // Base64 字符不含需 JSON 转义的符号，4 字符承载 3 原始字节
-        let raw_budget = ((avail_b64 / 4) * 3).min(NOSTR_SMALL_MEDIA_CHUNK_BYTES);
-        if raw_budget == 0 {
-            return Err("附言或群成员标签过长，超出 Nostr 分片体积预算".to_owned());
-        }
-        Ok(raw_budget)
-    };
-
-    let first_limit = calc_raw_budget(body)?;
-    let next_limit = calc_raw_budget("")?;
-
-    let mut slices: Vec<&[u8]> = Vec::new();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let lim = if slices.is_empty() {
-            first_limit
-        } else {
-            next_limit
-        };
-        let end = (pos + lim).min(bytes.len());
-        slices.push(&bytes[pos..end]);
-        pos = end;
-    }
-    if slices.len() > MAX_SMALL_MEDIA_CHUNKS {
-        return Err("小内容分片数量超限".to_owned());
-    }
-    let total = u16::try_from(slices.len()).map_err(|_| "小内容分片数量超限".to_owned())?;
-    let mut out = Vec::with_capacity(slices.len());
-    for (idx, part) in slices.into_iter().enumerate() {
-        let chunk = NostrInlineMediaChunk {
-            v: 1,
-            message_id: message_id.to_owned(),
-            body: if idx == 0 {
-                body.to_owned()
-            } else {
-                String::new()
-            },
-            descriptor: descriptor.clone(),
-            idx: idx as u16,
-            total,
-            data_b64: B64.encode(part),
-        };
-        let json = serde_json::to_string(&chunk).map_err(|err| err.to_string())?;
-        out.push(format!("{NOSTR_SMALL_MEDIA_CHUNK_PREFIX}{json}"));
-    }
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_second_messages_keep_order_and_receipt_format() {
-        let now = now_unix_secs();
-        let ids: Vec<_> = (0..128).map(|_| next_message_id(now)).collect();
-        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(ids.iter().all(|id| id
-            .strip_prefix("msg:")
-            .is_some_and(|s| { s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit()) })));
-    }
-
-    #[test]
-    fn tracked_publish_reports_preflight_failures_once() {
-        let pool = Mutex::new(None);
-        for (wraps, expected) in [
-            (Err("encode".to_owned()), failed("encode".to_owned())),
-            (Ok(Vec::new()), PublishError::NoConnectedRelay),
-        ] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            publish_tracked(&pool, wraps, Box::new(move |r| tx.send(r).unwrap()));
-            assert_eq!(rx.try_recv().unwrap(), Err(expected));
-            assert!(rx.try_recv().is_err());
-        }
-    }
-
-    #[test]
-    fn retry_excludes_new_members_removed_members_and_missing_snapshots() {
-        let mut peers = vec!["old".into(), "new".into()];
-        let mut emails = vec!["old@example.org".into(), "new@example.org".into()];
-        let pending = vec!["old".into(), "gone".into(), "old@example.org".into()];
-        restrict_group_retry(&pending, &mut peers, &mut emails).unwrap();
-        assert_eq!(peers, vec!["old"]);
-        assert_eq!(emails, vec!["old@example.org"]);
-        assert!(restrict_group_retry(&[], &mut peers, &mut emails).is_err());
-        assert!(restrict_group_retry(&["gone".into()], &mut peers, &mut emails).is_err());
-    }
-
-    #[test]
-    fn mixed_delivery_waits_for_both_channels_and_retains_errors() {
-        let results = Arc::new(Mutex::new(Vec::new()));
-        let output = results.clone();
-        let (nostr, email) = split_completion(Box::new(move |result| output.guard().push(result)));
-        email(Ok(()));
-        assert!(results.guard().is_empty());
-        let error = PublishError::Unconfirmed {
-            message: "中继未确认".to_owned(),
-            details: vec![],
-        };
-        nostr(Err(error.clone()));
-        assert_eq!(*results.guard(), vec![Err(error)]);
-
-        let output = results.clone();
-        let (nostr, email) = split_completion(Box::new(move |result| output.guard().push(result)));
-        nostr(Ok(()));
-        assert_eq!(results.guard().len(), 1);
-        email(Ok(()));
-        assert_eq!(results.guard()[1], Ok(()));
+        delivery.start(&self.runtime, display_name, p2p_node_opt, mixed, retry)
     }
 }
