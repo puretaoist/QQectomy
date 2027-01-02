@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
+import '../pages/group_permissions_page.dart';
 import '../pages/shared_media_page.dart';
 import '../theme/telegram_theme.dart';
 import 'glass_surface.dart';
@@ -122,6 +123,31 @@ void showConversationInfoSheet(
               '加密小群成员',
               '${conv.members.length}/$kGroupMaxMembers 人（含自己） · v${conv.groupVersion}',
             ),
+            if (!conv.leftOrRemoved)
+              _infoLine(
+                '群权限状态',
+                [
+                  if (!conv.groupPermissions.sendMessages) '全员禁言',
+                  if (!conv.groupPermissions.sendMedia) '禁发媒体',
+                  if (conv.groupPermissions.slowModeSecs > 0)
+                    '慢速 ${conv.groupPermissions.slowModeSecs}s',
+                  if (conv.groupPermissions.admins.isNotEmpty)
+                    '${conv.groupPermissions.admins.length} 名管理员',
+                  if (conv.groupPermissions.mutedMembers.isNotEmpty)
+                    '${conv.groupPermissions.mutedMembers.length} 人禁言',
+                ].isEmpty
+                    ? '默认全员开放'
+                    : [
+                        if (!conv.groupPermissions.sendMessages) '全员禁言',
+                        if (!conv.groupPermissions.sendMedia) '禁发媒体',
+                        if (conv.groupPermissions.slowModeSecs > 0)
+                          '慢速 ${conv.groupPermissions.slowModeSecs}s',
+                        if (conv.groupPermissions.admins.isNotEmpty)
+                          '${conv.groupPermissions.admins.length} 名管理员',
+                        if (conv.groupPermissions.mutedMembers.isNotEmpty)
+                          '${conv.groupPermissions.mutedMembers.length} 人禁言',
+                      ].join(' · '),
+              ),
             if (conv.leftOrRemoved)
               _infoLine('群状态', '已退出或被移出（旧记录仅供只读查看）', danger: true),
             const SizedBox(height: 10),
@@ -129,6 +155,23 @@ void showConversationInfoSheet(
               spacing: 8,
               runSpacing: 8,
               children: <Widget>[
+                if (!conv.leftOrRemoved)
+                  TgButton(
+                    icon: Icons.admin_panel_settings_outlined,
+                    label: isOwner ? '群组权限与角色' : '查看群权限',
+                    primary: isOwner,
+                    dense: true,
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => GroupPermissionsPage(
+                            conversationId: conv.id,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 if (isOwner && !conv.leftOrRemoved) ...<Widget>[
                   TgButton(
                     icon: Icons.image_outlined,

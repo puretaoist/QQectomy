@@ -500,6 +500,7 @@ impl EchoEngine {
                 pinned: base_conv.map(|c| c.pinned).unwrap_or(false),
                 archived: base_conv.map(|c| c.archived).unwrap_or(false),
                 unread_mentions: base_conv.map(|c| c.unread_mentions).unwrap_or(0),
+                group_permissions: crate::models::GroupPermissions::default(),
             };
             st.upsert_conversation(&conv).map_err(|e| e.to_string())?;
 

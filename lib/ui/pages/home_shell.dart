@@ -14,13 +14,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
 import '../../features/ai/ai_page.dart';
+import '../../features/notifications/in_app_notification_banner.dart';
+import '../../features/notifications/notifications_controller.dart';
 import '../platform/app_breakpoints.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/motion.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/contact_group_dialogs.dart';
 import '../widgets/glass_surface.dart';
-import '../widgets/in_app_notification_banner.dart';
 import '../widgets/main_tab_bar.dart';
 import '../widgets/tg_action_bar.dart';
 import 'chat_pane.dart';
@@ -394,6 +395,13 @@ class _HomeShellState extends ConsumerState<HomeShell>
                   avatarCorners: prefs.avatarCorners,
                   onOpenConversation: _openConversation,
                 ),
+                SystemNotificationBridge(
+                  ctrl: ctrl,
+                  enabled: prefs.systemNotifications,
+                  inAppBannerEnabled: prefs.inAppNotifications,
+                  activeConversationId: activeConversationId,
+                  onOpenConversation: _openConversation,
+                ),
               ],
             ),
           ),
@@ -470,6 +478,13 @@ class _HomeShellState extends ConsumerState<HomeShell>
                 enabled: prefs.inAppNotifications,
                 activeConversationId: inChat ? activeConversationId : null,
                 avatarCorners: prefs.avatarCorners,
+                onOpenConversation: _openConversation,
+              ),
+              SystemNotificationBridge(
+                ctrl: ctrl,
+                enabled: prefs.systemNotifications,
+                inAppBannerEnabled: prefs.inAppNotifications,
+                activeConversationId: inChat ? activeConversationId : null,
                 onOpenConversation: _openConversation,
               ),
             ],

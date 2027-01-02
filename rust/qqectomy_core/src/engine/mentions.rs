@@ -48,6 +48,15 @@ pub(super) fn validate(
     members: &[String],
     owner: Option<&str>,
 ) -> Result<(), String> {
+    validate_with_permissions(body, sender, members, owner == Some(sender))
+}
+
+pub(super) fn validate_with_permissions(
+    body: &str,
+    sender: &str,
+    members: &[String],
+    can_mention_all: bool,
+) -> Result<(), String> {
     let mentions = entities(body)?;
     if mentions.is_empty() {
         return Ok(());
@@ -55,7 +64,7 @@ pub(super) fn validate(
     if !members.iter().any(|pk| pk == sender)
         || mentions.iter().any(|m| {
             if m.key == "all" {
-                owner != Some(sender)
+                !can_mention_all
             } else {
                 !members.iter().any(|pk| pk == m.key)
             }
@@ -68,7 +77,7 @@ pub(super) fn validate(
 
 pub(super) fn addressed(body: &str, sender: &str, me: &str, group: Option<&Conversation>) -> bool {
     let Some(c) = group else { return false };
-    validate(body, sender, &c.members, c.group_owner.as_deref()).is_ok()
+    validate_with_permissions(body, sender, &c.members, c.can_mention_all(sender)).is_ok()
         && entities(body).is_ok_and(|items| items.iter().any(|m| m.key == me || m.key == "all"))
 }
 

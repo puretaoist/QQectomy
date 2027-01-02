@@ -1,5 +1,5 @@
 use super::EchoEngine;
-use crate::models::{EmailConfig, RoutePreference};
+use crate::models::{EmailConfig, GroupPermissions, RoutePreference};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -49,7 +49,10 @@ commands! {
     SetBotAvatar {
         account: String,
         bot_pubkey: String,
+        #[serde(default)]
         data_b64: String,
+        #[serde(default)]
+        file_path: Option<String>,
     } => cmd_set_bot_avatar,
     ClearBotAvatar {
         account: String,
@@ -111,9 +114,20 @@ commands! {
     ImportNsec { nsec: String } => cmd_import_nsec,
 
     SetDisplayName { name: String } => cmd_set_display_name,
-    SetAvatar { data_b64: String } => cmd_set_avatar,
+    SetAvatar {
+        #[serde(default)]
+        data_b64: String,
+        #[serde(default)]
+        file_path: Option<String>,
+    } => cmd_set_avatar,
     ClearAvatar => cmd_clear_avatar,
-    SetGroupAvatar { conversation_id: String, data_b64: String } => cmd_set_group_avatar,
+    SetGroupAvatar {
+        conversation_id: String,
+        #[serde(default)]
+        data_b64: String,
+        #[serde(default)]
+        file_path: Option<String>,
+    } => cmd_set_group_avatar,
     ClearGroupAvatar { conversation_id: String } => cmd_clear_group_avatar,
     RequestAvatar {
         peer_pubkey: String,
@@ -151,6 +165,14 @@ commands! {
         conversation_id: String,
         members: Vec<String>,
     } => cmd_update_group_members,
+    UpdateGroupPermissions {
+        conversation_id: String,
+        permissions: GroupPermissions,
+    } => cmd_update_group_permissions,
+    TransferGroupOwner {
+        conversation_id: String,
+        new_owner_pubkey: String,
+    } => cmd_transfer_group_owner,
     LeaveGroup { conversation_id: String } => cmd_leave_group,
     DisbandGroup { conversation_id: String } => cmd_disband_group,
     SetRoutePreference {
@@ -245,6 +267,12 @@ commands! {
     ToggleRelay { url: String, enabled: bool } => cmd_toggle_relay,
     GetNostrProxy => cmd_get_nostr_proxy,
     SetNostrProxy { proxy: String } => cmd_set_nostr_proxy,
+    GetVoiceTurnConfig => cmd_get_voice_turn_config,
+    SetVoiceTurnConfig {
+        url: String,
+        username: String,
+        credential: String,
+    } => cmd_set_voice_turn_config,
     GetP2pStatus => cmd_get_p2p_status,
     SetP2pStrictPrivacy { enabled: bool } => cmd_set_p2p_strict_privacy,
     ConnectP2pPeer { pubkey_hex: String } => cmd_connect_p2p_peer,

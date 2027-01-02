@@ -1,4 +1,4 @@
-/// Telegram 风格应用内顶部悬浮新消息横幅（零外部依赖）：
+/// Telegram 风格应用内顶部悬浮新消息横幅（归属 `features/notifications/`，零外部依赖）：
 /// - 仅在收到非当前正在查看且未静音的会话消息时滑入
 /// - 点击直接跳入目标会话，上滑或 4 秒后自动收起
 library;
@@ -9,9 +9,9 @@ import 'package:flutter/material.dart';
 
 import '../../api/echo_controller.dart';
 import '../../api/echo_models.dart';
-import '../theme/telegram_theme.dart';
-import 'glass_surface.dart';
-import 'telegram_avatar.dart';
+import '../../ui/theme/telegram_theme.dart';
+import '../../ui/widgets/glass_surface.dart';
+import '../../ui/widgets/telegram_avatar.dart';
 
 class InAppNotificationBanner extends StatefulWidget {
   const InAppNotificationBanner({

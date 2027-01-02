@@ -3,7 +3,7 @@ use super::*;
 pub(super) const CONV_COLS: &str = "id, kind, title, peer_pubkey, peer_email, members_json, \
     last_message, last_time, unread_count, preferred_route, \
     request_state, group_owner, group_version, left_or_removed, muted, \
-    avatar_sha256, pinned, archived, unread_mentions";
+    avatar_sha256, pinned, archived, unread_mentions, group_permissions_json";
 
 impl Storage {
     /// 事务合并重复会话（例如旧 `mail:<email>` 与新绑定 `dm:<pubkey>` 合并，不丢消息/线程/未读）。
@@ -76,10 +76,15 @@ impl Storage {
         };
         let route = route_to_str(c.preferred_route);
         let members_json = serde_json::to_string(&c.members)?;
+        let perms_json = if c.group_permissions.is_default() {
+            String::new()
+        } else {
+            serde_json::to_string(&c.group_permissions)?
+        };
         self.conn.execute(
             &format!(
                 "INSERT INTO conversations({CONV_COLS}) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
                  ON CONFLICT(id) DO UPDATE SET
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
                     peer_pubkey = COALESCE(excluded.peer_pubkey, conversations.peer_pubkey),
@@ -101,7 +106,8 @@ impl Storage {
                     group_version = MAX(conversations.group_version, excluded.group_version),
                     left_or_removed = excluded.left_or_removed,
                     muted = excluded.muted,
-                    avatar_sha256 = excluded.avatar_sha256"
+                    avatar_sha256 = excluded.avatar_sha256,
+                    group_permissions_json = excluded.group_permissions_json"
             ),
             params![
                 c.id,
@@ -123,12 +129,26 @@ impl Storage {
                 if c.pinned { 1 } else { 0 },
                 if c.archived { 1 } else { 0 },
                 c.unread_mentions,
+                perms_json,
             ],
         )?;
         if c.kind == ConversationKind::Group && (c.avatar_sha256.is_some() || c.left_or_removed) {
             self.profiles_dirty.set(true);
         }
         Ok(())
+    }
+
+    pub fn last_outgoing_message_time(&self, conversation_id: &str) -> Result<Option<i64>, StorageError> {
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(created_at) FROM messages WHERE conversation_id = ?1 AND outgoing = 1 AND recalled = 0",
+                params![conversation_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts)
     }
 
     pub fn get_conversation(&self, id: &str) -> Result<Option<Conversation>, StorageError> {
@@ -340,5 +360,11 @@ pub(super) fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Con
         pinned: r.get::<_, i64>(16).unwrap_or(0) != 0,
         archived: r.get::<_, i64>(17).unwrap_or(0) != 0,
         unread_mentions: r.get::<_, i64>(18).unwrap_or(0),
+        group_permissions: r
+            .get::<_, String>(19)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
     })
 }

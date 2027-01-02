@@ -3,11 +3,7 @@ use crate::accounts::save_registry;
 use crate::crypto::{parse_pubkey, sha256_hex};
 use crate::models::ConversationKind;
 use crate::nostr::now_unix_secs;
-use crate::social::{
-    valid_avatar_sha256, validate_avatar_png, SocialControl, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX,
-};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
+use crate::social::{valid_avatar_sha256, SocialControl, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX};
 use serde_json::{json, Value};
 
 impl EchoEngine {
@@ -35,11 +31,13 @@ impl EchoEngine {
         Ok(json!({ "display_name": n, "profile_version": next_ver }))
     }
 
-    pub(super) fn cmd_set_avatar(&self, data_b64: String) -> Result<Value, String> {
-        let bytes = B64
-            .decode(data_b64.trim())
-            .map_err(|_| "头像数据不是有效 Base64".to_string())?;
-        let (width, height) = validate_avatar_png(&bytes)?;
+    pub(super) fn cmd_set_avatar(
+        &self,
+        data_b64: String,
+        file_path: Option<String>,
+    ) -> Result<Value, String> {
+        let (bytes, width, height) =
+            crate::media_codec::decode_or_prepare_avatar(&data_b64, file_path.as_deref())?;
         let sha = sha256_hex(&bytes);
         let now = now_unix_secs();
         let next_ver = {
@@ -97,11 +95,10 @@ impl EchoEngine {
         &self,
         conversation_id: String,
         data_b64: String,
+        file_path: Option<String>,
     ) -> Result<Value, String> {
-        let bytes = B64
-            .decode(data_b64.trim())
-            .map_err(|_| "群头像数据不是有效 Base64".to_string())?;
-        let (width, height) = validate_avatar_png(&bytes)?;
+        let (bytes, width, height) =
+            crate::media_codec::decode_or_prepare_avatar(&data_b64, file_path.as_deref())?;
         let sha = sha256_hex(&bytes);
         let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
         let now = now_unix_secs();

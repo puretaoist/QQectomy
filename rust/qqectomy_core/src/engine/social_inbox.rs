@@ -2,8 +2,8 @@ use super::{EchoEngine, EngineLock};
 use crate::models::{Conversation, ConversationKind, CoreEvent, RoutePreference};
 use crate::nostr::now_unix_secs;
 use crate::social::{
-    valid_group_state_members, verify_group_state_sig_with_avatar, verify_profile_update,
-    AvatarMeta, SocialControl,
+    valid_group_state_members, verify_group_state_sig_full, verify_profile_update, AvatarMeta,
+    SocialControl,
 };
 use crate::storage::Storage;
 use std::collections::VecDeque;
@@ -378,10 +378,11 @@ pub(super) fn handle_social_control(
             version,
             avatar,
             avatar_data_b64,
+            permissions,
             ts,
             sig_hex,
         } => {
-            if !verify_group_state_sig_with_avatar(
+            if !verify_group_state_sig_full(
                 sender_pk,
                 &group_id,
                 &title,
@@ -390,6 +391,8 @@ pub(super) fn handle_social_control(
                 version,
                 false,
                 avatar.sha256.as_deref(),
+                permissions.as_ref(),
+                false,
                 ts,
                 &sig_hex,
             ) {
@@ -435,6 +438,8 @@ pub(super) fn handle_social_control(
                     false,
                 ),
             };
+            let mut perms = permissions.unwrap_or_default();
+            perms.sanitize(&owner_pubkey, &members, now);
             let mut conv = Conversation {
                 id: conv_id,
                 kind: ConversationKind::Group,
@@ -459,6 +464,7 @@ pub(super) fn handle_social_control(
                 pinned: existing.as_ref().map(|c| c.pinned).unwrap_or(false),
                 archived: existing.as_ref().map(|c| c.archived).unwrap_or(false),
                 unread_mentions: existing.as_ref().map(|c| c.unread_mentions).unwrap_or(0),
+                group_permissions: perms,
             };
             let old_avatar = EchoEngine::apply_group_avatar(
                 &st,
@@ -483,10 +489,21 @@ pub(super) fn handle_social_control(
             disbanded,
             avatar,
             avatar_data_b64,
+            permissions,
             ts,
             sig_hex,
         } => {
-            if !verify_group_state_sig_with_avatar(
+            if !valid_group_state_members(&owner_pubkey, &members, disbanded) {
+                return;
+            }
+            let conv_id = format!("grp:{group_id}");
+            let existing_conv = st.get_conversation(&conv_id).ok().flatten();
+            let allow_transfer = !disbanded
+                && existing_conv
+                    .as_ref()
+                    .and_then(|c| c.group_owner.as_deref())
+                    .is_some_and(|cur_owner| cur_owner == sender_pk);
+            if !verify_group_state_sig_full(
                 sender_pk,
                 &group_id,
                 &title,
@@ -495,19 +512,19 @@ pub(super) fn handle_social_control(
                 version,
                 disbanded,
                 avatar.sha256.as_deref(),
+                permissions.as_ref(),
+                allow_transfer,
                 ts,
                 &sig_hex,
             ) {
                 return;
             }
-            if !valid_group_state_members(&owner_pubkey, &members, disbanded) {
-                return;
-            }
-            let conv_id = format!("grp:{group_id}");
-            let Some(mut conv) = st.get_conversation(&conv_id).ok().flatten() else {
+            let Some(mut conv) = existing_conv else {
                 if disbanded || !members.iter().any(|m| m == my_pk) {
                     return;
                 }
+                let mut perms = permissions.unwrap_or_default();
+                perms.sanitize(&owner_pubkey, &members, now);
                 let mut invited = Conversation {
                     members,
                     last_message: "邀请你加入加密小群".to_string(),
@@ -515,6 +532,7 @@ pub(super) fn handle_social_control(
                     unread_count: 1,
                     group_owner: Some(owner_pubkey),
                     group_version: version,
+                    group_permissions: perms,
                     ..Conversation::empty(
                         conv_id,
                         ConversationKind::Group,
@@ -538,18 +556,27 @@ pub(super) fn handle_social_control(
                 );
                 return;
             };
-            // 严格权限与版本校验：必须是当前群主签名且版本严格递增
-            if conv.group_owner.as_deref() != Some(owner_pubkey.as_str()) {
+            // 严格权限与版本校验：必须由当前群主签名（支持其签发转让给新群主）且版本严格递增
+            if conv.group_owner.as_deref() != Some(sender_pk) {
                 return;
             }
             if version <= conv.group_version {
                 return;
             }
             let was_removed = conv.left_or_removed;
+            let owner_changed = conv.group_owner.as_deref() != Some(owner_pubkey.as_str());
             conv.title = title;
             conv.group_version = version;
             let still_member = !disbanded && members.iter().any(|m| m == my_pk);
             conv.members = if disbanded { Vec::new() } else { members };
+            if !disbanded {
+                conv.group_owner = Some(owner_pubkey.clone());
+                let mut perms = permissions.unwrap_or_default();
+                perms.sanitize(&owner_pubkey, &conv.members, now);
+                conv.group_permissions = perms;
+            } else {
+                conv.group_permissions = crate::models::GroupPermissions::default();
+            }
             if disbanded {
                 conv.left_or_removed = true;
                 conv.last_message = "群主已解散该群".to_string();
@@ -564,6 +591,9 @@ pub(super) fn handle_social_control(
                 conv.last_message = "邀请你重新加入加密小群".to_string();
             } else {
                 conv.left_or_removed = false;
+                if owner_changed && owner_pubkey == my_pk {
+                    conv.last_message = "你已成为新群主".to_string();
+                }
             }
             conv.last_time = ts.max(conv.last_time);
             let old_avatar = EchoEngine::apply_group_avatar(
@@ -605,6 +635,9 @@ pub(super) fn handle_social_control(
                     return;
                 }
                 conv.members.retain(|m| m != &member_pubkey);
+                if let Some(ref owner) = conv.group_owner {
+                    conv.group_permissions.sanitize(owner, &conv.members, now);
+                }
                 conv.last_time = ts.max(conv.last_time);
                 let _ = st.upsert_conversation(&conv);
                 EchoEngine::push_event(
@@ -632,7 +665,8 @@ pub(super) fn handle_social_control(
                     c.request_state == "accepted"
                         && !c.left_or_removed
                         && (c.kind == ConversationKind::Direct
-                            || c.members.iter().any(|m| m == sender_pk))
+                            || (c.members.iter().any(|m| m == sender_pk)
+                                && c.can_send_group_message(sender_pk, false, now).is_ok()))
                 });
             if !allowed {
                 return;
@@ -749,7 +783,8 @@ pub(super) fn handle_social_control(
                     c.request_state == "accepted"
                         && !c.left_or_removed
                         && (c.kind == ConversationKind::Direct
-                            || c.members.iter().any(|m| m == sender_pk))
+                            || (c.members.iter().any(|m| m == sender_pk)
+                                && c.can_send_group_message(sender_pk, false, now).is_ok()))
                 });
             if !allowed {
                 return;

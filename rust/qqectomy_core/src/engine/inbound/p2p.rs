@@ -217,6 +217,16 @@ impl EchoEngine {
                     if !accepts_incoming(existing_conv.as_ref(), conv_kind, &peer_pubkey) {
                         continue;
                     }
+                    if conv_kind == ConversationKind::Group {
+                        let has_media = attachment.is_some()
+                            || body.starts_with("\x1eQQECTOMY_LOTTIE_V1:");
+                        if existing_conv.as_ref().is_some_and(|c| {
+                            c.can_send_group_message(&peer_pubkey, has_media, now_unix_secs())
+                                .is_err()
+                        }) {
+                            continue;
+                        }
+                    }
 
                     let (att_name, att_path, att_size) =
                         if let Some((desc, _final_path, stored_file_name)) = attachment {

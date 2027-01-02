@@ -6,7 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../api/echo_controller.dart';
 import '../../ffi/cmd.dart';
 import '../../ffi/echo_core_client.dart';
+import '../../ui/prefs/ui_prefs.dart';
 import 'voice_mesh.dart';
+import 'voice_quality.dart';
 
 final voiceProvider = Provider<VoiceSession?>((ref) {
   final (pk, _) = ref.watch(
@@ -15,7 +17,14 @@ final voiceProvider = Provider<VoiceSession?>((ref) {
     ),
   );
   if (pk == null) return null;
-  final v = VoiceSession(ref.read(echoControllerProvider), pk);
+  final v = VoiceSession(
+    ref.read(echoControllerProvider),
+    pk,
+    readProfile: () =>
+        VoiceQualityProfile.fromId(ref.read(uiPrefsProvider).voiceQualityProfile),
+    saveProfile: (p) =>
+        ref.read(uiPrefsProvider.notifier).setVoiceQualityProfile(p.id),
+  );
   ref.onDispose(v.dispose);
   return v;
 });
@@ -26,11 +35,19 @@ typedef VoiceMeshFactory = VoiceMesh Function(
 );
 
 class VoiceSession extends ChangeNotifier {
-  VoiceSession(this._ctrl, this.me, {this.createMesh = VoiceMesh.new}) {
+  VoiceSession(
+    this._ctrl,
+    this.me, {
+    this.createMesh = VoiceMesh.new,
+    this._readProfile,
+    this._saveProfile,
+  }) : profile = _readProfile?.call() ?? VoiceQualityProfile.gaming {
     _sub = _ctrl.voiceSignals.listen(_incoming);
   }
   final EchoController _ctrl;
   final VoiceMeshFactory createMesh;
+  final VoiceQualityProfile Function()? _readProfile;
+  final void Function(VoiceQualityProfile)? _saveProfile;
   final String me;
   late final StreamSubscription<CoreArgs> _sub;
   String? _id;
@@ -43,10 +60,13 @@ class VoiceSession extends ChangeNotifier {
   bool _disposed = false;
   bool _negotiating = false;
   bool muted = false;
+  bool deafened = false;
   bool details = false;
   bool ringing = false;
   bool busy = false;
+  VoiceQualityProfile profile;
   String? error;
+
   bool get active => _cid != null;
   bool get group => _cid?.startsWith('grp:') == true;
   bool get connected => _connected.isNotEmpty;
@@ -54,12 +74,46 @@ class VoiceSession extends ChangeNotifier {
   bool online(String peer) => _connected.contains(peer);
   bool speaking(String peer) => _mesh?.quality(peer)?.speaking ?? false;
   int latency(String peer) => _mesh?.quality(peer)?.rtt ?? 0;
+  int jitter(String peer) => _mesh?.quality(peer)?.jitterMs ?? 0;
+  int lossPercent(String peer) =>
+      ((_mesh?.quality(peer)?.loss ?? 0) * 100).round();
+  int bitrateKbps(String peer) =>
+      ((_mesh?.quality(peer)?.bitrate ?? profile.targetBitrate) / 1000).round();
+  bool redActive(String peer) => _mesh?.quality(peer)?.redActive ?? false;
+  String candidateType(String peer) =>
+      _mesh?.quality(peer)?.candidateType ?? '';
+  VoiceSignalGrade signalGrade(String peer) =>
+      _mesh?.quality(peer)?.grade ?? VoiceSignalGrade.good;
+  double peerVolume(String peer) => _mesh?.peerVolume(peer) ?? 1.0;
+
+  /// 当前通话整体信号等级（取所有已连成员中最差的一项，便于及时发现弱网）。
+  VoiceSignalGrade get overallGrade {
+    var worst = VoiceSignalGrade.good;
+    for (final peer in _connected) {
+      final g = signalGrade(peer);
+      if (g.index > worst.index) worst = g;
+    }
+    return worst;
+  }
+
+  /// 当前已连成员中的最高延迟（ms）。
+  int get peakLatency {
+    var maxRtt = 0;
+    for (final peer in _connected) {
+      final rtt = latency(peer);
+      if (rtt > maxRtt) maxRtt = rtt;
+    }
+    return maxRtt;
+  }
+
+  bool get anyRedActive => _connected.any(redActive);
   bool get forwarding => _mesh?.bridge.forwarding ?? false;
   String? via(String peer) => _mesh?.bridge.hosts[peer];
   String nameOf(String peer) =>
       _ctrl.contactForSenderId(peer)?.name ??
       peer.substring(0, peer.length.clamp(0, 8));
   String get elapsed => formatCallDuration(_duration.elapsed.inSeconds);
+
   Future<CoreArgs> history(String cid) async {
     if (_disposed || _ctrl.appLocked) throw StateError('账号不可用');
     final raw = await _ctrl.client.command(Cmd.voiceAction, {
@@ -84,13 +138,48 @@ class VoiceSession extends ChangeNotifier {
     ].join(' · ');
   }
 
-  String get status => ringing
-      ? '语音来电 · 接听会向对方暴露 IP'
-      : busy
-      ? '正在准备麦克风…'
-      : _connected.isEmpty
-      ? (_negotiating ? '正在建立语音直连…' : '等待接听…')
-      : '$elapsed · ${_connected.length + 1} 人${_mesh?.weak == true ? " · 弱网" : ""}${forwarding ? " · 转发中" : ""}';
+  String get status {
+    if (ringing) return '语音来电 · 接听会向对方暴露 IP';
+    if (busy) return '正在准备麦克风…';
+    if (_connected.isEmpty) {
+      return _negotiating ? '正在建立低延迟语音直连…' : '等待接听…';
+    }
+    final rtt = peakLatency;
+    return [
+      elapsed,
+      '${_connected.length + 1} 人',
+      profile.shortLabel,
+      if (rtt > 0) '${rtt}ms',
+      if (anyRedActive) 'RED',
+      if (_mesh?.weak == true) '弱网自适应',
+      if (forwarding) '转发中',
+      if (deafened) '已闭耳',
+    ].join(' · ');
+  }
+
+  /// 切换语音音质档位（通话前持久化；通话中立即生效于当前发送码率上限）。
+  Future<void> setProfile(VoiceQualityProfile next) async {
+    profile = next;
+    _saveProfile?.call(next);
+    final mesh = _mesh;
+    if (mesh != null) {
+      await mesh.setProfile(next);
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  /// 调节单个队友收听音量（0.0 ~ 2.0）。
+  Future<void> setPeerVolume(String peer, double volume) async {
+    await _mesh?.setPeerVolume(peer, volume);
+    if (!_disposed) notifyListeners();
+  }
+
+  /// 一键闭耳（同时静音己方麦克风与所有队友音频）。
+  Future<void> toggleDeafen() async {
+    deafened = !deafened;
+    await _mesh?.setDeafened(deafened);
+    if (!_disposed) notifyListeners();
+  }
 
   Future<CoreArgs> _command(String action, {String? peer, String? sdp}) async {
     if (_ctrl.identity?.pubkeyHex != me || _cid == null) {
@@ -124,8 +213,18 @@ class VoiceSession extends ChangeNotifier {
     return fallback;
   }
 
-  Future<void> start(String cid, {String? room}) async {
+  Future<void> start(
+    String cid, {
+    String? room,
+    VoiceQualityProfile? overrideProfile,
+  }) async {
     if (active || _disposed) return;
+    if (overrideProfile != null) {
+      profile = overrideProfile;
+      _saveProfile?.call(overrideProfile);
+    } else if (_readProfile != null) {
+      profile = _readProfile();
+    }
     _cid = cid;
     _id = room;
     await _connect(room == null ? 'invite' : 'enter');
@@ -133,6 +232,7 @@ class VoiceSession extends ChangeNotifier {
 
   Future<void> accept() async {
     if (!ringing || busy) return;
+    if (_readProfile != null) profile = _readProfile();
     await _connect('join');
   }
 
@@ -167,6 +267,7 @@ class VoiceSession extends ChangeNotifier {
     );
     _mesh = mesh;
     mesh.me = me;
+    mesh.profile = profile;
     try {
       await mesh.open();
     } on Object {
@@ -185,6 +286,17 @@ class VoiceSession extends ChangeNotifier {
       }
       _id = result['id'] as String;
       mesh.stun = (result['stun'] as List).cast<String>();
+      final turnRaw = result['turn'];
+      if (turnRaw is Map) {
+        final server = VoiceTurnServer(
+          url: (turnRaw['url'] ?? '').toString(),
+          username: (turnRaw['username'] ?? '').toString(),
+          credential: (turnRaw['credential'] ?? '').toString(),
+        );
+        mesh.turn = server.valid ? server : null;
+      } else {
+        mesh.turn = null;
+      }
       ringing = false;
       busy = false;
       if (action != 'invite') {
@@ -286,6 +398,11 @@ class VoiceSession extends ChangeNotifier {
 
   void toggleMute() {
     muted = !muted;
+    if (!muted && deafened) {
+      // 主动取消闭麦时自动退出闭耳
+      deafened = false;
+      unawaited(_mesh?.setDeafened(false));
+    }
     _mesh?.mute(muted);
     notifyListeners();
   }
@@ -320,7 +437,7 @@ class VoiceSession extends ChangeNotifier {
     _mesh = null;
     if (mesh != null) unawaited(mesh.close().catchError((Object _) {}));
     _cid = _id = _caller = null;
-    ringing = busy = muted = details = _negotiating = false;
+    ringing = busy = muted = deafened = details = _negotiating = false;
     error = reason;
     _connected.clear();
     if (!_disposed) notifyListeners();

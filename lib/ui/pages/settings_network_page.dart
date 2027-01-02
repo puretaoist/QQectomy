@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
+import '../../features/voice/voice_quality.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/telegram_list_item.dart';
@@ -23,6 +24,9 @@ class SettingsNetworkPage extends ConsumerStatefulWidget {
 
 class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
   late final TextEditingController _proxyCtl;
+  late final TextEditingController _turnUrlCtl;
+  late final TextEditingController _turnUserCtl;
+  late final TextEditingController _turnPassCtl;
   String? _hydratedPk;
   int _hydratedGen = -1;
 
@@ -30,11 +34,17 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
   void initState() {
     super.initState();
     _proxyCtl = TextEditingController();
+    _turnUrlCtl = TextEditingController();
+    _turnUserCtl = TextEditingController();
+    _turnPassCtl = TextEditingController();
   }
 
   @override
   void dispose() {
     _proxyCtl.dispose();
+    _turnUrlCtl.dispose();
+    _turnUserCtl.dispose();
+    _turnPassCtl.dispose();
     super.dispose();
   }
 
@@ -45,12 +55,16 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
     _hydratedPk = pk;
     _hydratedGen = gen;
     _proxyCtl.text = ctrl.nostrProxy;
+    _turnUrlCtl.text = ctrl.voiceTurnUrl;
+    _turnUserCtl.text = ctrl.voiceTurnUsername;
+    _turnPassCtl.text = ctrl.voiceTurnCredential;
   }
 
   @override
   Widget build(BuildContext context) {
     applyThemePalette(ref);
     final ctrl = ref.watch(echoControllerProvider);
+    final prefs = ref.watch(uiPrefsProvider);
     _hydrate(ctrl);
     final topInset = MediaQuery.viewPaddingOf(context).top;
     final p2p = ctrl.p2pStatus;
@@ -91,6 +105,137 @@ class _SettingsNetworkPageState extends ConsumerState<SettingsNetworkPage> {
       ),
       const TgSectionFooter(
         text: '默认关闭：即使填写了 Nostr 代理也允许 UDP P2P 加速图片与大文件；开启后将严格禁止直连以隐藏真实 IP。',
+      ),
+      const TelegramSectionHeader(text: '游戏级语音通话（低延迟 / 弱网 / 音质）'),
+      TgCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              '默认通话音质档位',
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: TelegramColors.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                for (final p in VoiceQualityProfile.values)
+                  ChoiceChip(
+                    label: Text(p.label),
+                    selected:
+                        VoiceQualityProfile.fromId(prefs.voiceQualityProfile) ==
+                        p,
+                    onSelected: (_) => ref
+                        .read(uiPrefsProvider.notifier)
+                        .setVoiceQualityProfile(p.id),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              VoiceQualityProfile.fromId(prefs.voiceQualityProfile).description,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: TelegramColors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _turnUrlCtl,
+              style: TextStyle(
+                fontSize: 14.5,
+                color: TelegramColors.textPrimary,
+              ),
+              decoration: const InputDecoration(
+                labelText: '自定义 TURN 中继（可选，用于双对称 NAT 兜底）',
+                hintText: 'turn:example.com:3478 或 turns:example.com:5349',
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: TextField(
+                    controller: _turnUserCtl,
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: TelegramColors.textPrimary,
+                    ),
+                    decoration: const InputDecoration(labelText: 'TURN 用户名'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _turnPassCtl,
+                    obscureText: true,
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: TelegramColors.textPrimary,
+                    ),
+                    decoration: const InputDecoration(labelText: 'TURN 凭据'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                TgButton(
+                  label: '保存 TURN 配置',
+                  dense: true,
+                  primary: true,
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    await runWithErrorSnackBar(messenger, () async {
+                      await ctrl.setVoiceTurnConfig(
+                        url: _turnUrlCtl.text,
+                        username: _turnUserCtl.text,
+                        credential: _turnPassCtl.text,
+                      );
+                      messenger.showSnackBar(
+                        const SnackBar(
+                          content: Text('语音 TURN 配置已加密保存至保险箱，下次通话生效'),
+                        ),
+                      );
+                    });
+                  },
+                ),
+                if (ctrl.voiceTurnUrl.isNotEmpty)
+                  TgButton(
+                    label: '清除 TURN',
+                    dense: true,
+                    onPressed: () async {
+                      final messenger = ScaffoldMessenger.of(context);
+                      await runWithErrorSnackBar(messenger, () async {
+                        _turnUrlCtl.clear();
+                        _turnUserCtl.clear();
+                        _turnPassCtl.clear();
+                        await ctrl.setVoiceTurnConfig(
+                          url: '',
+                          username: '',
+                          credential: '',
+                        );
+                        messenger.showSnackBar(
+                          const SnackBar(content: Text('已清除语音 TURN 配置')),
+                        );
+                      });
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const TgSectionFooter(
+        text: '默认启用 48kHz Opus + RFC 2198 audio/red 双包冗余抗丢包与 DSCP 语音高优先级；仅当双方均处于严格对称 NAT 时需填写自建 TURN。',
       ),
       if (activePeers.isNotEmpty) ...<Widget>[
         TelegramSectionHeader(text: '当前已直连好友 (${activePeers.length})'),

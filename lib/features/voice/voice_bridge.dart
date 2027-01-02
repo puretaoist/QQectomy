@@ -94,7 +94,8 @@ class VoiceBridge {
           _traffic.clear();
         }
         final used = (_traffic[peer] ?? 0) + bytes.length;
-        if (used > 128000) return;
+        // 放宽至 192 KB/s 以覆盖 64~96kbps 高清 Opus + RED 双包冗余转发
+        if (used > 196608) return;
         _traffic[peer] = used;
         _send(other, 2, peer, packet);
       } else if (bytes[0] == 2 && _ports[other]?.host == peer) {

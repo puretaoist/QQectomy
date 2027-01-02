@@ -27,6 +27,8 @@ class UiPrefs {
     this.timeWithSeconds = false,
     this.ctrlEnterToSend = false,
     this.inAppNotifications = true,
+    this.systemNotifications = true,
+    this.voiceQualityProfile = 'gaming',
   });
 
   final String themeId;
@@ -45,6 +47,8 @@ class UiPrefs {
   final bool timeWithSeconds;
   final bool ctrlEnterToSend;
   final bool inAppNotifications;
+  final bool systemNotifications;
+  final String voiceQualityProfile;
 
   static const double bubbleRadiusMin = 0;
   static const double bubbleRadiusMax = 20;
@@ -111,6 +115,8 @@ class UiPrefs {
     bool? timeWithSeconds,
     bool? ctrlEnterToSend,
     bool? inAppNotifications,
+    bool? systemNotifications,
+    String? voiceQualityProfile,
   }) => UiPrefs(
     themeId: themeId ?? this.themeId,
     dark: dark ?? this.dark,
@@ -129,6 +135,8 @@ class UiPrefs {
     timeWithSeconds: timeWithSeconds ?? this.timeWithSeconds,
     ctrlEnterToSend: ctrlEnterToSend ?? this.ctrlEnterToSend,
     inAppNotifications: inAppNotifications ?? this.inAppNotifications,
+    systemNotifications: systemNotifications ?? this.systemNotifications,
+    voiceQualityProfile: voiceQualityProfile ?? this.voiceQualityProfile,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -148,6 +156,8 @@ class UiPrefs {
     'timeWithSeconds': timeWithSeconds,
     'ctrlEnterToSend': ctrlEnterToSend,
     'inAppNotifications': inAppNotifications,
+    'systemNotifications': systemNotifications,
+    'voiceQualityProfile': voiceQualityProfile,
   };
 
   factory UiPrefs.fromJson(Map<String, dynamic> j) => UiPrefs(
@@ -191,6 +201,12 @@ class UiPrefs {
     inAppNotifications: j['inAppNotifications'] is bool
         ? j['inAppNotifications'] as bool
         : true,
+    systemNotifications: j['systemNotifications'] is bool
+        ? j['systemNotifications'] as bool
+        : true,
+    voiceQualityProfile: j['voiceQualityProfile'] is String
+        ? j['voiceQualityProfile'] as String
+        : 'gaming',
   );
 }
 
@@ -321,6 +337,16 @@ class UiPrefsNotifier extends Notifier<UiPrefs> {
 
   void setInAppNotifications(bool v) {
     state = state.copyWith(inAppNotifications: v);
+    _persist();
+  }
+
+  void setSystemNotifications(bool v) {
+    state = state.copyWith(systemNotifications: v);
+    _persist();
+  }
+
+  void setVoiceQualityProfile(String profileId) {
+    state = state.copyWith(voiceQualityProfile: profileId);
     _persist();
   }
 

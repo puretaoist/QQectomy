@@ -40,6 +40,8 @@ abstract final class Cmd {
   static const clearGroupAvatar = 'clear_group_avatar';
   static const renameGroup = 'rename_group';
   static const updateGroupMembers = 'update_group_members';
+  static const updateGroupPermissions = 'update_group_permissions';
+  static const transferGroupOwner = 'transfer_group_owner';
   static const leaveGroup = 'leave_group';
   static const disbandGroup = 'disband_group';
   static const upsertDirectChat = 'upsert_direct_chat';
@@ -69,6 +71,8 @@ abstract final class Cmd {
   static const toggleRelay = 'toggle_relay';
   static const getNostrProxy = 'get_nostr_proxy';
   static const setNostrProxy = 'set_nostr_proxy';
+  static const getVoiceTurnConfig = 'get_voice_turn_config';
+  static const setVoiceTurnConfig = 'set_voice_turn_config';
   static const getP2pStatus = 'get_p2p_status';
   static const setP2pStrictPrivacy = 'set_p2p_strict_privacy';
   static const connectP2pPeer = 'connect_p2p_peer';

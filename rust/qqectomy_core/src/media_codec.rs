@@ -5,6 +5,8 @@
 //!   不透明真人配字走 JPEG Q90→Q85，原生合规静态 WebP 直接直通
 //! - 普通聊天图片策略：默认最长边 1280px、目标 ≤ 150 KiB（不透明走 JPEG Q82），支持原图直发跳过重编码
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -30,6 +32,8 @@ const STICKER_JPEG_QUALITIES: &[u8] = &[90, 88, 85];
 pub const CHAT_IMAGE_MAX_EDGE: u32 = 1280;
 pub const CHAT_IMAGE_TARGET_BYTES: usize = 150 * 1024;
 const CHAT_IMAGE_NOSTR_FAST_BYTES: usize = 128 * 1024;
+const AVATAR_MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const AVATAR_OUTPUT_EDGES: &[u32] = &[256, 224, 192, 160, 128, 112, 96, 80, 64];
 const MAX_INPUT_IMAGE_DIM: u32 = 16_384;
 const MAX_INPUT_IMAGE_PIXELS: u64 = 40_000_000;
 
@@ -416,6 +420,64 @@ pub fn compress_chat_image_if_beneficial(
     }
 }
 
+/// 头像统一预处理（纯 Rust，含 EXIF 方向修正、中心方形裁剪与 28 KiB PNG 内嵌上限自适应）：
+/// 重编码会自动剥离原图 EXIF 等敏感元数据。
+pub fn prepare_avatar_png(raw: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    if raw.is_empty() || raw.len() > AVATAR_MAX_INPUT_BYTES {
+        return Err("头像图片需小于 8 MB".to_owned());
+    }
+    let (oriented, _) = decode_oriented(raw)?;
+    let (w, h) = oriented.dimensions();
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let square = oriented.crop_imm(x, y, side, side);
+    let has_alpha = has_visible_transparency(&square);
+
+    for &edge in AVATAR_OUTPUT_EDGES {
+        let resized = if side == edge {
+            square.clone()
+        } else {
+            square.resize_exact(edge, edge, FilterType::Lanczos3)
+        };
+        let png = encode_png(&resized, has_alpha)?;
+        if png.len() <= crate::social::AVATAR_MAX_BYTES {
+            return Ok((png, edge, edge));
+        }
+    }
+    // 极端高熵图片在 64x64 下仍略超限时，去掉透明通道再尝试一次 64x64 RGB8
+    if has_alpha {
+        let smallest = square.resize_exact(64, 64, FilterType::Lanczos3);
+        let png = encode_png(&smallest, false)?;
+        if png.len() <= crate::social::AVATAR_MAX_BYTES {
+            return Ok((png, 64, 64));
+        }
+    }
+    Err("头像压缩后仍超过 28 KB 上限，请更换更简洁的图片".to_owned())
+}
+
+/// 统一解析头像输入：优先从本地 `file_path` 读取并压缩，兼容旧版直接传 `data_b64`。
+pub fn decode_or_prepare_avatar(
+    data_b64: &str,
+    file_path: Option<&str>,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if let Some(path) = file_path.map(str::trim).filter(|p| !p.is_empty()) {
+        let meta = std::fs::metadata(path).map_err(|e| format!("无法读取头像文件: {e}"))?;
+        if meta.len() == 0 || meta.len() > AVATAR_MAX_INPUT_BYTES as u64 {
+            return Err("头像图片需小于 8 MB".to_owned());
+        }
+        let raw = std::fs::read(path).map_err(|e| format!("读取头像文件失败: {e}"))?;
+        return prepare_avatar_png(&raw);
+    }
+    let raw = B64
+        .decode(data_b64.trim())
+        .map_err(|_| "头像数据不是有效 Base64".to_owned())?;
+    if let Ok((w, h)) = crate::social::validate_avatar_png(&raw) {
+        return Ok((raw, w, h));
+    }
+    prepare_avatar_png(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +584,16 @@ mod tests {
         let bomb = enc.finish().unwrap();
         assert!(bomb.len() < 32 * 1024);
         assert!(validate_sticker_media(&bomb).is_err());
+    }
+
+    #[test]
+    fn avatar_preparation_crops_square_and_fits_inline_budget() {
+        let rect_photo = make_noisy_photo(420, 260);
+        let (png, w, h) = prepare_avatar_png(&rect_photo).unwrap();
+        assert_eq!(w, h);
+        assert!((64..=256).contains(&w));
+        assert!(png.len() <= crate::social::AVATAR_MAX_BYTES);
+        assert_eq!(crate::social::validate_avatar_png(&png).unwrap(), (w, h));
+        assert!(prepare_avatar_png(b"not-an-image").is_err());
     }
 }

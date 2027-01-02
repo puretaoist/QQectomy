@@ -166,6 +166,96 @@ fn default_group_version() -> i64 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Telegram 风格群友权限与成员角色配置（由群主签名广播并持久化）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPermissions {
+    /// 普通群友是否允许发言（false = 全员禁言，群主与管理员豁免）。
+    #[serde(default = "default_true")]
+    pub send_messages: bool,
+    /// 普通群友是否允许发送图片、视频、语音、文件和贴纸。
+    #[serde(default = "default_true")]
+    pub send_media: bool,
+    /// 普通群友是否允许使用 `@所有人`（群主与管理员始终允许）。
+    #[serde(default)]
+    pub mention_all: bool,
+    /// 普通群友是否允许发起群语音通话。
+    #[serde(default = "default_true")]
+    pub start_voice: bool,
+    /// 慢速模式冷却秒数（0 = 关闭，支持 0/10/30/60/300）。
+    #[serde(default)]
+    pub slow_mode_secs: u32,
+    /// 群管理员公钥列表（豁免全员禁言、媒体限制与慢速模式，允许 `@所有人`）。
+    #[serde(default)]
+    pub admins: Vec<String>,
+    /// 单人禁言表：`pubkey_hex -> 解禁时间戳`（0 = 永久禁言）。
+    #[serde(default)]
+    pub muted_members: BTreeMap<String, i64>,
+}
+
+impl Default for GroupPermissions {
+    fn default() -> Self {
+        Self {
+            send_messages: true,
+            send_media: true,
+            mention_all: false,
+            start_voice: true,
+            slow_mode_secs: 0,
+            admins: Vec::new(),
+            muted_members: BTreeMap::new(),
+        }
+    }
+}
+
+impl GroupPermissions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 规范化权限配置：过滤非法公钥、非群成员、群主自身以及已过期的定时禁言。
+    pub fn sanitize(&mut self, owner_pubkey: &str, members: &[String], now: i64) {
+        self.slow_mode_secs = match self.slow_mode_secs {
+            0 => 0,
+            1..=10 => 10,
+            11..=30 => 30,
+            31..=60 => 60,
+            _ => 300,
+        };
+        let is_valid_member_pk = |pk: &str| {
+            pk.len() == 64
+                && pk.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && pk != owner_pubkey
+                && members.iter().any(|m| m == pk)
+        };
+        self.admins.retain(|pk| is_valid_member_pk(pk));
+        self.admins.sort_unstable();
+        self.admins.dedup();
+        let admins = &self.admins;
+        self.muted_members.retain(|pk, until| {
+            is_valid_member_pk(pk)
+                && !admins.iter().any(|a| a == pk)
+                && (*until == 0 || *until > now)
+        });
+    }
+
+    pub fn is_admin(&self, pk: &str) -> bool {
+        self.admins.iter().any(|a| a == pk)
+    }
+
+    /// 若成员当前处于有效禁言期，返回 `Some(0)`（永久）或 `Some(until)`（截止时间戳）。
+    pub fn muted_until(&self, pk: &str, now: i64) -> Option<i64> {
+        let &until = self.muted_members.get(pk)?;
+        if until == 0 || until > now {
+            Some(until)
+        } else {
+            None
+        }
+    }
+}
+
 /// 会话概要（用于首页列表，内存占用极小）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
@@ -201,6 +291,8 @@ pub struct Conversation {
     pub archived: bool,
     #[serde(default)]
     pub unread_mentions: i64,
+    #[serde(default)]
+    pub group_permissions: GroupPermissions,
 }
 
 impl Conversation {
@@ -232,7 +324,73 @@ impl Conversation {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: GroupPermissions::default(),
         }
+    }
+
+    pub fn is_group_owner(&self, pk: &str) -> bool {
+        self.group_owner.as_deref() == Some(pk)
+    }
+
+    pub fn is_group_privileged(&self, pk: &str) -> bool {
+        self.is_group_owner(pk) || self.group_permissions.is_admin(pk)
+    }
+
+    pub fn can_mention_all(&self, pk: &str) -> bool {
+        self.is_group_privileged(pk) || self.group_permissions.mention_all
+    }
+
+    pub fn slow_mode_secs_for(&self, pk: &str) -> u32 {
+        if self.kind == ConversationKind::Group && !self.is_group_privileged(pk) {
+            self.group_permissions.slow_mode_secs
+        } else {
+            0
+        }
+    }
+
+    pub fn can_send_group_message(
+        &self,
+        pk: &str,
+        has_media: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        if self.kind != ConversationKind::Group || self.is_group_privileged(pk) {
+            return Ok(());
+        }
+        if let Some(until) = self.group_permissions.muted_until(pk, now) {
+            return Err(if until == 0 {
+                "你已被群主永久禁言，暂无法发言".to_string()
+            } else {
+                let rem = until.saturating_sub(now).max(1);
+                if rem >= 3600 {
+                    format!("你已被禁言，剩余约 {} 小时", (rem + 3599) / 3600)
+                } else if rem >= 60 {
+                    format!("你已被禁言，剩余约 {} 分钟", (rem + 59) / 60)
+                } else {
+                    format!("你已被禁言，剩余 {rem} 秒")
+                }
+            });
+        }
+        if !self.group_permissions.send_messages {
+            return Err("当前群聊已开启全员禁言，仅群主与管理员可发言".to_string());
+        }
+        if has_media && !self.group_permissions.send_media {
+            return Err("当前群聊已禁止普通成员发送媒体、语音、文件或贴纸".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn can_start_group_voice(&self, pk: &str, now: i64) -> Result<(), String> {
+        if self.kind != ConversationKind::Group || self.is_group_privileged(pk) {
+            return Ok(());
+        }
+        if self.group_permissions.muted_until(pk, now).is_some() {
+            return Err("你已被禁言，无法发起群语音通话".to_string());
+        }
+        if !self.group_permissions.start_voice {
+            return Err("当前群聊已禁止普通成员发起语音通话".to_string());
+        }
+        Ok(())
     }
 }
 

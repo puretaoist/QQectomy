@@ -143,12 +143,12 @@ mixin _EchoMedia on _EchoState {
   }
 
   Future<void> pickAndSetAvatar() async {
-    final bytes = await _pickNormalizedAvatar();
-    if (bytes == null) return;
-    await setAvatarFromBytes(bytes);
+    final path = await _pickAvatarPath();
+    if (path == null) return;
+    await _runAndReload(Cmd.setAvatar, <String, dynamic>{'file_path': path});
   }
 
-  Future<List<int>?> _pickNormalizedAvatar() async {
+  Future<String?> _pickAvatarPath() async {
     final file = await openFile(
       acceptedTypeGroups: const <XTypeGroup>[
         XTypeGroup(
@@ -157,8 +157,8 @@ mixin _EchoMedia on _EchoState {
         ),
       ],
     );
-    if (file == null) return null;
-    return normalizeAvatarFile(file.path);
+    final path = file?.path.trim();
+    return (path == null || path.isEmpty) ? null : path;
   }
 
   Future<void> setAvatarFromBytes(List<int> bytes) =>
@@ -169,9 +169,12 @@ mixin _EchoMedia on _EchoState {
   Future<void> clearAvatar() => _runAndReload(Cmd.clearAvatar);
 
   Future<void> pickAndSetGroupAvatar(String conversationId) async {
-    final bytes = await _pickNormalizedAvatar();
-    if (bytes == null) return;
-    await setGroupAvatarFromBytes(conversationId, bytes);
+    final path = await _pickAvatarPath();
+    if (path == null) return;
+    await _runAndReload(Cmd.setGroupAvatar, <String, dynamic>{
+      'conversation_id': conversationId,
+      'file_path': path,
+    });
   }
 
   Future<void> setGroupAvatarFromBytes(

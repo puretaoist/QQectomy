@@ -72,6 +72,90 @@ impl EchoEngine {
         Ok(json!({ "proxy": clean }))
     }
 
+    /// 读取当前账号的语音 TURN 中继配置（凭据仅存加密保险箱 `AccountSecrets.turn_credential`）。
+    pub(super) fn load_voice_turn_config(&self) -> (String, String, String) {
+        let (url, username) = {
+            let st = self.storage.guard();
+            let u = st
+                .get_meta("voice_turn_url")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let user = st
+                .get_meta("voice_turn_username")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            (u, user)
+        };
+        let credential = self.secrets.guard().turn_credential.clone();
+        (url, username, credential)
+    }
+
+    /// 供 `cmd_voice_action` 下发给 WebRTC 的 TURN 配置（未配置时返回 `Value::Null`）。
+    pub(super) fn load_voice_turn_config_for_ice(&self) -> Value {
+        let (url, username, credential) = self.load_voice_turn_config();
+        let lower = url.trim().to_ascii_lowercase();
+        if !(lower.starts_with("turn:") || lower.starts_with("turns:")) {
+            return Value::Null;
+        }
+        json!({
+            "url": url.trim(),
+            "username": username.trim(),
+            "credential": credential,
+        })
+    }
+
+    pub(super) fn cmd_get_voice_turn_config(&self) -> Result<Value, String> {
+        let (url, username, credential) = self.load_voice_turn_config();
+        Ok(json!({
+            "url": url,
+            "username": username,
+            "credential": credential,
+        }))
+    }
+
+    pub(super) fn cmd_set_voice_turn_config(
+        &self,
+        url: String,
+        username: String,
+        credential: String,
+    ) -> Result<Value, String> {
+        let clean_url = url.trim().to_string();
+        if !clean_url.is_empty() {
+            let lower = clean_url.to_ascii_lowercase();
+            if !(lower.starts_with("turn:") || lower.starts_with("turns:")) {
+                return Err("TURN 地址必须以 turn: 或 turns: 开头".to_string());
+            }
+        }
+        let (clean_user, clean_cred) = if clean_url.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (username.trim().to_string(), credential)
+        };
+        // 凭据只写入加密保险箱，SQLite 中绝不明文保存 TURN 密码
+        {
+            let mut sec = self.secrets.guard();
+            sec.turn_credential = clean_cred.clone();
+            let acc_dir = self.active_account_dir.guard().clone();
+            self.vault
+                .save_account_secrets(&acc_dir, &sec)
+                .map_err(|e| e.to_string())?;
+        }
+        {
+            let st = self.storage.guard();
+            st.set_meta("voice_turn_url", &clean_url)
+                .map_err(|e| e.to_string())?;
+            st.set_meta("voice_turn_username", &clean_user)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({
+            "url": clean_url,
+            "username": clean_user,
+            "credential": clean_cred,
+        }))
+    }
+
     pub(super) fn cmd_get_p2p_status(&self) -> Result<Value, String> {
         let status = self.p2p_status();
         Ok(serde_json::to_value(status).unwrap())

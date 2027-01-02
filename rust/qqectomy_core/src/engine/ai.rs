@@ -23,8 +23,8 @@ use crate::nostr::{
 };
 use crate::social::{
     sign_bot_profile_update_with_avatar, valid_avatar_sha256, valid_group_state_members,
-    validate_avatar_png, verify_group_state_sig_with_avatar, AvatarMeta, SocialControl,
-    AVATAR_MAX_BYTES, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX,
+    validate_avatar_png, AvatarMeta, SocialControl, AVATAR_MAX_BYTES, AVATAR_MIME_PNG,
+    SOCIAL_CTRL_PREFIX,
 };
 use crate::storage::Storage;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -910,11 +910,10 @@ impl EchoEngine {
         account: String,
         bot_pubkey: String,
         data_b64: String,
+        file_path: Option<String>,
     ) -> Result<Value, String> {
-        let bytes = B64
-            .decode(data_b64.trim())
-            .map_err(|_| "Bot 头像数据不是有效 Base64".to_owned())?;
-        let _ = validate_avatar_png(&bytes)?;
+        let (bytes, _, _) =
+            crate::media_codec::decode_or_prepare_avatar(&data_b64, file_path.as_deref())?;
         let sha = sha256_hex(&bytes);
         let mut bots = self.load_bots_from_vault(&account)?;
         let Some(idx) = bots.iter().position(|b| b.pubkey_hex == bot_pubkey) else {
@@ -1297,11 +1296,21 @@ mod tests {
 
         // 设置与清除独立 Bot 头像，同步更新联系人与私聊头像并校验 PNG 合法性
         assert!(engine
-            .cmd_set_bot_avatar(owner.clone(), bot_pk.clone(), B64.encode(b"not-a-png"))
+            .cmd_set_bot_avatar(
+                owner.clone(),
+                bot_pk.clone(),
+                B64.encode(b"not-a-png"),
+                None,
+            )
             .is_err());
         let valid_png = crate::social::test_avatar_png(64, 64);
         let with_avatar = engine
-            .cmd_set_bot_avatar(owner.clone(), bot_pk.clone(), B64.encode(&valid_png))
+            .cmd_set_bot_avatar(
+                owner.clone(),
+                bot_pk.clone(),
+                B64.encode(&valid_png),
+                None,
+            )
             .unwrap();
         let expected_sha = sha256_hex(&valid_png);
         assert_eq!(

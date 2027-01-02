@@ -81,6 +81,17 @@ mixin _EchoEvents on _EchoAccounts {
     if (stale()) return;
     nostrProxy = ((proxyRaw as Map<String, dynamic>)['proxy'] ?? '').toString();
 
+    try {
+      final turnRaw = await client.command(Cmd.getVoiceTurnConfig);
+      if (!stale() && turnRaw is Map<String, dynamic>) {
+        voiceTurnUrl = (turnRaw['url'] ?? '').toString();
+        voiceTurnUsername = (turnRaw['username'] ?? '').toString();
+        voiceTurnCredential = (turnRaw['credential'] ?? '').toString();
+      }
+    } on Object {
+      // 兼容测试桩未实现该命令的场景。
+    }
+
     final p2pRaw = await client.command(Cmd.getP2pStatus);
     if (stale()) return;
     p2pStatus = EchoP2pStatus.fromJson(p2pRaw as Map<String, dynamic>);

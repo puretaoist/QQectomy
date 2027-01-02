@@ -276,6 +276,14 @@ class MessageBubble extends StatelessWidget {
       );
     }
 
+    final isStandaloneAudio = !message.recalled &&
+        message.body.isEmpty &&
+        message.attachmentName != null &&
+        classifyMediaKind(message.attachmentName) == MediaKind.audio &&
+        message.attachmentPath != null &&
+        message.attachmentPath!.isNotEmpty &&
+        File(message.attachmentPath!).existsSync();
+
     final metaWidget = buildMetaRow(
       metaColor,
       lockSize: 10.5,
@@ -357,50 +365,62 @@ class MessageBubble extends StatelessWidget {
             )
           else ...<Widget>[
             if (message.hasReply) _buildReplyQuote(fg),
-            if (message.attachmentName != null) _buildAttachment(context, fg),
-            if (message.body.isNotEmpty)
-              hasCodeFence &&
-                      (highlightQuery == null || highlightQuery!.trim().isEmpty)
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        _buildRichText(context, bodyStyle),
-                        const SizedBox(height: 4),
-                        Align(alignment: Alignment.centerRight, child: metaWidget),
-                      ],
-                    )
-                  : BubbleTextLayout(
-                      text: message.body,
-                      style: bodyStyle,
-                      metadata: metaWidget,
-                      metadataWidth: metaWidth,
-                      textWidget: (highlightQuery != null &&
-                              highlightQuery!.trim().isNotEmpty)
-                          ? Text.rich(
-                              TextSpan(
-                                children: buildHighlightSpans(
-                                  text: message.body,
-                                  query: highlightQuery!,
-                                  baseStyle: bodyStyle,
-                                  highlightBg: TelegramColors.isDark
-                                      ? const Color(0x88FFD54F)
-                                      : const Color(0x99FFEB3B),
-                                  highlightFg: fg,
+            if (isStandaloneAudio)
+              EchoAudioPlayerTile(
+                key: ValueKey<String>(message.attachmentPath!),
+                pathOrUrl: message.attachmentPath!,
+                fileName: message.attachmentName!,
+                sizeBytes: message.attachmentSize,
+                foreground: fg,
+                outgoing: outgoing,
+                trailingMeta: metaWidget,
+              )
+            else ...<Widget>[
+              if (message.attachmentName != null) _buildAttachment(context, fg),
+              if (message.body.isNotEmpty)
+                hasCodeFence &&
+                        (highlightQuery == null || highlightQuery!.trim().isEmpty)
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          _buildRichText(context, bodyStyle),
+                          const SizedBox(height: 4),
+                          Align(alignment: Alignment.centerRight, child: metaWidget),
+                        ],
+                      )
+                    : BubbleTextLayout(
+                        text: message.body,
+                        style: bodyStyle,
+                        metadata: metaWidget,
+                        metadataWidth: metaWidth,
+                        textWidget: (highlightQuery != null &&
+                                highlightQuery!.trim().isNotEmpty)
+                            ? Text.rich(
+                                TextSpan(
+                                  children: buildHighlightSpans(
+                                    text: message.body,
+                                    query: highlightQuery!,
+                                    baseStyle: bodyStyle,
+                                    highlightBg: TelegramColors.isDark
+                                        ? const Color(0x88FFD54F)
+                                        : const Color(0x99FFEB3B),
+                                    highlightFg: fg,
+                                  ),
                                 ),
-                              ),
-                              textWidthBasis: TextWidthBasis.longestLine,
-                            )
-                          : hasRich
-                              ? _buildRichText(context, bodyStyle)
-                              : Text(
-                                  message.body,
-                                  style: bodyStyle,
-                                  textWidthBasis: TextWidthBasis.longestLine,
-                                ),
-                    )
-            else
-              Align(alignment: Alignment.centerRight, child: metaWidget),
+                                textWidthBasis: TextWidthBasis.longestLine,
+                              )
+                            : hasRich
+                                ? _buildRichText(context, bodyStyle)
+                                : Text(
+                                    message.body,
+                                    style: bodyStyle,
+                                    textWidthBasis: TextWidthBasis.longestLine,
+                                  ),
+                      )
+              else
+                Align(alignment: Alignment.centerRight, child: metaWidget),
+            ],
           ],
           if (onLongPress == null &&
               message.error != null &&
@@ -667,6 +687,7 @@ class MessageBubble extends StatelessWidget {
         fileName: name,
         sizeBytes: message.attachmentSize,
         foreground: fg,
+        outgoing: message.outgoing,
       );
     }
 

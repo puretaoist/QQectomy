@@ -289,6 +289,100 @@ class EchoContact {
       );
 }
 
+class EchoGroupPermissions {
+  final bool sendMessages;
+  final bool sendMedia;
+  final bool mentionAll;
+  final bool startVoice;
+  final int slowModeSecs;
+  final List<String> admins;
+  final Map<String, int> mutedMembers;
+
+  const EchoGroupPermissions({
+    this.sendMessages = true,
+    this.sendMedia = true,
+    this.mentionAll = false,
+    this.startVoice = true,
+    this.slowModeSecs = 0,
+    this.admins = const <String>[],
+    this.mutedMembers = const <String, int>{},
+  });
+
+  bool get isDefault =>
+      sendMessages &&
+      sendMedia &&
+      !mentionAll &&
+      startVoice &&
+      slowModeSecs == 0 &&
+      admins.isEmpty &&
+      mutedMembers.isEmpty;
+
+  bool isAdmin(String? pubkeyHex) =>
+      pubkeyHex != null && pubkeyHex.isNotEmpty && admins.contains(pubkeyHex);
+
+  /// 若成员处于有效禁言中，返回 `0`（永久）或截止时间戳（秒）；否则返回 `null`。
+  int? mutedUntil(String? pubkeyHex, [int? nowUnixSecs]) {
+    if (pubkeyHex == null || pubkeyHex.isEmpty) return null;
+    final until = mutedMembers[pubkeyHex];
+    if (until == null) return null;
+    final now = nowUnixSecs ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    return (until == 0 || until > now) ? until : null;
+  }
+
+  factory EchoGroupPermissions.fromJson(Map<String, dynamic>? j) {
+    if (j == null) return const EchoGroupPermissions();
+    final mutedRaw = j['muted_members'];
+    final muted = <String, int>{};
+    if (mutedRaw is Map) {
+      for (final entry in mutedRaw.entries) {
+        final k = entry.key.toString();
+        final v = entry.value;
+        if (k.isNotEmpty && v is num) {
+          muted[k] = v.toInt();
+        }
+      }
+    }
+    return EchoGroupPermissions(
+      sendMessages: j['send_messages'] is bool ? j['send_messages'] as bool : true,
+      sendMedia: j['send_media'] is bool ? j['send_media'] as bool : true,
+      mentionAll: j['mention_all'] is bool ? j['mention_all'] as bool : false,
+      startVoice: j['start_voice'] is bool ? j['start_voice'] as bool : true,
+      slowModeSecs: _i(j, 'slow_mode_secs', 0),
+      admins: _sl(j, 'admins'),
+      mutedMembers: muted,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'send_messages': sendMessages,
+        'send_media': sendMedia,
+        'mention_all': mentionAll,
+        'start_voice': startVoice,
+        'slow_mode_secs': slowModeSecs,
+        'admins': admins,
+        'muted_members': mutedMembers,
+      };
+
+  EchoGroupPermissions copyWith({
+    bool? sendMessages,
+    bool? sendMedia,
+    bool? mentionAll,
+    bool? startVoice,
+    int? slowModeSecs,
+    List<String>? admins,
+    Map<String, int>? mutedMembers,
+  }) =>
+      EchoGroupPermissions(
+        sendMessages: sendMessages ?? this.sendMessages,
+        sendMedia: sendMedia ?? this.sendMedia,
+        mentionAll: mentionAll ?? this.mentionAll,
+        startVoice: startVoice ?? this.startVoice,
+        slowModeSecs: slowModeSecs ?? this.slowModeSecs,
+        admins: admins ?? this.admins,
+        mutedMembers: mutedMembers ?? this.mutedMembers,
+      );
+}
+
 class EchoConversation {
   final String id;
   final ConversationKind kind;
@@ -310,6 +404,7 @@ class EchoConversation {
   final bool pinned;
   final bool archived;
   final int unreadMentions;
+  final EchoGroupPermissions groupPermissions;
 
   const EchoConversation({
     required this.id,
@@ -332,7 +427,57 @@ class EchoConversation {
     this.pinned = false,
     this.archived = false,
     this.unreadMentions = 0,
+    this.groupPermissions = const EchoGroupPermissions(),
   });
+
+  bool isGroupOwner(String? pk) =>
+      kind == ConversationKind.group &&
+      pk != null &&
+      pk.isNotEmpty &&
+      groupOwner == pk;
+
+  bool isGroupAdmin(String? pk) =>
+      kind == ConversationKind.group && groupPermissions.isAdmin(pk);
+
+  bool isGroupPrivileged(String? pk) => isGroupOwner(pk) || isGroupAdmin(pk);
+
+  bool canMentionAll(String? pk) =>
+      kind == ConversationKind.group &&
+      (isGroupPrivileged(pk) || groupPermissions.mentionAll);
+
+  bool canSendMedia(String? pk) =>
+      kind != ConversationKind.group ||
+      isGroupPrivileged(pk) ||
+      groupPermissions.sendMedia;
+
+  bool canStartVoice(String? pk, [int? nowUnixSecs]) =>
+      kind != ConversationKind.group ||
+      isGroupPrivileged(pk) ||
+      (groupPermissions.startVoice &&
+          groupPermissions.mutedUntil(pk, nowUnixSecs) == null);
+
+  int slowModeSecsFor(String? pk) =>
+      kind == ConversationKind.group && !isGroupPrivileged(pk)
+          ? groupPermissions.slowModeSecs
+          : 0;
+
+  /// 若当前成员被限制发言，返回友好的 Telegram 风格提示文案；允许发言则返回 `null`。
+  String? sendRestrictionReason(String? pk, [int? nowUnixSecs]) {
+    if (kind != ConversationKind.group || isGroupPrivileged(pk)) return null;
+    final until = groupPermissions.mutedUntil(pk, nowUnixSecs);
+    if (until != null) {
+      if (until == 0) return '你已被群主永久禁言';
+      final now = nowUnixSecs ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final rem = (until - now).clamp(1, 365 * 86400);
+      if (rem >= 3600) return '你已被禁言 · 剩余约 ${(rem + 3599) ~/ 3600} 小时';
+      if (rem >= 60) return '你已被禁言 · 剩余约 ${(rem + 59) ~/ 60} 分钟';
+      return '你已被禁言 · 剩余 $rem 秒';
+    }
+    if (!groupPermissions.sendMessages) {
+      return '全员禁言中 · 仅群主与管理员可发言';
+    }
+    return null;
+  }
 
   bool get isPendingRequest => requestState == 'pending_in';
   bool get isSavedMessages => id.startsWith('self:');
@@ -367,6 +512,11 @@ class EchoConversation {
         pinned: _b(j, 'pinned'),
         archived: _b(j, 'archived'),
         unreadMentions: _i(j, 'unread_mentions'),
+        groupPermissions: EchoGroupPermissions.fromJson(
+          j['group_permissions'] is Map<String, dynamic>
+              ? j['group_permissions'] as Map<String, dynamic>
+              : null,
+        ),
       );
 
   EchoConversation copyWith({
@@ -376,6 +526,8 @@ class EchoConversation {
     int? unreadCount,
     RoutePreference? preferredRoute,
     String? requestState,
+    String? groupOwner,
+    int? groupVersion,
     bool? leftOrRemoved,
     bool? muted,
     String? avatarSha256,
@@ -383,6 +535,7 @@ class EchoConversation {
     bool? pinned,
     bool? archived,
     int? unreadMentions,
+    EchoGroupPermissions? groupPermissions,
   }) =>
       EchoConversation(
         id: id,
@@ -396,8 +549,8 @@ class EchoConversation {
         unreadCount: unreadCount ?? this.unreadCount,
         preferredRoute: preferredRoute ?? this.preferredRoute,
         requestState: requestState ?? this.requestState,
-        groupOwner: groupOwner,
-        groupVersion: groupVersion,
+        groupOwner: groupOwner ?? this.groupOwner,
+        groupVersion: groupVersion ?? this.groupVersion,
         leftOrRemoved: leftOrRemoved ?? this.leftOrRemoved,
         muted: muted ?? this.muted,
         avatarSha256: avatarSha256 ?? this.avatarSha256,
@@ -405,6 +558,7 @@ class EchoConversation {
         pinned: pinned ?? this.pinned,
         archived: archived ?? this.archived,
         unreadMentions: unreadMentions ?? this.unreadMentions,
+        groupPermissions: groupPermissions ?? this.groupPermissions,
       );
 }
 

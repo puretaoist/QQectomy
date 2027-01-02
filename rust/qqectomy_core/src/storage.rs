@@ -347,6 +347,11 @@ impl Storage {
             "unread_mentions",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column(
+            "conversations",
+            "group_permissions_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         self.ensure_column("conversations", "read_ts", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("conversations", "read_id", "TEXT NOT NULL DEFAULT ''")?;
         self.ensure_column("conversations", "read_seq", "INTEGER NOT NULL DEFAULT 0")?;
@@ -600,6 +605,7 @@ mod tests {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: crate::models::GroupPermissions::default(),
         };
         s.upsert_conversation(&conv).unwrap();
 
@@ -745,6 +751,7 @@ mod tests {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: crate::models::GroupPermissions::default(),
         })
         .unwrap();
         for i in 0..121 {
@@ -863,6 +870,7 @@ mod tests {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: crate::models::GroupPermissions::default(),
         })
         .unwrap();
         let bytes = b"verified attachment bytes".to_vec();
@@ -969,6 +977,7 @@ mod tests {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: crate::models::GroupPermissions::default(),
         })
         .unwrap();
         let payload = b"late manifest payload".to_vec();

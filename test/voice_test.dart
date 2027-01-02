@@ -39,6 +39,9 @@ class _Peer extends Fake implements RTCPeerConnection {
 
   @override
   Function(RTCIceGatheringState)? onIceGatheringState;
+  @override
+  Function(RTCIceCandidate)? onIceCandidate;
+  bool autoCompleteIce = true;
   RTCSessionDescription? remote;
   RTCSessionDescription? local;
   Map<String, dynamic>? options;
@@ -68,9 +71,11 @@ class _Peer extends Fake implements RTCPeerConnection {
   @override
   Future<void> setLocalDescription(RTCSessionDescription description) async {
     local = description;
-    onIceGatheringState?.call(
-      RTCIceGatheringState.RTCIceGatheringStateComplete,
-    );
+    if (autoCompleteIce) {
+      onIceGatheringState?.call(
+        RTCIceGatheringState.RTCIceGatheringStateComplete,
+      );
+    }
   }
 
   @override
@@ -128,29 +133,140 @@ void main() {
     expect(first.channel.onMessage, isNull);
   });
 
-  test('丢包触发降码率，稳定四次后恢复，发言指示使用收到的音量', () {
+  test('丢包触发降码率，稳定后按 AIMD 逐级恢复，并支持上行 remote-inbound-rtp 感知', () {
     final quality = VoiceQuality();
-    void sample(int received, int lost, double level) {
+    void sample(
+      int received,
+      int lost,
+      double level, {
+      double? txFractionLost,
+      double? jitterSec,
+    }) {
       quality.update([
+        StatsReport('codec-red', 'codec', 0, {'mimeType': 'audio/red'}),
         StatsReport('audio', 'inbound-rtp', 0, {
           'packetsReceived': received,
           'packetsLost': lost,
           'audioLevel': level,
+          'codecId': 'codec-red',
+          'jitter': ?jitterSec,
         }),
+        if (txFractionLost != null)
+          StatsReport('remote-in', 'remote-inbound-rtp', 0, {
+            'fractionLost': txFractionLost,
+            'roundTripTime': 0.045,
+          }),
       ]);
     }
 
+    // 严重下行丢包直接压至保底档位（gaming 档 16kbps），同时识别 RED 与发言状态
     sample(80, 20, 0.1);
     expect(quality.speaking, isTrue);
-    expect(quality.bitrate, 12000);
+    expect(quality.redActive, isTrue);
+    expect(quality.bitrate, 16000);
+    expect(quality.weak, isTrue);
+
+    // 稳定 3 次仍维持保底，第 4 次升一级（28kbps）
     for (var index = 1; index <= 3; index++) {
       sample(80 + index * 100, 20, 0);
     }
-    expect(quality.weak, isTrue);
+    expect(quality.bitrate, 16000);
     expect(quality.speaking, isFalse);
     sample(480, 20, 0);
-    expect(quality.bitrate, 32000);
+    expect(quality.bitrate, 28000);
+
+    // 再连续稳定 8 次逐级回到 64kbps 满血状态
+    for (var index = 5; index <= 12; index++) {
+      sample(80 + index * 100, 20, 0);
+    }
+    expect(quality.bitrate, 64000);
     expect(quality.weak, isFalse);
+
+    // 下行完全零丢包，但对方回报己方上行丢包 18%：依然精准降码率
+    sample(1380, 20, 0, txFractionLost: 0.18);
+    expect(quality.weak, isTrue);
+    expect(quality.bitrate, 16000);
+    expect(quality.rtt, 45);
+  });
+
+  test('tuneVoiceAudioSdp 提权 RED、注入 48kHz Opus 参数与低延迟帧长，并兼容无 RED 旧端', () {
+    const withRed =
+        'v=0\r\n'
+        'm=audio 9 UDP/TLS/RTP/SAVPF 111 63 0\r\n'
+        'a=rtpmap:111 opus/48000/2\r\n'
+        'a=fmtp:111 minptime=10;useinbandfec=0\r\n'
+        'a=rtpmap:63 red/48000/2\r\n'
+        'a=fmtp:63 111/111\r\n';
+    final tuned = tuneVoiceAudioSdp(withRed);
+    expect(tuned, contains('m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0\r\n'));
+    expect(tuned, contains('useinbandfec=1'));
+    expect(tuned, contains('usedtx=1'));
+    expect(tuned, contains('maxplaybackrate=48000'));
+    expect(tuned, contains('maxaveragebitrate=64000'));
+    expect(tuned, contains('a=ptime:20\r\na=maxptime:40'));
+
+    final studio = tuneVoiceAudioSdp(
+      withRed,
+      profile: VoiceQualityProfile.studio,
+    );
+    expect(studio, contains('maxaveragebitrate=96000'));
+    expect(studio, contains('usedtx=0'));
+    expect(studio, contains('stereo=1'));
+    expect(studio, contains('sprop-stereo=1'));
+
+    const withoutRed =
+        'v=0\r\n'
+        'm=audio 9 UDP/TLS/RTP/SAVPF 0 111\r\n'
+        'a=rtpmap:111 opus/48000/2\r\n';
+    final fallback = tuneVoiceAudioSdp(withoutRed);
+    expect(fallback, contains('m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n'));
+    expect(fallback, contains('a=fmtp:111 '));
+  });
+
+  test('低延迟 ICE 配置包含候选池与可选 TURN，收到 srflx 后快速完成协商', () async {
+    final config = voicePeerConfiguration(
+      ['one:3478', 'two:3478', 'one:3478'],
+      turn: const VoiceTurnServer(
+        url: 'turn:relay.example.com:3478',
+        username: 'u',
+        credential: 'p',
+      ),
+    );
+    expect(config['bundlePolicy'], 'max-bundle');
+    expect(config['rtcpMuxPolicy'], 'require');
+    expect(config['iceCandidatePoolSize'], 2);
+    expect(config['iceServers'], [
+      {'urls': 'stun:one:3478'},
+      {'urls': 'stun:two:3478'},
+      {
+        'urls': 'turn:relay.example.com:3478',
+        'username': 'u',
+        'credential': 'p',
+      },
+    ]);
+
+    // 收到 srflx 候选后只需等待极短收尾窗口即可发出 SDP，无需干等 3.5 秒超时
+    final peer = _Peer()..autoCompleteIce = false;
+    final sw = Stopwatch()..start();
+    final pending = negotiateAudio(
+      peer,
+      null,
+      isCurrent: () => true,
+      earlySrflxGrace: const Duration(milliseconds: 60),
+      maxGatherWait: const Duration(seconds: 3),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    peer.onIceCandidate?.call(
+      RTCIceCandidate(
+        'candidate:2 1 udp 1694498815 203.0.113.9 54321 typ srflx raddr 192.168.1.2 rport 54321',
+        '0',
+        0,
+      ),
+    );
+    final sdp = await pending;
+    sw.stop();
+    expect(sdp, isNotNull);
+    expect(sw.elapsedMilliseconds, lessThan(800));
   });
 
   test('只使用能同时直连双方的成员，优先低延迟并跳过已尝试主机', () {
@@ -223,10 +339,18 @@ void main() {
     );
     client.handlers[Cmd.voiceAction] = (_) => {
       'id': 'call',
-      'stun': <String>[],
+      'stun': <String>['stun.example.org:3478'],
+      'turn': <String, dynamic>{
+        'url': 'turn:relay.example.org:3478',
+        'username': 'alice',
+        'credential': 'secret',
+      },
     };
     try {
       await session.start(cid);
+      expect(mesh.turn?.url, 'turn:relay.example.org:3478');
+      expect(mesh.turn?.username, 'alice');
+      expect(mesh.turn?.credential, 'secret');
       await tester.pump(const Duration(seconds: 33));
       client.events.add({
         'type': 'voice_signal',

@@ -196,6 +196,7 @@ pub(super) fn handle_bot_social_control(
                     ..
                 }
             );
+            let is_update = matches!(&packet, SocialControl::GroupUpdate { .. });
             let (SocialControl::GroupInvite {
                 group_id,
                 title,
@@ -203,6 +204,7 @@ pub(super) fn handle_bot_social_control(
                 members,
                 version,
                 avatar,
+                permissions,
                 ts,
                 sig_hex,
                 ..
@@ -214,6 +216,7 @@ pub(super) fn handle_bot_social_control(
                 members,
                 version,
                 avatar,
+                permissions,
                 ts,
                 sig_hex,
                 ..
@@ -224,7 +227,29 @@ pub(super) fn handle_bot_social_control(
             if group_id.is_empty() || group_id.len() > 128 {
                 return;
             }
-            if !verify_group_state_sig_with_avatar(
+            if !valid_group_state_members(&owner_pubkey, &members, disbanded) {
+                return;
+            }
+            let allow_transfer = is_update && !disbanded && {
+                let local_match = {
+                    let st = storage.guard();
+                    if st.media_dir() != expected_media {
+                        return;
+                    }
+                    st.get_conversation(&format!("grp:{group_id}"))
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.group_owner)
+                        .is_some_and(|cur| cur == sender_pk)
+                };
+                local_match
+                    || hosted_bots
+                        .guard()
+                        .groups
+                        .get(&(bot.pubkey_hex.clone(), group_id.clone()))
+                        .is_some_and(|g| g.owner == sender_pk)
+            };
+            if !crate::social::verify_group_state_sig_full(
                 sender_pk,
                 &group_id,
                 &title,
@@ -233,10 +258,11 @@ pub(super) fn handle_bot_social_control(
                 version,
                 disbanded,
                 avatar.sha256.as_deref(),
+                permissions.as_ref(),
+                allow_transfer,
                 ts,
                 &sig_hex,
-            ) || !valid_group_state_members(&owner_pubkey, &members, disbanded)
-            {
+            ) {
                 return;
             }
             {
@@ -246,7 +272,11 @@ pub(super) fn handle_bot_social_control(
                 };
                 if st.media_dir() != expected_media
                     || local.as_ref().is_some_and(|c| {
-                        c.group_owner.as_ref() != Some(&owner_pubkey) || c.group_version > version
+                        let owner_ok = c.group_owner.as_deref() == Some(sender_pk)
+                            || (allow_transfer
+                                && c.group_owner.as_ref() == Some(&owner_pubkey)
+                                && c.group_version == version);
+                        !owner_ok || c.group_version > version
                     })
                 {
                     return;
@@ -265,7 +295,7 @@ pub(super) fn handle_bot_social_control(
                     || state
                         .groups
                         .get(&key)
-                        .is_some_and(|old| old.owner != owner_pubkey || old.version >= version)
+                        .is_some_and(|old| old.owner != sender_pk || old.version >= version)
                     || (!state.groups.contains_key(&key) && state.groups.len() >= BOT_GROUPS_CAP)
                 {
                     return;

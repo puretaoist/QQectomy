@@ -3,11 +3,14 @@
 /// - 复杂配置解耦至 `settings_network_page.dart`、`settings_email_page.dart`、`settings_storage_page.dart`
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../api/echo_controller.dart';
 import '../../features/ai/ai_page.dart';
+import '../../features/notifications/notifications_controller.dart';
 import '../prefs/ui_prefs.dart';
 import '../theme/telegram_theme.dart';
 import '../widgets/chat_search_bar.dart';
@@ -208,6 +211,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             onChanged: (v) => ctrl.setReadReceiptsEnabled(v),
           ),
           onTap: () => ctrl.setReadReceiptsEnabled(!ctrl.readReceiptsEnabled),
+        ),
+      if (_matches(tokens, '系统通知 推送 提醒 后台 托盘 system notification'))
+        TgSettingRow(
+          icon: Icons.notifications_outlined,
+          iconGradient: TgIconGradients.orange,
+          title: '系统通知',
+          subtitle: '后台或最小化时通过系统通知栏/托盘提醒新消息',
+          trailing: Switch(
+            value: prefs.systemNotifications,
+            onChanged: (v) {
+              ref.read(uiPrefsProvider.notifier).setSystemNotifications(v);
+              if (v) {
+                unawaited(SystemNotificationService.requestPermission());
+              }
+            },
+          ),
+          onTap: () {
+            final next = !prefs.systemNotifications;
+            ref.read(uiPrefsProvider.notifier).setSystemNotifications(next);
+            if (next) {
+              unawaited(SystemNotificationService.requestPermission());
+            }
+          },
         ),
       if (_matches(tokens, '应用内通知 横幅 提醒 banner notification'))
         TgSettingRow(

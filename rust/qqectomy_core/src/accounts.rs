@@ -252,6 +252,7 @@ mod tests {
                 pinned: false,
                 archived: false,
                 unread_mentions: 0,
+                group_permissions: crate::models::GroupPermissions::default(),
             })
             .unwrap();
             st.insert_message(&Message {

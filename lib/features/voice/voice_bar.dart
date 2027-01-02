@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'voice_session.dart';
 import 'voice_devices.dart';
+import 'voice_quality.dart';
+import 'voice_session.dart';
 
 Future<void> dialVoice(
   BuildContext context,
@@ -28,48 +31,93 @@ Future<void> dialVoice(
   final room = snapshot['room'] as String?;
   final calls = (snapshot['calls'] as List? ?? [])
       .whereType<Map<String, dynamic>>();
+  var selectedProfile = session.profile;
   final ok = await showDialog<bool>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(group ? '群语音房' : '语音通话'),
-      scrollable: true,
-      content: SizedBox(
-        width: 340,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('直连会向参与者暴露 IP，请保持应用在前台。'),
-            if (group) const Text('最多 6 人。直连失败时，在线成员可能代转加密音频，增加流量与耗电。'),
-            if (room != null) const Text('有人正在通话，可以加入。'),
-            if (calls.isNotEmpty) ...[
-              const Divider(),
-              Text('本机最近通话', style: Theme.of(ctx).textTheme.labelMedium),
-              for (final item in calls)
-                _CallRow(item, () => Navigator.pop(ctx, true)),
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setModalState) => AlertDialog(
+        title: Text(group ? '群语音房' : '语音通话'),
+        scrollable: true,
+        content: SizedBox(
+          width: 350,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('点对点加密直连，已启用 48kHz Opus + RED 弱网抗丢包。'),
+              if (group)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text('最多 6 人。直连失败时，在线成员可能代转加密音频。'),
+                ),
+              if (room != null)
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text('有人正在通话，可以直接加入。'),
+                ),
+              const SizedBox(height: 10),
+              Text(
+                '通话音质模式',
+                style: Theme.of(ctx).textTheme.labelMedium,
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final p in VoiceQualityProfile.values)
+                    ChoiceChip(
+                      label: Text(p.label),
+                      selected: selectedProfile == p,
+                      onSelected: (_) =>
+                          setModalState(() => selectedProfile = p),
+                    ),
+                ],
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  selectedProfile.description,
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+              ),
+              if (calls.isNotEmpty) ...[
+                const Divider(),
+                Text('本机最近通话', style: Theme.of(ctx).textTheme.labelMedium),
+                for (final item in calls)
+                  _CallRow(item, () => Navigator.pop(ctx, true)),
+              ],
             ],
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(
-            room != null
-                ? '加入语音房'
-                : group
-                ? '开启语音房'
-                : '呼叫',
           ),
         ),
-      ],
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              room != null
+                  ? '加入语音房'
+                  : group
+                  ? '开启语音房'
+                  : '呼叫',
+            ),
+          ),
+        ],
+      ),
     ),
   );
-  if (ok == true && context.mounted) await session.start(cid, room: room);
+  if (ok == true && context.mounted) {
+    await session.start(cid, room: room, overrideProfile: selectedProfile);
+  }
 }
+
+Color _gradeColor(VoiceSignalGrade grade) => switch (grade) {
+  VoiceSignalGrade.good => const Color(0xFF22C55E),
+  VoiceSignalGrade.fair => const Color(0xFFF59E0B),
+  VoiceSignalGrade.poor => const Color(0xFFEF4444),
+};
 
 class _CallRow extends StatelessWidget {
   const _CallRow(this.item, this.redial);
@@ -150,6 +198,15 @@ class VoiceBar extends ConsumerWidget {
                   children: [
                     Row(
                       children: [
+                        if (call.connected)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: Icon(
+                              Icons.circle,
+                              size: 10,
+                              color: _gradeColor(call.overallGrade),
+                            ),
+                          ),
                         Expanded(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -166,6 +223,8 @@ class VoiceBar extends ConsumerWidget {
                                 ),
                               Text(
                                 call.error ?? call.status,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: Theme.of(context).textTheme.bodySmall,
                               ),
                             ],
@@ -173,7 +232,7 @@ class VoiceBar extends ConsumerWidget {
                         ),
                         if (call.active && !call.busy && !call.ringing)
                           IconButton(
-                            tooltip: '设备与成员',
+                            tooltip: '音质、成员音量与设备',
                             onPressed: call.toggleDetails,
                             icon: Icon(
                               call.details ? Icons.expand_less : Icons.tune,
@@ -185,12 +244,32 @@ class VoiceBar extends ConsumerWidget {
                             onPressed: call.busy ? null : call.accept,
                             icon: const Icon(Icons.call, color: Colors.green),
                           )
-                        else if (call.active && !call.busy)
+                        else if (call.active && !call.busy) ...[
                           IconButton(
-                            tooltip: call.muted ? '取消静音' : '静音',
+                            tooltip: call.muted || call.deafened
+                                ? '取消静音'
+                                : '静音麦克风',
                             onPressed: call.toggleMute,
-                            icon: Icon(call.muted ? Icons.mic_off : Icons.mic),
+                            icon: Icon(
+                              call.muted || call.deafened
+                                  ? Icons.mic_off
+                                  : Icons.mic,
+                              color: call.muted || call.deafened
+                                  ? colors.error
+                                  : null,
+                            ),
                           ),
+                          IconButton(
+                            tooltip: call.deafened ? '取消闭耳' : '一键闭耳（静音收发）',
+                            onPressed: () => unawaited(call.toggleDeafen()),
+                            icon: Icon(
+                              call.deafened
+                                  ? Icons.headset_off
+                                  : Icons.headphones_outlined,
+                              color: call.deafened ? colors.error : null,
+                            ),
+                          ),
+                        ],
                         IconButton(
                           tooltip: call.active ? '挂断' : '关闭',
                           onPressed: () => call.end(),
@@ -206,37 +285,53 @@ class VoiceBar extends ConsumerWidget {
                     if (call.details)
                       ConstrainedBox(
                         constraints: BoxConstraints(
-                          maxHeight: MediaQuery.sizeOf(context).height * 0.48,
+                          maxHeight: MediaQuery.sizeOf(context).height * 0.52,
                         ),
                         child: SingleChildScrollView(
                           child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
+                              const Divider(height: 12),
+                              Row(
+                                children: [
+                                  Text(
+                                    '实时音质档位',
+                                    style: Theme.of(
+                                      context,
+                                    ).textTheme.labelMedium,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      call.profile.description,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.bodySmall,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  for (final p in VoiceQualityProfile.values)
+                                    ChoiceChip(
+                                      visualDensity: VisualDensity.compact,
+                                      label: Text(p.shortLabel),
+                                      selected: call.profile == p,
+                                      onSelected: (_) =>
+                                          unawaited(call.setProfile(p)),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
                               for (final peer in call.participants)
-                                ListTile(
-                                  dense: true,
-                                  leading: Icon(
-                                    call.speaking(peer)
-                                        ? Icons.graphic_eq
-                                        : Icons.person_outline,
-                                    color: call.speaking(peer)
-                                        ? colors.primary
-                                        : null,
-                                  ),
-                                  title: Text(
-                                    call.nameOf(peer),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    call.via(peer) != null
-                                        ? '经 ${call.nameOf(call.via(peer)!)} 转发'
-                                        : call.online(peer)
-                                        ? '直连'
-                                        : '连接中',
-                                  ),
-                                  trailing: call.latency(peer) > 0
-                                      ? Text('${call.latency(peer)} ms')
-                                      : null,
-                                ),
+                                _PeerQualityTile(call: call, peer: peer),
+                              const Divider(height: 12),
                               const VoiceDevices(),
                             ],
                           ),
@@ -249,6 +344,128 @@ class VoiceBar extends ConsumerWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _PeerQualityTile extends StatelessWidget {
+  const _PeerQualityTile({required this.call, required this.peer});
+
+  final VoiceSession call;
+  final String peer;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final online = call.online(peer);
+    final rtt = call.latency(peer);
+    final jit = call.jitter(peer);
+    final lossPct = call.lossPercent(peer);
+    final kbps = call.bitrateKbps(peer);
+    final vol = call.peerVolume(peer);
+    final path = call.via(peer) != null
+        ? '经 ${call.nameOf(call.via(peer)!)} 转发'
+        : switch (call.candidateType(peer)) {
+            'host' => '局域网直连',
+            'srflx' || 'prflx' => '公网直连',
+            'relay' => 'TURN 中继',
+            _ => online ? '直连' : '连接中',
+          };
+    final metrics = online
+        ? [
+            path,
+            if (rtt > 0) '${rtt}ms',
+            if (jit > 0) '抖动${jit}ms',
+            if (lossPct > 0) '丢包$lossPct%',
+            '${kbps}k',
+            if (call.redActive(peer)) 'RED',
+          ].join(' · ')
+        : path;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                call.speaking(peer) ? Icons.graphic_eq : Icons.person_outline,
+                size: 18,
+                color: call.speaking(peer)
+                    ? colors.primary
+                    : (online ? _gradeColor(call.signalGrade(peer)) : null),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      call.nameOf(peer),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w500),
+                    ),
+                    Text(
+                      metrics,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                tooltip: vol <= 0.01 ? '取消静音该队友' : '单独静音该队友',
+                icon: Icon(
+                  vol <= 0.01 ? Icons.volume_off : Icons.volume_up_outlined,
+                  size: 18,
+                  color: vol <= 0.01 ? colors.error : null,
+                ),
+                onPressed: () => unawaited(
+                  call.setPeerVolume(peer, vol <= 0.01 ? 1.0 : 0.0),
+                ),
+              ),
+            ],
+          ),
+          if (online)
+            Row(
+              children: [
+                const SizedBox(width: 24),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 12,
+                      ),
+                    ),
+                    child: Slider(
+                      value: vol,
+                      min: 0.0,
+                      max: 2.0,
+                      divisions: 20,
+                      onChanged: (v) => unawaited(call.setPeerVolume(peer, v)),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 40,
+                  child: Text(
+                    '${(vol * 100).round()}%',
+                    textAlign: TextAlign.right,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
     );
   }
 }

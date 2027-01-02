@@ -294,8 +294,15 @@ pub(super) fn receive(
     let Ok(peers) = roster(&store, account, &cid) else {
         return;
     };
-    let mut calls = calls.guard();
     let now = now_unix_secs();
+    if packet.action == "invite" && cid.starts_with("grp:") {
+        if let Ok(Some(conv)) = store.get_conversation(&cid) {
+            if conv.can_start_group_voice(peer, now).is_err() {
+                return;
+            }
+        }
+    }
+    let mut calls = calls.guard();
     let ending = if packet.action == "leave" {
         calls
             .active
@@ -381,6 +388,11 @@ impl EchoEngine {
             }
             id
         } else if action == "invite" {
+            if cid.starts_with("grp:") {
+                if let Ok(Some(conv)) = store.get_conversation(&cid) {
+                    conv.can_start_group_voice(&account, now)?;
+                }
+            }
             let id = hex::encode(rand::random::<[u8; 16]>());
             if !calls.open(&account, &cid, &account, allowed.clone()?, &id, now) {
                 return Err("已有通话或呼叫过于频繁".into());
@@ -482,7 +494,13 @@ impl EchoEngine {
         drop(calls);
         drop(store);
         self.send_social_control(&targets, &SocialControl::Voice { packet });
-        Ok(json!({"id":id,"stun":P2pConfig::default().stun_servers,"serial":serial}))
+        let turn = self.load_voice_turn_config_for_ice();
+        Ok(json!({
+            "id": id,
+            "stun": P2pConfig::default().stun_servers,
+            "turn": turn,
+            "serial": serial,
+        }))
     }
 }
 

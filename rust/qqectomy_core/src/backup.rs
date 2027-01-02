@@ -630,6 +630,7 @@ mod tests {
             pinned: false,
             archived: false,
             unread_mentions: 0,
+            group_permissions: crate::models::GroupPermissions::default(),
         })
         .unwrap();
         let media_path = st.store_media_blob("photo.jpg", b"jpeg-sample-bytes", 1700000000).unwrap();

@@ -1,11 +1,11 @@
 package com.qqectomy.app
 
-import android.app.Activity
 import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -17,14 +17,19 @@ class MainActivity : FlutterActivity() {
         private const val FILE_CHANNEL = "com.qqectomy.app/file_picker"
         private const val REQ_PICK_FILE = 4102
         private const val REQ_BLUETOOTH = 4103
+        private const val REQ_NOTIFICATIONS = 4104
     }
 
     private var pendingResult: MethodChannel.Result? = null
     private var bluetoothResult: MethodChannel.Result? = null
+    private val notifications by lazy { NotificationsController(this, REQ_NOTIFICATIONS) }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.qqectomy.app/voice")
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        notifications.attach(messenger, intent)
+
+        MethodChannel(messenger, "com.qqectomy.app/voice")
             .setMethodCallHandler { call, result ->
                 if (call.method != "bluetooth") {
                     result.notImplemented()
@@ -39,7 +44,8 @@ class MainActivity : FlutterActivity() {
                     requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), REQ_BLUETOOTH)
                 }
             }
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILE_CHANNEL)
+
+        MethodChannel(messenger, FILE_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "pickFile") {
                     if (pendingResult != null) {
@@ -58,17 +64,26 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        notifications.onNewIntent(intent)
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-        if (requestCode != REQ_BLUETOOTH) {
-            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (notifications.handlePermissionResult(requestCode, grantResults)) {
             return
         }
-        bluetoothResult?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-        bluetoothResult = null
+        if (requestCode == REQ_BLUETOOTH) {
+            bluetoothResult?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            bluetoothResult = null
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     @Deprecated("Deprecated in Java")

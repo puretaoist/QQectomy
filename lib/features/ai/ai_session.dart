@@ -23,7 +23,11 @@ abstract interface class BotManagerGateway {
   });
   Future<HostedBot> saveBot(HostedBot bot);
   Future<void> deleteBot(String botPubkey);
-  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64);
+  Future<HostedBot> setBotAvatar(
+    String botPubkey,
+    String dataB64, {
+    String? filePath,
+  });
   Future<HostedBot> clearBotAvatar(String botPubkey);
   Future<String> exportBotNsec(
     String botPubkey, {
@@ -204,12 +208,20 @@ class BotManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+  Future<HostedBot> setBotAvatar(
+    String botPubkey,
+    String dataB64, {
+    String? filePath,
+  }) async {
     if (!_active || saving || !ready) throw const AiFailure('账号不可用');
     saving = true;
     notifyListeners();
     try {
-      final updated = await _gateway.setBotAvatar(botPubkey, dataB64);
+      final updated = await _gateway.setBotAvatar(
+        botPubkey,
+        dataB64,
+        filePath: filePath,
+      );
       if (_active) {
         bots = List<HostedBot>.unmodifiable(<HostedBot>[
           for (final b in bots)

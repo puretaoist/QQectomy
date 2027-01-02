@@ -81,11 +81,12 @@ impl EchoEngine {
                     .get_conversation(&existing.conversation_id)
                     .map_err(|e| e.to_string())?
                     .ok_or("群聊不存在")?;
-                super::mentions::validate(
+                group.can_send_group_message(&my_pk, false, now)?;
+                super::mentions::validate_with_permissions(
                     trimmed,
                     &my_pk,
                     &group.members,
-                    group.group_owner.as_deref(),
+                    group.can_mention_all(&my_pk),
                 )?;
             }
             let updated = st

@@ -124,7 +124,11 @@ class _MemoryBotGateway implements BotManagerGateway {
   }
 
   @override
-  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+  Future<HostedBot> setBotAvatar(
+    String botPubkey,
+    String dataB64, {
+    String? filePath,
+  }) async {
     final idx = stored.indexWhere((b) => b.pubkeyHex == botPubkey);
     final updated = stored[idx].copyWith(
       avatarSha256: '11' * 32,

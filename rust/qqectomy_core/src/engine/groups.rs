@@ -1,10 +1,10 @@
 use super::{EchoEngine, EngineLock};
 use crate::crypto::EchoKeyPair;
-use crate::models::{Conversation, ConversationKind, CoreEvent};
+use crate::models::{Conversation, ConversationKind, CoreEvent, GroupPermissions};
 use crate::nostr::now_unix_secs;
 use crate::social::{
-    normalize_group_members, random_group_id, sign_group_invite, sign_group_update_with_avatar,
-    SocialControl,
+    normalize_group_members, random_group_id, sign_group_invite, sign_group_update_full,
+    valid_avatar_sha256, SocialControl,
 };
 use serde_json::Value;
 
@@ -61,17 +61,25 @@ impl EchoEngine {
         } else {
             conv.members.clone()
         };
-        if let Ok(ctrl) = sign_group_update_with_avatar(
+        let owner_pubkey = conv
+            .group_owner
+            .clone()
+            .unwrap_or_else(|| kp.pubkey_hex());
+        let perms = if conv.left_or_removed || conv.group_permissions.is_default() {
+            None
+        } else {
+            Some(conv.group_permissions.clone())
+        };
+        if let Ok(ctrl) = sign_group_update_full(
             kp,
+            owner_pubkey,
             gid.to_string(),
             conv.title.clone(),
             members,
             conv.group_version,
             conv.left_or_removed,
             avatar_sha,
-            None,
-            None,
-            None,
+            perms,
             now_unix_secs(),
         ) {
             self.send_social_control(&targets, &ctrl);
@@ -119,6 +127,8 @@ impl EchoEngine {
         let (mut conv, gid, _my_pk, kp) = self.load_owned_group(&conversation_id)?;
         // 既通知剩余成员，也通知被移除成员使其本地锁定为已移出状态
         let old_members = std::mem::replace(&mut conv.members, normalized);
+        conv.group_permissions
+            .sanitize(&my_pk, &conv.members, now_unix_secs());
         conv.group_version += 1;
         self.storage
             .guard()
@@ -131,6 +141,63 @@ impl EchoEngine {
             conv.avatar_sha256.clone(),
             &old_members,
         );
+        Ok(serde_json::to_value(conv).unwrap())
+    }
+
+    pub(super) fn cmd_update_group_permissions(
+        &self,
+        conversation_id: String,
+        mut permissions: GroupPermissions,
+    ) -> Result<Value, String> {
+        let (mut conv, gid, my_pk, kp) = self.load_owned_group(&conversation_id)?;
+        let now = now_unix_secs();
+        permissions.sanitize(&my_pk, &conv.members, now);
+        conv.group_permissions = permissions;
+        conv.group_version += 1;
+        self.storage
+            .guard()
+            .upsert_conversation(&conv)
+            .map_err(|e| e.to_string())?;
+        self.broadcast_owned_group_update(&conv, &gid, &kp, conv.avatar_sha256.clone(), &[]);
+        Ok(serde_json::to_value(conv).unwrap())
+    }
+
+    pub(super) fn cmd_transfer_group_owner(
+        &self,
+        conversation_id: String,
+        new_owner_pubkey: String,
+    ) -> Result<Value, String> {
+        let target = new_owner_pubkey.trim().to_lowercase();
+        if !valid_avatar_sha256(&target) {
+            return Err("目标新群主公钥无效".to_string());
+        }
+        let (mut conv, gid, my_pk, kp) = self.load_owned_group(&conversation_id)?;
+        if target == my_pk {
+            return Err("你已经是当前群主".to_string());
+        }
+        if !conv.members.iter().any(|m| m == &target) {
+            return Err("目标成员不在当前群内".to_string());
+        }
+        let is_bot = self
+            .storage
+            .guard()
+            .display_contact(&target)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.is_bot);
+        if is_bot {
+            return Err("不能将群主转让给 Bot 账号".to_string());
+        }
+        let now = now_unix_secs();
+        conv.group_owner = Some(target.clone());
+        conv.group_permissions
+            .sanitize(&target, &conv.members, now);
+        conv.group_version += 1;
+        self.storage
+            .guard()
+            .upsert_conversation(&conv)
+            .map_err(|e| e.to_string())?;
+        self.broadcast_owned_group_update(&conv, &gid, &kp, conv.avatar_sha256.clone(), &[]);
         Ok(serde_json::to_value(conv).unwrap())
     }
 

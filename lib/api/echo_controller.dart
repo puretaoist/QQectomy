@@ -15,7 +15,6 @@ import 'package:record/record.dart';
 
 import '../ffi/cmd.dart';
 import '../ffi/echo_core_client.dart';
-import 'avatar_processor.dart';
 import 'echo_models.dart';
 import 'lottie_catalog.dart';
 
@@ -134,6 +133,9 @@ abstract class _EchoState extends ChangeNotifier {
   List<EchoStickerItem> stickers = const <EchoStickerItem>[];
   List<EchoRelayStatus> relays = const <EchoRelayStatus>[];
   String nostrProxy = '';
+  String voiceTurnUrl = '';
+  String voiceTurnUsername = '';
+  String voiceTurnCredential = '';
   EchoP2pStatus p2pStatus = const EchoP2pStatus();
   final Map<String, EchoP2pTransferProgress> _transfers =
       <String, EchoP2pTransferProgress>{};
@@ -560,6 +562,24 @@ class EchoController extends _EchoState
         'members': members,
       });
 
+  Future<void> updateGroupPermissions(
+    String conversationId,
+    EchoGroupPermissions permissions,
+  ) =>
+      _runAndReload(Cmd.updateGroupPermissions, <String, dynamic>{
+        'conversation_id': conversationId,
+        'permissions': permissions.toJson(),
+      });
+
+  Future<void> transferGroupOwner(
+    String conversationId,
+    String newOwnerPubkey,
+  ) =>
+      _runAndReload(Cmd.transferGroupOwner, <String, dynamic>{
+        'conversation_id': conversationId,
+        'new_owner_pubkey': newOwnerPubkey,
+      });
+
   Future<void> leaveGroup(String conversationId) =>
       _runAndReload(Cmd.leaveGroup, <String, dynamic>{
         'conversation_id': conversationId,
@@ -928,6 +948,24 @@ class EchoController extends _EchoState
     await _runAndReload(Cmd.setNostrProxy, <String, dynamic>{
       'proxy': nostrProxy,
     });
+  }
+
+  Future<void> setVoiceTurnConfig({
+    required String url,
+    required String username,
+    required String credential,
+  }) async {
+    final raw = await client.command(Cmd.setVoiceTurnConfig, <String, dynamic>{
+      'url': url.trim(),
+      'username': username.trim(),
+      'credential': credential,
+    });
+    if (raw is Map<String, dynamic>) {
+      voiceTurnUrl = (raw['url'] ?? '').toString();
+      voiceTurnUsername = (raw['username'] ?? '').toString();
+      voiceTurnCredential = (raw['credential'] ?? '').toString();
+    }
+    notifyListeners();
   }
 
   Future<void> setP2pStrictPrivacy(bool enabled) async {

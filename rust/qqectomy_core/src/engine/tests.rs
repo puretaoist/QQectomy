@@ -1129,3 +1129,188 @@ fn stale_p2p_text_event_from_previous_account_is_dropped_after_switch() {
     eng.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn group_permissions_sign_enforce_and_transfer_owner() {
+    use crate::models::GroupPermissions;
+    use crate::social::{sign_group_update_full, verify_group_state_sig_full};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("qqectomy_grp_perms_{nanos}"));
+    let eng = EchoEngine::open(&root).unwrap();
+    let owner_pk = eng.keys.lock().unwrap().pubkey_hex();
+    let member_kp = EchoKeyPair::generate();
+    let member_pk = member_kp.pubkey_hex();
+    let admin_kp = EchoKeyPair::generate();
+    let admin_pk = admin_kp.pubkey_hex();
+
+    let created = eng
+        .cmd_create_group_chat("测试权限群".into(), vec![member_pk.clone(), admin_pk.clone()])
+        .unwrap();
+    let cid = created["id"].as_str().unwrap().to_string();
+    let gid = cid.strip_prefix("grp:").unwrap().to_string();
+
+    let mut perms = GroupPermissions {
+        send_messages: false,
+        send_media: false,
+        mention_all: false,
+        start_voice: false,
+        slow_mode_secs: 30,
+        admins: vec![admin_pk.clone()],
+        muted_members: std::collections::BTreeMap::from([(member_pk.clone(), 0)]),
+    };
+    let updated = eng
+        .cmd_update_group_permissions(cid.clone(), perms.clone())
+        .unwrap();
+    assert_eq!(updated["group_version"], 2);
+    assert_eq!(updated["group_permissions"]["send_messages"], false);
+    assert_eq!(updated["group_permissions"]["slow_mode_secs"], 30);
+
+    let stored = eng
+        .storage
+        .lock()
+        .unwrap()
+        .get_conversation(&cid)
+        .unwrap()
+        .unwrap();
+    assert!(stored.is_group_privileged(&owner_pk));
+    assert!(stored.is_group_privileged(&admin_pk));
+    assert!(!stored.is_group_privileged(&member_pk));
+    assert!(stored.can_send_group_message(&admin_pk, true, 1_700_000_000).is_ok());
+    assert!(stored.can_send_group_message(&member_pk, false, 1_700_000_000).is_err());
+    assert!(stored.can_start_group_voice(&member_pk, 1_700_000_000).is_err());
+    assert!(stored.can_mention_all(&admin_pk));
+    assert!(!stored.can_mention_all(&member_pk));
+
+    // 签名完整性校验：篡改 permissions 必须验签失败
+    perms.sanitize(&owner_pk, &stored.members, 1_700_000_000);
+    let owner_kp = eng.keys.lock().unwrap().clone();
+    let ctrl = sign_group_update_full(
+        &owner_kp,
+        owner_pk.clone(),
+        gid.clone(),
+        "测试权限群".into(),
+        stored.members.clone(),
+        3,
+        false,
+        None,
+        Some(perms.clone()),
+        1_700_000_010,
+    )
+    .unwrap();
+    if let SocialControl::GroupUpdate {
+        sig_hex,
+        permissions,
+        ts,
+        ..
+    } = ctrl
+    {
+        assert!(verify_group_state_sig_full(
+            &owner_pk,
+            &gid,
+            "测试权限群",
+            &owner_pk,
+            &stored.members,
+            3,
+            false,
+            None,
+            permissions.as_ref(),
+            false,
+            ts,
+            &sig_hex,
+        ));
+        let mut tampered = permissions.unwrap();
+        tampered.send_messages = true;
+        assert!(!verify_group_state_sig_full(
+            &owner_pk,
+            &gid,
+            "测试权限群",
+            &owner_pk,
+            &stored.members,
+            3,
+            false,
+            None,
+            Some(&tampered),
+            false,
+            ts,
+            &sig_hex,
+        ));
+    } else {
+        panic!("expected GroupUpdate");
+    }
+
+    // 转让群主给 admin_pk：成功后原群主失去群主权限，新群主从 admins 中移除
+    let transferred = eng
+        .cmd_transfer_group_owner(cid.clone(), admin_pk.clone())
+        .unwrap();
+    assert_eq!(transferred["group_owner"], admin_pk);
+    assert_eq!(transferred["group_version"], 3);
+    assert!(eng
+        .cmd_update_group_permissions(cid, GroupPermissions::default())
+        .is_err());
+
+    eng.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn voice_turn_config_uses_encrypted_vault_and_validates_url() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("qqectomy_voice_turn_{nanos}"));
+    let eng = EchoEngine::open(&root).unwrap();
+
+    // 拒绝非法协议前缀
+    let invalid = eng.handle_command(
+        r#"{"cmd":"set_voice_turn_config","url":"http://bad.example.com","username":"u","credential":"s"}"#,
+    );
+    assert_eq!(invalid["ok"], false);
+
+    // 合法 TURN 地址：URL/用户名存 SQLite，凭据写入加密保险箱（绝不明文入库）
+    let saved = eng.handle_command(
+        r#"{"cmd":"set_voice_turn_config","url":"turn:relay.example.com:3478","username":"alice","credential":"top-secret-pass"}"#,
+    );
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["data"]["url"], "turn:relay.example.com:3478");
+    assert_eq!(saved["data"]["username"], "alice");
+    assert_eq!(saved["data"]["credential"], "top-secret-pass");
+
+    {
+        let st = eng.storage.lock().unwrap();
+        assert_eq!(
+            st.get_meta("voice_turn_url").unwrap().as_deref(),
+            Some("turn:relay.example.com:3478")
+        );
+        assert!(st.get_meta("voice_turn_credential").unwrap().is_none());
+    }
+    assert_eq!(
+        eng.secrets.lock().unwrap().turn_credential,
+        "top-secret-pass"
+    );
+
+    let loaded = eng.handle_command(r#"{"cmd":"get_voice_turn_config"}"#);
+    assert_eq!(loaded["ok"], true);
+    assert_eq!(loaded["data"]["credential"], "top-secret-pass");
+    assert_eq!(
+        eng.load_voice_turn_config_for_ice()["url"],
+        "turn:relay.example.com:3478"
+    );
+
+    // 清空 URL 同时清空加密保险箱中的 TURN 凭据
+    let cleared = eng.handle_command(
+        r#"{"cmd":"set_voice_turn_config","url":"","username":"leftover","credential":"leftover"}"#,
+    );
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["data"]["url"], "");
+    assert_eq!(cleared["data"]["username"], "");
+    assert_eq!(cleared["data"]["credential"], "");
+    assert!(eng.load_voice_turn_config_for_ice().is_null());
+    assert!(eng.secrets.lock().unwrap().turn_credential.is_empty());
+
+    eng.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

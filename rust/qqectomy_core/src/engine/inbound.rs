@@ -616,6 +616,18 @@ impl EchoEngine {
                     {
                         continue;
                     }
+                    if !outgoing && conv_kind == ConversationKind::Group {
+                        let has_media = inline_media.is_some()
+                            || cached_ref_media.is_some()
+                            || manifest_only.is_some()
+                            || parsed_body.starts_with("\x1eQQECTOMY_LOTTIE_V1:");
+                        if existing.as_ref().is_some_and(|c| {
+                            c.can_send_group_message(&dec.sender_pubkey, has_media, now_unix_secs())
+                                .is_err()
+                        }) {
+                            continue;
+                        }
+                    }
 
                     let sender_name = if outgoing {
                         st.get_meta("display_name")

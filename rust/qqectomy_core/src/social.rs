@@ -5,7 +5,7 @@
 
 use crate::crypto::{parse_pubkey, verify_schnorr, EchoKeyPair};
 use crate::email::{parse_mailbox, sanitize_email_address};
-use crate::models::GROUP_MAX_MEMBERS;
+use crate::models::{GroupPermissions, GROUP_MAX_MEMBERS};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -310,6 +310,8 @@ pub enum SocialControl {
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<GroupPermissions>,
         ts: i64,
         sig_hex: String,
     },
@@ -325,6 +327,8 @@ pub enum SocialControl {
         #[serde(default)]
         #[serde(skip_serializing_if = "Option::is_none")]
         avatar_data_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<GroupPermissions>,
         ts: i64,
         sig_hex: String,
     },
@@ -506,6 +510,31 @@ pub fn group_state_digest(
     avatar_sha256: Option<&str>,
     ts: i64,
 ) -> [u8; 32] {
+    group_state_digest_full(
+        group_id,
+        title,
+        owner_pubkey,
+        members,
+        version,
+        disbanded,
+        avatar_sha256,
+        None,
+        ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn group_state_digest_full(
+    group_id: &str,
+    title: &str,
+    owner_pubkey: &str,
+    members: &[String],
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<&str>,
+    permissions: Option<&GroupPermissions>,
+    ts: i64,
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"qqectomy-group-v1");
     h.update(group_id.as_bytes());
@@ -521,10 +550,98 @@ pub fn group_state_digest(
         h.update(sha.as_bytes());
         h.update(b"\n");
     }
+    // 仅携带非空群权限时扩展摘要，保证默认/旧版群控签名 100% 字节级兼容
+    if let Some(p) = permissions {
+        h.update(b"perms:v1\n");
+        h.update([
+            u8::from(p.send_messages),
+            u8::from(p.send_media),
+            u8::from(p.mention_all),
+            u8::from(p.start_voice),
+        ]);
+        h.update(p.slow_mode_secs.to_be_bytes());
+        let mut admins: Vec<&str> = p.admins.iter().map(String::as_str).collect();
+        admins.sort_unstable();
+        for a in admins {
+            h.update(b"admin:");
+            h.update(a.as_bytes());
+            h.update(b"\n");
+        }
+        for (pk, until) in &p.muted_members {
+            h.update(b"mute:");
+            h.update(pk.as_bytes());
+            h.update(b"=");
+            h.update(until.to_be_bytes());
+            h.update(b"\n");
+        }
+    }
     h.update(version.to_be_bytes());
     h.update([if disbanded { 1 } else { 0 }]);
     h.update(ts.to_be_bytes());
     h.finalize().into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_group_ctrl_full(
+    signer: &EchoKeyPair,
+    owner_pubkey: String,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    disbanded: Option<bool>,
+    avatar_sha256: Option<String>,
+    avatar_mime: Option<String>,
+    avatar_size: Option<u64>,
+    avatar_data_b64: Option<String>,
+    permissions: Option<GroupPermissions>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    let perms = permissions.filter(|p| !p.is_default());
+    let digest = group_state_digest_full(
+        &group_id,
+        &title,
+        &owner_pubkey,
+        &members,
+        version,
+        disbanded.unwrap_or(false),
+        avatar_sha256.as_deref(),
+        perms.as_ref(),
+        ts,
+    );
+    let sig_hex = signer.sign_schnorr(&digest).map_err(|e| e.to_string())?;
+    let avatar = AvatarMeta {
+        sha256: avatar_sha256,
+        mime: avatar_mime,
+        size: avatar_size,
+    };
+    Ok(match disbanded {
+        None => SocialControl::GroupInvite {
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            avatar,
+            avatar_data_b64,
+            permissions: perms,
+            ts,
+            sig_hex,
+        },
+        Some(disbanded) => SocialControl::GroupUpdate {
+            group_id,
+            title,
+            owner_pubkey,
+            members,
+            version,
+            disbanded,
+            avatar,
+            avatar_data_b64,
+            permissions: perms,
+            ts,
+            sig_hex,
+        },
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,48 +658,21 @@ fn sign_group_ctrl(
     avatar_data_b64: Option<String>,
     ts: i64,
 ) -> Result<SocialControl, String> {
-    let owner_pubkey = owner.pubkey_hex();
-    let digest = group_state_digest(
-        &group_id,
-        &title,
-        &owner_pubkey,
-        &members,
+    sign_group_ctrl_full(
+        owner,
+        owner.pubkey_hex(),
+        group_id,
+        title,
+        members,
         version,
-        disbanded.unwrap_or(false),
-        avatar_sha256.as_deref(),
+        disbanded,
+        avatar_sha256,
+        avatar_mime,
+        avatar_size,
+        avatar_data_b64,
+        None,
         ts,
-    );
-    let sig_hex = owner.sign_schnorr(&digest).map_err(|e| e.to_string())?;
-    let avatar = AvatarMeta {
-        sha256: avatar_sha256,
-        mime: avatar_mime,
-        size: avatar_size,
-    };
-    Ok(match disbanded {
-        None => SocialControl::GroupInvite {
-            group_id,
-            title,
-            owner_pubkey,
-            members,
-            version,
-            avatar,
-            avatar_data_b64,
-            ts,
-            sig_hex,
-        },
-        Some(disbanded) => SocialControl::GroupUpdate {
-            group_id,
-            title,
-            owner_pubkey,
-            members,
-            version,
-            disbanded,
-            avatar,
-            avatar_data_b64,
-            ts,
-            sig_hex,
-        },
-    })
+    )
 }
 
 pub fn sign_group_invite(
@@ -670,6 +760,36 @@ pub fn sign_group_update_with_avatar(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sign_group_update_full(
+    signer: &EchoKeyPair,
+    owner_pubkey: String,
+    group_id: String,
+    title: String,
+    members: Vec<String>,
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<String>,
+    permissions: Option<GroupPermissions>,
+    ts: i64,
+) -> Result<SocialControl, String> {
+    sign_group_ctrl_full(
+        signer,
+        owner_pubkey,
+        group_id,
+        title,
+        members,
+        version,
+        Some(disbanded),
+        avatar_sha256,
+        None,
+        None,
+        None,
+        permissions,
+        ts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn verify_group_state_sig(
     sender_pubkey: &str,
     group_id: &str,
@@ -708,10 +828,8 @@ pub fn verify_group_state_sig_with_avatar(
     ts: i64,
     sig_hex: &str,
 ) -> bool {
-    if sender_pubkey != owner_pubkey {
-        return false;
-    }
-    let digest = group_state_digest(
+    verify_group_state_sig_full(
+        sender_pubkey,
         group_id,
         title,
         owner_pubkey,
@@ -719,9 +837,44 @@ pub fn verify_group_state_sig_with_avatar(
         version,
         disbanded,
         avatar_sha256,
+        None,
+        false,
+        ts,
+        sig_hex,
+    )
+}
+
+/// 完整群控验签：支持携带 `GroupPermissions` 与原群主签发的群主转让（`allow_owner_transfer = true` 时允许 `sender_pubkey != owner_pubkey`，由原群主用自身私钥签署新的 `owner_pubkey`）。
+#[allow(clippy::too_many_arguments)]
+pub fn verify_group_state_sig_full(
+    sender_pubkey: &str,
+    group_id: &str,
+    title: &str,
+    owner_pubkey: &str,
+    members: &[String],
+    version: i64,
+    disbanded: bool,
+    avatar_sha256: Option<&str>,
+    permissions: Option<&GroupPermissions>,
+    allow_owner_transfer: bool,
+    ts: i64,
+    sig_hex: &str,
+) -> bool {
+    if !allow_owner_transfer && sender_pubkey != owner_pubkey {
+        return false;
+    }
+    let digest = group_state_digest_full(
+        group_id,
+        title,
+        owner_pubkey,
+        members,
+        version,
+        disbanded,
+        avatar_sha256,
+        permissions,
         ts,
     );
-    verify_schnorr(owner_pubkey, &digest, sig_hex)
+    verify_schnorr(sender_pubkey, &digest, sig_hex)
 }
 
 /// 校验签名群状态本身是否满足统一不变式，防止恶意群主或伪造消息写入异常成员表。

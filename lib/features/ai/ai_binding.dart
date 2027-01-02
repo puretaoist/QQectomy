@@ -128,11 +128,16 @@ class EchoBotManagerGateway implements BotManagerGateway {
   }
 
   @override
-  Future<HostedBot> setBotAvatar(String botPubkey, String dataB64) async {
+  Future<HostedBot> setBotAvatar(
+    String botPubkey,
+    String dataB64, {
+    String? filePath,
+  }) async {
     final raw =
         await _command(Cmd.setBotAvatar, <String, dynamic>{
               'bot_pubkey': botPubkey,
               'data_b64': dataB64,
+              'file_path': ?filePath,
             })
             as Map<String, dynamic>;
     return HostedBot.fromJson(raw);

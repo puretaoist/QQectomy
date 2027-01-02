@@ -506,11 +506,28 @@ impl SendContext {
             };
             let keys = self.keys.guard().clone();
             if conv.kind == ConversationKind::Group {
-                super::mentions::validate(
+                let my_pk = keys.pubkey_hex();
+                let check_now = now_unix_secs();
+                let has_media =
+                    attachment_path.is_some() || trimmed.starts_with("\x1eQQECTOMY_LOTTIE_V1:");
+                conv.can_send_group_message(&my_pk, has_media, check_now)?;
+                if existing_id.is_none() {
+                    let slow = conv.slow_mode_secs_for(&my_pk);
+                    if slow > 0 {
+                        if let Ok(Some(last_ts)) = st.last_outgoing_message_time(&conv.id) {
+                            let elapsed = check_now.saturating_sub(last_ts);
+                            if (0..i64::from(slow)).contains(&elapsed) {
+                                let wait = i64::from(slow) - elapsed;
+                                return Err(format!("慢速模式冷却中，请 {wait} 秒后再发言"));
+                            }
+                        }
+                    }
+                }
+                super::mentions::validate_with_permissions(
                     &trimmed,
-                    &keys.pubkey_hex(),
+                    &my_pk,
                     &conv.members,
-                    conv.group_owner.as_deref(),
+                    conv.can_mention_all(&my_pk),
                 )?;
             }
             (
