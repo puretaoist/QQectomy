@@ -48,7 +48,8 @@ mixin _EchoMedia on _EchoState {
   });
 
   Future<void> _requestMissingAvatars() async {
-    if (_disposed) return;
+    // 旧版动态库没有原生调度器，保留兼容路径。
+    if (_disposed || _nativeProfileSync) return;
     final account = identity?.pubkeyHex;
     if (account == null) return;
     final pending = <String>{};

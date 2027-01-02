@@ -314,10 +314,21 @@ impl Storage {
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS media_root(prefix TEXT PRIMARY KEY);
              DELETE FROM media_root;
+             CREATE TEMP VIEW IF NOT EXISTS active_group_bots AS
+                SELECT DISTINCT m.value AS peer, json_extract(b.v,'$.avatar_sha256') AS hash
+                FROM conversations c JOIN json_each(CASE WHEN json_valid(c.members_json)
+                    THEN c.members_json ELSE '[]' END) m
+                JOIN kv_meta b ON b.k='group_bot:'||m.value
+                WHERE c.kind='group' AND c.request_state='accepted' AND c.left_or_removed=0
+                  AND json_valid(b.v) AND NOT EXISTS(SELECT 1 FROM contacts WHERE pubkey_hex=m.value);
              CREATE TEMP VIEW IF NOT EXISTS media_refs AS
                 SELECT v AS hash, 'self' AS owner, 1 AS fixed FROM kv_meta WHERE k='avatar_sha256'
                 UNION ALL SELECT avatar_sha256, 'contact:'||id, 1 FROM contacts
                   WHERE trust_state='mutual' AND avatar_sha256 IS NOT NULL
+                UNION ALL SELECT hash, 'bot:'||peer, 1 FROM active_group_bots WHERE hash IS NOT NULL
+                UNION ALL SELECT previous_avatar, 'previous:'||id, 1 FROM contacts
+                  WHERE trust_state='mutual' AND previous_avatar IS NOT NULL
+                  AND NOT EXISTS(SELECT 1 FROM media_blobs WHERE sha256=contacts.avatar_sha256)
                 UNION ALL SELECT avatar_sha256, 'group:'||id, 1 FROM conversations
                   WHERE kind='group' AND request_state='accepted' AND left_or_removed=0 AND avatar_sha256 IS NOT NULL
                 UNION ALL SELECT sha256, 'sticker:'||sha256, 1 FROM sticker_items
@@ -394,6 +405,7 @@ impl Storage {
             );
             self.conn
                 .execute("DELETE FROM media_blobs WHERE sha256 = ?1", params![sha256])?;
+            self.profiles_dirty.set(true);
         }
         Ok(None)
     }

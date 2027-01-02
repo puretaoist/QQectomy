@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 impl EchoEngine {
     pub(super) fn cmd_get_identity(&self) -> Result<Value, String> {
-        Ok(serde_json::to_value(self.current_public_identity()).unwrap())
+        let mut value = serde_json::to_value(self.current_public_identity()).unwrap();
+        value["native_profile_sync"] = json!(true);
+        Ok(value)
     }
 
     pub(super) fn cmd_export_nsec(

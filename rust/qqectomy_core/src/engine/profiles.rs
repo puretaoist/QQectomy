@@ -4,8 +4,7 @@ use crate::crypto::{parse_pubkey, sha256_hex};
 use crate::models::ConversationKind;
 use crate::nostr::now_unix_secs;
 use crate::social::{
-    valid_avatar_sha256, validate_avatar_png, AvatarMeta, SocialControl, AVATAR_MIME_PNG,
-    SOCIAL_CTRL_PREFIX,
+    valid_avatar_sha256, validate_avatar_png, SocialControl, AVATAR_MIME_PNG, SOCIAL_CTRL_PREFIX,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -20,7 +19,9 @@ impl EchoEngine {
         let next_ver = {
             let st = self.storage.guard();
             st.set_meta("display_name", n).map_err(|e| e.to_string())?;
-            avatar::next_profile_version(&st)?
+            let version = avatar::next_profile_version(&st)?;
+            st.queue_profile(version).map_err(|e| e.to_string())?;
+            version
         };
         let kp = self.keys.guard().clone();
         let pk = kp.pubkey_hex();
@@ -31,8 +32,6 @@ impl EchoEngine {
             }
             let _ = save_registry(&self.root_dir, &reg);
         }
-        // 向已绑定公钥的联系人广播带签名和版本号的公开资料更新（不覆盖对方本地备注）
-        self.broadcast_profile_update(&kp, next_ver, n.to_string(), self.own_avatar_metadata());
         Ok(json!({ "display_name": n, "profile_version": next_ver }))
     }
 
@@ -42,7 +41,6 @@ impl EchoEngine {
             .map_err(|_| "头像数据不是有效 Base64".to_string())?;
         let (width, height) = validate_avatar_png(&bytes)?;
         let sha = sha256_hex(&bytes);
-        let kp = self.keys.guard().clone();
         let now = now_unix_secs();
         let next_ver = {
             let st = self.storage.guard();
@@ -62,20 +60,10 @@ impl EchoEngine {
             st.set_meta("avatar_size", &bytes.len().to_string())
                 .map_err(|e| e.to_string())?;
             let nv = avatar::next_profile_version(&st)?;
+            st.queue_profile(nv).map_err(|e| e.to_string())?;
             let _ = st.prune_media_to_quota();
             nv
         };
-        let display_name = self.current_public_identity().display_name;
-        self.broadcast_profile_update(
-            &kp,
-            next_ver,
-            display_name,
-            AvatarMeta {
-                sha256: Some(sha.clone()),
-                mime: Some(AVATAR_MIME_PNG.to_string()),
-                size: Some(bytes.len() as u64),
-            },
-        );
         let id = self.current_public_identity();
         Ok(json!({
             "avatar_sha256": sha,
@@ -87,9 +75,8 @@ impl EchoEngine {
     }
 
     pub(super) fn cmd_clear_avatar(&self) -> Result<Value, String> {
-        let kp = self.keys.guard().clone();
         let now = now_unix_secs();
-        let next_ver = {
+        {
             let st = self.storage.guard();
             let old_sha = st.get_meta("avatar_sha256").ok().flatten();
             st.delete_meta("avatar_sha256").map_err(|e| e.to_string())?;
@@ -100,18 +87,9 @@ impl EchoEngine {
             if let Some(old) = old_sha.as_deref() {
                 Self::release_avatar_pin_if_unused(&st, Some(old), None, now);
             }
-            avatar::next_profile_version(&st)?
-        };
-        let display_name = self.current_public_identity().display_name;
-        self.broadcast_profile_update(
-            &kp,
-            next_ver,
-            display_name,
-            AvatarMeta {
-                sha256: Some(String::new()),
-                ..AvatarMeta::default()
-            },
-        );
+            let version = avatar::next_profile_version(&st)?;
+            st.queue_profile(version).map_err(|e| e.to_string())?;
+        }
         Ok(serde_json::to_value(self.current_public_identity()).unwrap())
     }
 
@@ -221,8 +199,9 @@ impl EchoEngine {
                 return Ok(json!({ "requested": false }));
             }
             let elapsed = now.abs_diff(previous);
-            if elapsed < 3600 {
-                return Ok(json!({ "requested": false, "retry_after": 3600 - elapsed }));
+            let retry = super::profile_sync::PROFILE_RETRY as u64;
+            if elapsed < retry {
+                return Ok(json!({ "requested": false, "retry_after": retry - elapsed }));
             }
             SocialControl::ProfileRequest { ts: now }
         } else {

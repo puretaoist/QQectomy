@@ -1,6 +1,9 @@
 package com.qqectomy.app
 
 import android.app.Activity
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -13,12 +16,29 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val FILE_CHANNEL = "com.qqectomy.app/file_picker"
         private const val REQ_PICK_FILE = 4102
+        private const val REQ_BLUETOOTH = 4103
     }
 
     private var pendingResult: MethodChannel.Result? = null
+    private var bluetoothResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.qqectomy.app/voice")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "bluetooth") {
+                    result.notImplemented()
+                } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                    checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    result.success(true)
+                } else if (bluetoothResult != null) {
+                    result.success(false)
+                } else {
+                    bluetoothResult = result
+                    requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), REQ_BLUETOOTH)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, FILE_CHANNEL)
             .setMethodCallHandler { call, result ->
                 if (call.method == "pickFile") {
@@ -36,6 +56,19 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (requestCode != REQ_BLUETOOTH) {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+            return
+        }
+        bluetoothResult?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+        bluetoothResult = null
     }
 
     @Deprecated("Deprecated in Java")

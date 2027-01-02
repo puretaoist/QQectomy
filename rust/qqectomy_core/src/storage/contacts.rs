@@ -29,6 +29,15 @@ impl Storage {
 
     pub(crate) fn list_display_contacts(&self) -> Result<Vec<Contact>, StorageError> {
         let mut list = self.list_contacts()?;
+        // 只在显示层使用旧图。协议校验和下载仍以最新签名哈希为准。
+        for contact in &mut list {
+            if contact.trust_state == "mutual"
+                && contact.avatar_sha256.is_some()
+                && contact.avatar_path.is_none()
+            {
+                contact.avatar_path = self.previous_avatar_path(&contact.id)?;
+            }
+        }
         let mut peers = self.group_peers()?;
         for c in &list {
             if let Some(pk) = &c.pubkey_hex {
@@ -80,7 +89,9 @@ impl Storage {
 
     pub(crate) fn save_display_contact(&self, c: &Contact) -> Result<(), StorageError> {
         if c.trust_state == "group_bot" {
-            return self.set_meta(&c.id, &serde_json::to_string(c)?);
+            self.set_meta(&c.id, &serde_json::to_string(c)?)?;
+            self.profiles_dirty.set(true);
+            return Ok(());
         }
         self.upsert_contact(c)
     }
@@ -160,6 +171,7 @@ impl Storage {
             )?;
         }
         tx.commit()?;
+        self.profiles_dirty.set(true);
         Ok(())
     }
 
@@ -228,6 +240,13 @@ impl Storage {
                     favorite = excluded.favorite,
                     muted = excluded.muted,
                     profile_version = MAX(contacts.profile_version, excluded.profile_version),
+                    previous_avatar = CASE
+                        WHEN excluded.trust_state != 'mutual' OR excluded.avatar_sha256 IS NULL
+                            OR excluded.pubkey_hex IS NOT contacts.pubkey_hex
+                            OR EXISTS(SELECT 1 FROM media_blobs WHERE sha256=excluded.avatar_sha256) THEN NULL
+                        WHEN EXISTS(SELECT 1 FROM media_blobs WHERE sha256=contacts.avatar_sha256)
+                            THEN contacts.avatar_sha256
+                        ELSE contacts.previous_avatar END,
                     avatar_sha256 = excluded.avatar_sha256,
                     is_bot = MAX(contacts.is_bot, excluded.is_bot),
                     updated_at = excluded.updated_at"
@@ -250,6 +269,7 @@ impl Storage {
                 c.updated_at,
             ],
         )?;
+        self.profiles_dirty.set(true);
         Ok(())
     }
 
@@ -309,6 +329,9 @@ impl Storage {
             "UPDATE conversations SET title = ?2, muted = ?3 WHERE id = ?1",
             params![c.id, c.name, if c.muted { 1 } else { 0 }],
         );
+        if trust_state.is_some() {
+            self.profiles_dirty.set(true);
+        }
         Ok(Some(c))
     }
 

@@ -20,6 +20,8 @@ mod kv_relays;
 mod media;
 mod messages;
 mod outbox;
+mod profile_sync;
+pub(crate) use profile_sync::ProfileTarget;
 mod stickers;
 
 /// 默认媒体缓存硬上限：128 MB（防止像传统 IM 一样吃光手机存储）。
@@ -42,6 +44,7 @@ pub struct Storage {
     db_path: PathBuf,
     media_dir: PathBuf,
     media_quota_bytes: u64,
+    pub(crate) profiles_dirty: std::cell::Cell<bool>,
 }
 
 impl Storage {
@@ -68,6 +71,7 @@ impl Storage {
             db_path,
             media_dir,
             media_quota_bytes: DEFAULT_MEDIA_QUOTA_BYTES,
+            profiles_dirty: std::cell::Cell::new(true),
         };
         store.migrate()?;
         if let Some(q) = store.get_meta("media_quota_bytes")? {
@@ -86,6 +90,7 @@ impl Storage {
             db_path: PathBuf::new(),
             media_dir: PathBuf::new(),
             media_quota_bytes: DEFAULT_MEDIA_QUOTA_BYTES,
+            profiles_dirty: std::cell::Cell::new(true),
         };
         store.migrate()?;
         Ok(store)
@@ -304,6 +309,18 @@ impl Storage {
         self.ensure_column("contacts", "muted", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("contacts", "profile_version", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("contacts", "avatar_sha256", "TEXT")?;
+        self.ensure_column("contacts", "previous_avatar", "TEXT")?;
+        self.ensure_column("contacts", "pending_profile", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("contacts", "profile_retry_at", "INTEGER NOT NULL DEFAULT 0")?;
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pending_profile ON contacts(profile_retry_at)
+               WHERE pending_profile>0;
+             CREATE TRIGGER IF NOT EXISTS drop_pending_profile AFTER UPDATE OF trust_state,pubkey_hex ON contacts
+               WHEN NEW.trust_state!='mutual' OR OLD.pubkey_hex IS NOT NEW.pubkey_hex
+               BEGIN
+                 UPDATE contacts SET pending_profile=0,previous_avatar=NULL WHERE id=NEW.id;
+               END;"
+        )?;
         self.ensure_column("contacts", "is_bot", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column(
             "conversations",

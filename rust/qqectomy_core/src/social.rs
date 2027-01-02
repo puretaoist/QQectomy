@@ -208,6 +208,10 @@ pub struct AvatarMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoicePacket {
     pub id: String,
+    #[serde(default)]
+    pub serial: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_to: Option<u64>,
     pub roster: String,
     pub group: Option<String>,
     pub action: String,

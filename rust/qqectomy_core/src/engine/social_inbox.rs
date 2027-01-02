@@ -256,6 +256,10 @@ pub(super) fn handle_social_control(
                 }
             }) {
                 let newer_version = version > c.profile_version;
+                if version == c.profile_version && version > 0 {
+                    // Bot 等资料未改变时可复用版本，历史回放不能延长新鲜度。
+                    let _ = st.confirm_profile(sender_pk, ts, now);
+                }
                 if !newer_version && !(is_bot && !c.is_bot) {
                     return; // 拒绝旧版本资料回滚（但允许补录 Bot 标识）
                 }
@@ -279,7 +283,12 @@ pub(super) fn handle_social_control(
                 if c.trust_state == "group_bot" && !c.public_name.is_empty() {
                     c.name = c.public_name.clone();
                 }
-                let _ = st.save_display_contact(&c);
+                if st.save_display_contact(&c).is_err() {
+                    return;
+                }
+                if newer_version {
+                    let _ = st.confirm_profile(sender_pk, ts, now);
+                }
                 EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c.clone() });
                 if newer_version && c.local_alias.is_empty() && !c.public_name.is_empty() {
                     if let Some(mut conv) = st.get_conversation(&c.id).ok().flatten() {
@@ -339,7 +348,9 @@ pub(super) fn handle_social_control(
                 return;
             }
             if let Some(mut c) = st.display_contact(sender_pk).ok().flatten() {
-                if c.avatar_sha256.as_deref() != Some(sha256.as_str()) {
+                if !matches!(c.trust_state.as_str(), "mutual" | "group_bot")
+                    || c.avatar_sha256.as_deref() != Some(sha256.as_str())
+                {
                     return;
                 }
                 EchoEngine::apply_contact_avatar(
@@ -353,7 +364,9 @@ pub(super) fn handle_social_control(
                     Some(avatar_data_b64.as_str()),
                     ts.max(now),
                 );
-                let _ = st.save_display_contact(&c);
+                if c.avatar_path.is_none() || st.save_display_contact(&c).is_err() {
+                    return;
+                }
                 EchoEngine::push_event(events, CoreEvent::ContactUpdated { contact: c });
             }
         }

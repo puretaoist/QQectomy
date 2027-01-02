@@ -42,6 +42,7 @@ pub(crate) mod mentions;
 mod messages;
 mod network;
 mod outbox;
+mod profile_sync;
 mod profiles;
 mod routing;
 mod social_inbox;

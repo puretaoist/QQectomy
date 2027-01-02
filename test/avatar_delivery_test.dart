@@ -28,6 +28,32 @@ class _AvatarClient extends ChatFixture {
 }
 
 void main() {
+  testWidgets('原生同步开启后不重复请求，首页接收新头像和清除事件', (tester) async {
+    final client = _AvatarClient()
+      ..hash = 'cd' * 32
+      ..path = 'old.png';
+    client.identity['native_profile_sync'] = true;
+    final controller = EchoController(client);
+    try {
+      await controller.bootstrap('/tmp/echo_native_avatar');
+      expect(controller.avatarPathForSenderId(client.peer), 'old.png');
+      client.hash = 'ef' * 32;
+      client.path = 'new.png';
+      client.events.add({'type': 'contact_updated'});
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.avatarPathForSenderId(client.peer), 'new.png');
+      client.hash = null;
+      client.path = null;
+      client.events.add({'type': 'contact_updated'});
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(controller.avatarPathForSenderId(client.peer), isNull);
+      await controller.openConversation('dm:${client.peer}');
+      expect(client.requests, isEmpty);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   testWidgets('同群 Bot 可显示标识、下载头像，但不进入好友列表', (tester) async {
     final client = _AvatarClient();
     client.handlers[Cmd.listContacts] = (_) => [

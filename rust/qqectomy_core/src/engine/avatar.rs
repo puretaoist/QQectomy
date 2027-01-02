@@ -359,6 +359,14 @@ fn current_profile(
     if contact.trust_state != "mutual" || storage.is_blocked_sender(Some(peer), None).ok()? {
         return None;
     }
+    signed_profile(storage, keys, next_profile_version(storage).ok()?)
+}
+
+pub(super) fn signed_profile(
+    storage: &Storage,
+    keys: &EchoKeyPair,
+    version: i64,
+) -> Option<SocialControl> {
     let hash = current_hash(storage);
     let has_avatar = hash.as_deref().is_some_and(|h| !h.is_empty());
     let mime = has_avatar.then(|| AVATAR_MIME_PNG.to_owned());
@@ -373,7 +381,7 @@ fn current_profile(
     };
     sign_profile_update_with_avatar(
         keys,
-        next_profile_version(storage).ok()?,
+        version,
         storage.get_meta("display_name").ok()?.unwrap_or_default(),
         hash,
         mime,
@@ -489,36 +497,6 @@ impl EchoEngine {
             sha256: hash,
             mime,
             size,
-        }
-    }
-
-    pub(super) fn broadcast_profile_update(
-        &self,
-        kp: &EchoKeyPair,
-        version: i64,
-        display_name: String,
-        avatar: AvatarMeta,
-    ) {
-        let targets: Vec<String> = self
-            .storage
-            .guard()
-            .list_contacts()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.trust_state != "blocked")
-            .filter_map(|c| c.pubkey_hex)
-            .collect();
-        if let Ok(ctrl) = sign_profile_update_with_avatar(
-            kp,
-            version,
-            display_name,
-            avatar.sha256,
-            avatar.mime,
-            avatar.size,
-            None,
-            now_unix_secs(),
-        ) {
-            self.send_social_control(&targets, &ctrl);
         }
     }
 

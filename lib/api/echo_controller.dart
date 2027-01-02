@@ -125,7 +125,9 @@ abstract class _EchoState extends ChangeNotifier {
     for (final c in rows) {
       if (c.trustState == 'group_bot' && c.isBot && c.hasNostr) {
         _groupBots[c.pubkeyHex!] = c;
-        if (c.publicName.isEmpty) _profileRefresh.add(c.pubkeyHex!);
+        if (!_nativeProfileSync && c.publicName.isEmpty) {
+          _profileRefresh.add(c.pubkeyHex!);
+        }
       }
     }
   }
@@ -151,6 +153,7 @@ abstract class _EchoState extends ChangeNotifier {
   final Map<String, List<String>> _renderedIds = {};
   Timer? _pollTimer;
   Timer? _avatarRetry;
+  bool _nativeProfileSync = false;
   bool _disposed = false;
   bool _draining = false;
   bool _drainAgain = false;
@@ -335,7 +338,7 @@ class EchoController extends _EchoState
   }
 
   Future<void> openConversation(String conversationId) async {
-    if (!await _loadLatestWindow(conversationId)) return;
+    if (!await _loadLatestWindow(conversationId) || _nativeProfileSync) return;
     for (final contact in contacts) {
       if (contact.id != conversationId ||
           contact.trustState != 'mutual' ||

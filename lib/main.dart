@@ -63,7 +63,7 @@ class _EchoAppState extends ConsumerState<EchoApp> {
                   child: child ?? const SizedBox.shrink(),
                 ),
               ),
-              const Positioned(top: 0, left: 0, right: 0, child: VoiceBar()),
+              const Positioned.fill(child: VoiceOverlay()),
             ],
           ),
         );

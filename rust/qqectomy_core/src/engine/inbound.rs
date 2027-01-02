@@ -176,6 +176,7 @@ impl EchoEngine {
         let fail_cooldown = self.p2p_fail_cooldown.clone();
         self.rt.spawn(async move {
             let mut avatars = avatar::Inbox::default();
+            let mut profiles = super::profile_sync::ProfileSync::default();
             // 多中继解包前按 (当前账号公钥, wrap.id) 去重：
             // 普通事件走长窗口 LRU；小内容分片仅走短窗口（60s）去重，配合 SQLite 24h 分片持久化，
             // 既能过滤多中继并发重复推送，又不会在分片过期或重连补拉时永久丢弃重发分片。
@@ -212,9 +213,14 @@ impl EchoEngine {
                             synced_bot_account = account.clone();
                         }
                         fetch_cooldown.retain(|_, (until, _)| tick.saturating_duration_since(*until) < Duration::from_secs(300));
+                        super::profile_sync::push_pending(&storage, &kp, node.as_ref(), &pool, online, now, &dir);
                         let st = storage.guard();
                         if st.media_dir() != dir.as_path() {
                             continue;
+                        }
+                        for job in profiles.tick(&st, &account, node.as_deref(), online, now) {
+                            let route = node.clone().filter(|_| job.direct);
+                            send_control(route, &pool, &kp, &job.peer, job.request);
                         }
                         let mut count = 0;
                         let mut requested = HashSet::new();

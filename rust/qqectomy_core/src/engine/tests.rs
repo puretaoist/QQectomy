@@ -96,6 +96,7 @@ fn group_bot_profile_and_avatar_do_not_create_a_friend() {
     }
     {
         let st = engine.storage.lock().unwrap();
+        st.clear_media_cache().unwrap();
         let c = st.display_contact(&pk).unwrap().unwrap();
         assert!(c.is_bot);
         assert_eq!(c.name, "Helper");
@@ -104,6 +105,8 @@ fn group_bot_profile_and_avatar_do_not_create_a_friend() {
         group.left_or_removed = true;
         st.upsert_conversation(&group).unwrap();
         assert!(st.display_contact(&pk).unwrap().is_none());
+        st.clear_media_cache().unwrap();
+        assert!(st.avatar_path(Some(&hash)).is_none());
     }
     drop(engine);
     let _ = fs::remove_dir_all(dir);
@@ -741,6 +744,23 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
         Some(metadata_only_sha.as_str())
     );
     assert!(after_metadata_only.avatar_path.is_none());
+    {
+        let st = eng.storage.lock().unwrap();
+        st.clear_media_cache().unwrap();
+        let visible = st
+            .list_display_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == after_metadata_only.id)
+            .unwrap();
+        assert_eq!(fs::read(visible.avatar_path.unwrap()).unwrap(), remote_png);
+        assert!(st
+            .profile_targets()
+            .unwrap()
+            .iter()
+            .any(|t| t.peer == peer_kp.pubkey_hex()
+                && t.missing.as_ref() == Some(&metadata_only_sha)));
+    }
     deliver(SocialControl::AvatarChunk {
         sha256: metadata_only_sha.clone(),
         group_id: None,
@@ -784,6 +804,14 @@ fn contacts_self_block_merge_tx_and_group_security_controls() {
         .unwrap()
         .unwrap();
     assert!(after_clear.avatar_sha256.is_none());
+    assert!(eng
+        .storage
+        .lock()
+        .unwrap()
+        .list_display_contacts()
+        .unwrap()
+        .iter()
+        .any(|c| c.id == after_clear.id && c.avatar_path.is_none()));
     assert_eq!(after_clear.name, "小李备注");
 
     receive_control(

@@ -125,6 +125,9 @@ impl Storage {
                 c.unread_mentions,
             ],
         )?;
+        if c.kind == ConversationKind::Group && (c.avatar_sha256.is_some() || c.left_or_removed) {
+            self.profiles_dirty.set(true);
+        }
         Ok(())
     }
 

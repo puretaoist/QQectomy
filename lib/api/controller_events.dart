@@ -39,6 +39,7 @@ mixin _EchoEvents on _EchoAccounts {
     final idRaw = await client.command(Cmd.getIdentity);
     if (stale()) return;
     identity = EchoIdentity.fromJson(idRaw as Map<String, dynamic>);
+    _nativeProfileSync = idRaw['native_profile_sync'] == true;
     vaultMode = identity!.vaultMode;
     vaultNotice = identity!.vaultNotice;
     appLockEnabled = identity!.appLockEnabled;
