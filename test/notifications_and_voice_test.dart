@@ -1,13 +1,19 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:qqectomy/api/echo_controller.dart';
 import 'package:qqectomy/api/echo_models.dart';
 import 'package:qqectomy/features/media/voice_player_controller.dart';
 import 'package:qqectomy/features/notifications/notifications_controller.dart';
+import 'package:qqectomy/ui/pages/chats_tab.dart';
+import 'package:qqectomy/ui/pages/home_shell.dart';
 import 'package:qqectomy/ui/prefs/ui_prefs.dart';
 import 'package:qqectomy/ui/theme/telegram_theme.dart';
 import 'package:qqectomy/ui/widgets/voice_message_bubble.dart';
+
+import 'chat_fixture.dart';
 
 class _FakeVoiceBackend implements VoiceAudioBackend {
   final _playing = StreamController<bool>.broadcast();
@@ -308,6 +314,27 @@ void main() {
       await tester.tap(find.text('1x'));
       await tester.pump();
       expect(find.text('1.5x'), findsOneWidget);
+    });
+
+    testWidgets('手机窄屏下 HomeShell 挂载系统通知桥后仍铺满全屏不白屏', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final fixture = ChatFixture();
+      final ctrl = EchoController(fixture);
+      await ctrl.bootstrap('/tmp/phone_home_shell');
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [echoControllerProvider.overrideWith((_) => ctrl)],
+          child: const MaterialApp(home: HomeShell()),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.getSize(find.byType(ChatsTab)), const Size(390, 844));
+      expect(find.text('QQectomy'), findsOneWidget);
     });
   });
 }

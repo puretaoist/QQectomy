@@ -149,7 +149,9 @@ class _SystemNotificationBridgeState extends State<SystemNotificationBridge>
     _sub = widget.ctrl.incomingMessages.listen(_onIncoming);
     _attachMethodHandler();
     if (widget.enabled) {
-      _maybeRequestPermission();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.enabled) _maybeRequestPermission();
+      });
     }
     unawaited(_consumeInitialTap());
   }

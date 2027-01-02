@@ -353,6 +353,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
           child: Scaffold(
             backgroundColor: TelegramColors.bgApp,
             body: Stack(
+              fit: StackFit.expand,
               children: <Widget>[
                 Row(
                   children: <Widget>[
@@ -395,12 +396,18 @@ class _HomeShellState extends ConsumerState<HomeShell>
                   avatarCorners: prefs.avatarCorners,
                   onOpenConversation: _openConversation,
                 ),
-                SystemNotificationBridge(
-                  ctrl: ctrl,
-                  enabled: prefs.systemNotifications,
-                  inAppBannerEnabled: prefs.inAppNotifications,
-                  activeConversationId: activeConversationId,
-                  onOpenConversation: _openConversation,
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  width: 0,
+                  height: 0,
+                  child: SystemNotificationBridge(
+                    ctrl: ctrl,
+                    enabled: prefs.systemNotifications,
+                    inAppBannerEnabled: prefs.inAppNotifications,
+                    activeConversationId: activeConversationId,
+                    onOpenConversation: _openConversation,
+                  ),
                 ),
               ],
             ),
@@ -430,6 +437,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
         child: Scaffold(
           backgroundColor: TelegramColors.bgApp,
           body: Stack(
+            fit: StackFit.expand,
             children: <Widget>[
               // 底层 4 槽主页（进对话时轻微左移视差）
               Positioned.fill(
@@ -480,12 +488,18 @@ class _HomeShellState extends ConsumerState<HomeShell>
                 avatarCorners: prefs.avatarCorners,
                 onOpenConversation: _openConversation,
               ),
-              SystemNotificationBridge(
-                ctrl: ctrl,
-                enabled: prefs.systemNotifications,
-                inAppBannerEnabled: prefs.inAppNotifications,
-                activeConversationId: inChat ? activeConversationId : null,
-                onOpenConversation: _openConversation,
+              Positioned(
+                top: 0,
+                left: 0,
+                width: 0,
+                height: 0,
+                child: SystemNotificationBridge(
+                  ctrl: ctrl,
+                  enabled: prefs.systemNotifications,
+                  inAppBannerEnabled: prefs.inAppNotifications,
+                  activeConversationId: inChat ? activeConversationId : null,
+                  onOpenConversation: _openConversation,
+                ),
               ),
             ],
           ),
